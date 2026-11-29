@@ -144,8 +144,8 @@ struct AgentInputBar: View {
         AgentProviderSwitchPresentation(
             viewModel: subject.isDraft ? nil : agentModeVM,
             tabID: currentTabID,
-            composerBubbleTopOverflow: composerBubbleTopOverflow,
             content: composer,
+            composerBubbleTopOverflow: composerBubbleTopOverflow,
             bannerHeight: $providerSwitchBannerHeight
         )
             .disabled(composerUI.isConfiguring)
