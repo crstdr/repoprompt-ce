@@ -155,7 +155,12 @@ struct AgentInputBar: View {
             .onChange(of: composerBubbleTopOverflow) { _, _ in syncProviderSwitchGeometry() }
             .overlay(alignment: .bottom) {
                 statusPills
-                    .padding(.bottom, Self.footerHeight + ComposerChrome<EmptyView, EmptyView>.baseBarHeight + composerOnlyBottomInset - 8)
+                    .padding(.bottom: AgentProviderSwitchComposerGeometry(
+                        bannerHeight: providerSwitchBannerHeight,
+                        rawOverflow: composerBubbleTopOverflow,
+                        composerOnlyInset: composerOnlyBottomInset,
+                        composerOnlyClearance: composerOnlyBottomClearance
+                    ).statusPillBottomPadding)
             }
     }
 

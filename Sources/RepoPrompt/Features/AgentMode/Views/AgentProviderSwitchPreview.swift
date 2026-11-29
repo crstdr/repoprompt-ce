@@ -26,7 +26,7 @@ struct AgentProviderSwitchPresentation<Content: View>: View {
                 Color.clear.frame(height: 0)
                     .onAppear { bannerHeight = 0 }
             }
-            if bannerHeight >= 0.5 {
+            if bannerHeight >= AgentProviderSwitchComposerGeometry.bannerVisibilityThreshold {
                 Color.clear
                     .frame(height: max(0, composerBubbleTopOverflow.isFinite ? composerBubbleTopOverflow : 0))
                     .allowsHitTesting(false)
