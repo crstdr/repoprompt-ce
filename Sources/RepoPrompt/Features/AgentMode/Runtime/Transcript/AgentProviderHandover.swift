@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptACPProviders
 
 /// Value-only retained-history carrier. Capture an immutable transcript and run projection off-main;
 /// the lifecycle owner must reject stale snapshots and revalidate destination history access at send.
@@ -18,8 +19,7 @@ enum AgentProviderHandover {
         return codexMaximumInputScalars - composedInput.unicodeScalars.count - "\n\n".count - note - late
     }
 
-    /// agy ACP 1.5.17 truncates the model-facing prompt text after 192,000 UTF-8 bytes.
-    static let antigravityMaximumPromptBytes = 192_000
+    static let antigravityMaximumPromptBytes = AntigravityACPAgentProvider.maximumPromptTextBytes
 
     static func antigravityCarrierAllowance(composedInput: String, instructions: [String]) -> Int {
         // The final instruction slot is the current oversight supplement. Reserve its maximum
