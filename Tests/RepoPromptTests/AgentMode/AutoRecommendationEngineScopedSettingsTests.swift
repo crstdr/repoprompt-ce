@@ -9,7 +9,7 @@ import XCTest
 
 @MainActor
 final class AutoRecommendationEngineScopedSettingsTests: XCTestCase {
-    func testInstalledAntigravityIsAvailableBeforeConnectionVerification() {
+    func testInstalledAntigravityIsAvailableBeforeConnectionVerification() async {
         let keyManager = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
         var runtimeInstalled = true
         let settings = APISettingsViewModel(
@@ -26,13 +26,13 @@ final class AutoRecommendationEngineScopedSettingsTests: XCTestCase {
         XCTAssertFalse(settings.directConnectedCLIProviders.contains(.antigravity))
 
         runtimeInstalled = false
-        settings.refreshDirectCLIProviderConnectionState()
+        await settings.refreshDirectCLIProviderConnectionState()
 
         XCTAssertEqual(settings.antigravitySetupStatus, .notInstalled)
         XCTAssertFalse(settings.agentModeAvailabilityContext.antigravityAvailable)
     }
 
-    func testStandaloneAvailabilityReadsOnlyProbeOnExplicitRefresh() {
+    func testStandaloneAvailabilityReadsOnlyProbeOnExplicitRefresh() async {
         let registry = AgentModelCatalogRuntime.shared.acpRegistry
         registry.test_reset(providerID: .antigravity)
         defer { registry.test_reset(providerID: .antigravity) }
@@ -63,7 +63,7 @@ final class AutoRecommendationEngineScopedSettingsTests: XCTestCase {
         )
         let prompt = PromptViewModel(
             fileManager: WorkspaceFilesViewModel(), apiSettingsViewModel: settings, windowID: -1932,
-            settingsManager: WindowSettingsManager(windowID: -1932)
+            settingsManager: WindowSettingsManager(windowID: -1932), refreshAvailableModelsOnInit: false
         )
         defer {
             prompt.cancelInitialModelRefreshForWindowClose()
@@ -82,7 +82,7 @@ final class AutoRecommendationEngineScopedSettingsTests: XCTestCase {
         XCTAssertEqual(probes, startupProbes)
         XCTAssertEqual(devinProbes, startupDevinProbes)
 
-        settings.refreshDirectCLIProviderConnectionState()
+        await settings.refreshDirectCLIProviderConnectionState()
         XCTAssertFalse(settings.agentModeAvailabilityContext.antigravityCLIAvailable)
         XCTAssertTrue(settings.agentModeAvailabilityContext.antigravityAvailable)
         XCTAssertFalse(settings.agentModeAvailabilityContext.devinAvailable)
@@ -92,9 +92,19 @@ final class AutoRecommendationEngineScopedSettingsTests: XCTestCase {
         XCTAssertEqual(devinProbes, startupDevinProbes + 1)
 
         standaloneInstalled = true
-        settings.refreshDirectCLIProviderConnectionState()
+        await settings.refreshDirectCLIProviderConnectionState()
         XCTAssertTrue(settings.agentModeAvailabilityContext.antigravityCLIAvailable)
         XCTAssertTrue(prompt.mcpOracleIsProviderConfigured(for: antigravity))
+        XCTAssertEqual(probes, startupProbes + 2)
+        XCTAssertEqual(devinProbes, startupDevinProbes + 2)
+
+        let cancelled = Task { await settings.refreshDirectCLIProviderConnectionState(afterProviderChange: true) }
+        cancelled.cancel()
+        let didRefreshAfterCancellation = await cancelled.value
+        XCTAssertFalse(didRefreshAfterCancellation)
+        settings.prepareForWindowClose()
+        let didRefreshAfterClose = await settings.refreshDirectCLIProviderConnectionState()
+        XCTAssertFalse(didRefreshAfterClose)
         XCTAssertEqual(probes, startupProbes + 2)
         XCTAssertEqual(devinProbes, startupDevinProbes + 2)
     }
@@ -135,7 +145,7 @@ final class AutoRecommendationEngineScopedSettingsTests: XCTestCase {
         XCTAssertFalse(settings.availableModels.contains { $0.providerType == .antigravity })
     }
 
-    func testRestoringSavedAntigravityDiscoveryRequiresStandaloneCLI() {
+    func testRestoringSavedAntigravityDiscoveryRequiresStandaloneCLI() async {
         let registry = AgentModelCatalogRuntime.shared.acpRegistry
         registry.test_reset(providerID: .antigravity)
         defer { registry.test_reset(providerID: .antigravity) }
@@ -167,7 +177,7 @@ final class AutoRecommendationEngineScopedSettingsTests: XCTestCase {
         XCTAssertEqual(restoredSelection(), .init(agent: .antigravity, modelRaw: model))
         XCTAssertFalse(settings.modelRouterAvailabilityContext.antigravityAvailable)
         standaloneInstalled = false
-        settings.refreshDirectCLIProviderConnectionState()
+        await settings.refreshDirectCLIProviderConnectionState()
         XCTAssertNil(restoredSelection())
         XCTAssertTrue(settings.agentModeAvailabilityContext.antigravityAvailable)
     }
