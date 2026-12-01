@@ -8,6 +8,8 @@ import RepoPromptSettingsCore
 
 @MainActor
 final class ACPIntegratedAgentModeRunner {
+    private let antigravityYoloEnabled: (AgentProviderPermissionProfile) -> Bool
+
     private enum PromptPhase { case setup, entered, providerDispatch }
 
     private enum TransientOperationResult {
@@ -190,8 +192,12 @@ final class ACPIntegratedAgentModeRunner {
     init(
         hooks: AgentModeRunService.Hooks,
         terminalCommitBarrier: AgentRunTerminalCommitBarrier,
-        toolTrackingHooks: AgentToolTrackingHooks
+        toolTrackingHooks: AgentToolTrackingHooks,
+        antigravityYoloEnabled: @escaping (AgentProviderPermissionProfile) -> Bool = { profile in
+            profile.antigravityPermissionLevel(loadUserConfigured: { AntigravityAgentToolPreferences.permissionLevel() }) == .yolo
+        }
     ) {
+        self.antigravityYoloEnabled = antigravityYoloEnabled
         self.hooks = hooks
         self.terminalCommitBarrier = terminalCommitBarrier
         self.toolTrackingHooks = toolTrackingHooks
@@ -1137,7 +1143,15 @@ final class ACPIntegratedAgentModeRunner {
                 await lease.providerInitializationStarted(provider: providerName)
                 guard await admitFresh(.bootstrapStarting) else { return .superseded }
                 log("bootstrap begin", runID: runID)
-                let bootstrap = try await controller.bootstrap()
+                let permitsLaunch: (@MainActor @Sendable () -> Bool)? = if runRequest.agentKind == .antigravity {
+                    { [self, session] in
+                        session.acpController === controller &&
+                            antigravityYoloEnabled(session.permissionProfile) == runRequest.autoApproveAllToolPermissions
+                    }
+                } else {
+                    nil
+                }
+                let bootstrap = try await controller.bootstrap(permitsLaunch: permitsLaunch)
                 providerInitializationCompleted = true
                 await lease.providerInitializationCompleted(provider: providerName, outcome: "ready")
                 log("bootstrap completed sessionID=\(bootstrap.sessionID)", runID: runID)
@@ -1890,15 +1904,17 @@ final class ACPIntegratedAgentModeRunner {
                     try report.validateNoSkippedSelections()
                 },
                 {
+                    guard runRequest.agentKind != .antigravity else { return }
                     await controller.setAutoApproveAllToolPermissions(
                         runRequest.autoApproveAllToolPermissions
                     )
                 },
                 { [self] in
-                    try await applyRequestedSessionModeIfNeeded(
-                        runRequest.sessionModeID,
-                        controller: controller
-                    )
+                    if runRequest.agentKind == .antigravity, let modeID = runRequest.sessionModeID {
+                        try await controller.configureAntigravityPermissionModeForRun(modeID, capturedYolo: runRequest.autoApproveAllToolPermissions)
+                    } else {
+                        try await applyRequestedSessionModeIfNeeded(runRequest.sessionModeID, controller: controller)
+                    }
                 }
             ]
         )
