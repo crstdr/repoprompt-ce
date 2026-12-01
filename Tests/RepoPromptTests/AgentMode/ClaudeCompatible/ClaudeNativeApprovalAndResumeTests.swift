@@ -1734,6 +1734,37 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         await cleanup(f)
     }
 
+    func testMCPSafeDefaultsTurnsClaudeSessionApprovalIntoOneTimeWireAllow() async throws {
+        let writes = ClaudeNativeApprovalAndResumeTests.WrittenLines()
+        let f = try await fixture(mcp: true, config: .agentMode(commandName: "/usr/bin/false", permissionMode: "default"), write: { writes.append($0) })
+        f.session.permissionProfile = .mcpSafeDefaults
+        func permission(_ id: String) -> [String: Any] {
+            ["type": "control_request", "request_id": id, "request": [
+                "subtype": "can_use_tool", "tool_name": "Bash", "input": ["command": "echo fixture"],
+                "permission_suggestions": [["type": "addRules", "destination": "userSettings"]]
+            ]]
+        }
+        try await feed(permission("first"), f.controller)
+        await until("First request is presented for approval") { f.session.pendingApproval?.itemID == "first" }
+        let first = try XCTUnwrap(f.session.pendingApproval)
+        let command = try XCTUnwrap(f.harness.host.runtimeCommand(sessionID: XCTUnwrap(f.session.activeAgentSessionID)))
+        XCTAssertTrue(f.harness.host.interactionRuntime.submitApprovalDecision(
+            command: command, requestID: first.id, decision: .acceptForSession, rememberExplicitSessionApproval: true
+        ))
+        await until("Provider receives the one-time decision") { writes.count == 1 }
+        let frame = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(writes.line(at: 0))) as? [String: Any])
+        let envelope = try XCTUnwrap(frame["response"] as? [String: Any])
+        XCTAssertEqual(envelope["request_id"] as? String, "first")
+        let response = try XCTUnwrap(envelope["response"] as? [String: Any])
+        XCTAssertEqual(response["behavior"] as? String, "allow")
+        XCTAssertNil(response["updatedPermissions"])
+
+        try await feed(permission("second"), f.controller)
+        await until("Same tool still needs a fresh approval") { f.session.pendingApproval?.itemID == "second" }
+        XCTAssertEqual(writes.count, 1, "Safe Defaults must not remember the tool locally")
+        await cleanup(f)
+    }
+
     func testNoiseSubagentsAndReconnectWithoutReplayDoNotCreateAttempts() async throws {
         let f = try await fixture()
         let historical = AgentChatItem.error("persisted history", sequenceIndex: f.session.nextSequenceIndex)

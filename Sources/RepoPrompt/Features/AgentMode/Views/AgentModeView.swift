@@ -2608,7 +2608,8 @@ struct AgentModeChatDetailView: View {
             let runtime = agentModeVM.interactionRuntime
             AgentApprovalCard(
                 request: approval,
-                allowsRememberedDecision: agentModeVM.codexRememberedApprovalAllowed(for: currentTabID),
+                allowsRememberedDecision: agentModeVM.activeSession?.permissionProfile != .mcpSafeDefaults
+                    && agentModeVM.codexRememberedApprovalAllowed(for: currentTabID),
                 onDecision: { decision in
                     guard let command else { return }
                     runtime.submitApprovalDecision(
