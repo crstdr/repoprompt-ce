@@ -111,6 +111,15 @@ package struct DomainWorkspaceStore: Sendable {
         await authority.canonicalWorkspaceSnapshot(workspaceID)
     }
 
+    /// Orders publication against canonical mutations. The callback may hop to the publication
+    /// owner, but must not do I/O or call back into the workspace store while the gate is held.
+    package func withCanonicalWorkspacePublication<Result: Sendable>(
+        _ workspaceID: UUID,
+        _ publish: @Sendable (DomainWorkspaceSnapshot?) async -> Result
+    ) async -> Result {
+        await authority.withCanonicalWorkspacePublication(workspaceID, publish)
+    }
+
     package func agentAdmissionSnapshot(_ workspaceID: UUID) async -> DomainWorkspaceAdmissionSnapshot {
         await authority.agentAdmissionSnapshot(workspaceID)
     }
@@ -442,6 +451,15 @@ actor DomainWorkspaceContextAuthority {
     /// overlay is routing-only and must never leak into recovery health or revision baselines.
     func canonicalWorkspaceSnapshot(_ workspaceID: UUID) -> DomainWorkspaceSnapshot? {
         records[workspaceID].map(makeSnapshot)
+    }
+
+    func withCanonicalWorkspacePublication<Result: Sendable>(
+        _ workspaceID: UUID,
+        _ publish: @Sendable (DomainWorkspaceSnapshot?) async -> Result
+    ) async -> Result {
+        await acquireCatalogMutation()
+        defer { releaseCatalogMutation() }
+        return await publish(canonicalWorkspaceSnapshot(workspaceID))
     }
 
     /// Read and evidence are captured in one actor turn. Routing overlays never participate.

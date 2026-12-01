@@ -108,6 +108,61 @@ import XCTest
             }
         }
 
+        func testAgentOpenRefusesWorkspaceHiddenAfterReloadBeforePublication() async throws {
+            let seeds = Fixture.standardSeeds.map { workspace in
+                var saved = workspace
+                if saved.id == Fixture.requestedID { saved.isSavedWorkspace = true }
+                return saved
+            }
+            try await Fixture.run(seeds: seeds) { f in
+                let window = f.makeWindow()
+                let manager = window.workspaceManager
+                await manager.awaitInitialized()
+                try await f.awaitCaughtUpWithCatalogBaseline(window)
+                let destination = try XCTUnwrap(manager.workspaces.first { $0.id == Fixture.requestedID })
+                let eligible = await manager.agentOpenDestinationIsEligible(destination)
+                XCTAssertTrue(eligible)
+
+                let entered = Signal("agent open reached active workspace publication")
+                let gate = f.makeGate()
+                manager.setWorkspaceSwitchBeforeActiveWorkspacePublicationHandlerForTesting { id in
+                    guard id == destination.id else { return }
+                    entered.fire()
+                    await gate.wait()
+                }
+                defer {
+                    manager.setWorkspaceSwitchBeforeActiveWorkspacePublicationHandlerForTesting(nil)
+                    gate.release()
+                }
+                let recorder = f.makeRecorder(manager: manager)
+                let opening = f.startOwned {
+                    await manager.requestWorkspaceSwitch(to: destination, silent: true, requiresEligibleAgentDestination: true)
+                }
+                try await f.wait(entered)
+                let client = DomainWorkspaceAuthorityClient(store: f.runtime.workspaceStore, windowID: -12062)
+                let snapshot = await client.canonicalWorkspaceSnapshot(destination.id)
+                let record = try XCTUnwrap(snapshot)
+                var hidden = destination
+                hidden.isHiddenInMenus = true
+                let document = try DomainWorkspaceAuthorityClient.document(for: hidden, fileURL: record.document.fileURL)
+                let result = try await client.saveFailClosed(
+                    document, expectedWorkspaceRevision: record.revisions.workingRevision,
+                    expectedContentDigest: record.document.contentDigest
+                )
+                XCTAssertEqual(result.saved?.disposition, .applied)
+                gate.release()
+                let switchResult = await opening.value
+                XCTAssertEqual(switchResult, .blocked("Saved workspace is unavailable."))
+                XCTAssertNotEqual(manager.activeWorkspaceID, destination.id)
+                XCTAssertFalse(recorder.emittedIDs.contains(destination.id))
+
+                manager.setWorkspaceSwitchBeforeActiveWorkspacePublicationHandlerForTesting(nil)
+                let ordinarySwitch = await manager.requestWorkspaceSwitch(to: destination, silent: true)
+                XCTAssertTrue(ordinarySwitch.didSwitch, "Ordinary switches still allow an explicitly selected hidden workspace")
+                XCTAssertEqual(manager.activeWorkspaceID, destination.id)
+            }
+        }
+
         // MARK: Workspace links
 
         func testWorkspaceLinkWaitsForRestoringWindowBeforeOpeningAnother() async throws {

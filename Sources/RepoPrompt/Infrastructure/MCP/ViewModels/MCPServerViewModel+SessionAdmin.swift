@@ -79,13 +79,7 @@ extension MCPServerViewModel {
         try Task.checkCancellation()
         guard eligible() else { return ineligible }
         guard let current = await routing.savedWorkspaceForAgentOpen(id: id, source: window) else { return unavailable }
-        let paths = current.repoPaths
-        let rootsExist = await Task.detached {
-            paths.allSatisfy { path in
-                var directory: ObjCBool = false
-                return FileManager.default.fileExists(atPath: path, isDirectory: &directory) && directory.boolValue
-            }
-        }.value
+        let rootsExist = await WorkspaceManagerViewModel.agentOpenRootsExist(current.repoPaths)
         guard await ServerNetworkManager.shared.overseerWorkspaceOpenRouteToken(
             runID: run, windowID: window.windowID, tabID: endpoint.tabID
         ) == token else { return ineligible }

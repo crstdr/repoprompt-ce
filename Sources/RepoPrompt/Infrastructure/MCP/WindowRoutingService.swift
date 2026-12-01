@@ -1190,17 +1190,23 @@ final class WindowRoutingService: Service {
             }
             try Task.checkCancellation()
             if let existing = readyAgentWorkspaceWindow(workspace.id, excluding: newWindow.windowID) {
-                agentOpen?.reusedWindow = true
-                return existing
+                let eligible = await existing.workspaceManager.agentOpenDestinationIsEligible(workspace)
+                try Task.checkCancellation()
+                guard eligible else { throw MCPError.invalidRequest("Saved workspace is unavailable.") }
+                if readyAgentWorkspaceWindow(workspace.id, excluding: newWindow.windowID) === existing {
+                    agentOpen?.reusedWindow = true
+                    return existing
+                }
             }
         } else {
             await newWindow.workspaceManager.awaitInitialized()
         }
         let switchResult = await newWindow.workspaceManager.requestWorkspaceSwitch(
-            to: workspace, saveState: true, silent: agentOpen != nil
+            to: workspace, saveState: true, silent: agentOpen != nil,
+            requiresEligibleAgentDestination: agentOpen != nil
         )
         if agentOpen != nil {
-            guard !newWindow.isClosing, newWindow.nsWindow != nil,
+            guard switchResult.didSwitch, !newWindow.isClosing, newWindow.nsWindow != nil,
                   newWindow.workspaceManager.activeWorkspaceID == workspace.id
             else {
                 throw MCPError.invalidRequest("Workspace switch was not confirmed.")
@@ -1214,9 +1220,8 @@ final class WindowRoutingService: Service {
     func savedWorkspaceForAgentOpen(id: UUID, source: WindowState) async -> WorkspaceModel? {
         let matches = await loadWorkspaceInventorySnapshot(from: source.workspaceManager, includeHidden: true)
             .filter { $0.id == id }
-        guard let workspace = matches.only, workspace.isSavedWorkspace == true,
-              !workspace.isSystemWorkspace, !workspace.isEphemeral, !workspace.isHiddenInMenus,
-              workspace.consolidatedIntoWorkspaceID == nil else { return nil }
+        guard let workspace = matches.only,
+              WorkspaceManagerViewModel.qualifiesAsAgentOpenDestination(workspace) else { return nil }
         return workspace
     }
 
@@ -1229,7 +1234,13 @@ final class WindowRoutingService: Service {
         try Task.checkCancellation()
         guard canDispatch() else { return .ineligible }
         if let window = readyAgentWorkspaceWindow(workspace.id, preferred: sourceWindowID) {
-            return .alreadyOpen(window.windowID)
+            let eligible = await window.workspaceManager.agentOpenDestinationIsEligible(workspace)
+            try Task.checkCancellation()
+            guard canDispatch() else { return .ineligible }
+            guard eligible else { return .failed }
+            if readyAgentWorkspaceWindow(workspace.id, preferred: sourceWindowID) === window {
+                return .alreadyOpen(window.windowID)
+            }
         }
 
         let cancelledBeforeDispatch = OSAllocatedUnfairLock(initialState: false)

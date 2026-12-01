@@ -72,6 +72,15 @@ struct DomainWorkspaceAuthorityClient {
         await store.canonicalWorkspaceSnapshot(workspaceID)
     }
 
+    func withCanonicalWorkspacePublication<Result: Sendable>(
+        _ workspaceID: UUID,
+        _ publish: @MainActor @Sendable (DomainWorkspaceSnapshot?) -> Result
+    ) async -> Result {
+        await store.withCanonicalWorkspacePublication(workspaceID) { snapshot in
+            await publish(snapshot)
+        }
+    }
+
     func agentAdmissionSnapshot(_ workspaceID: UUID) async -> DomainWorkspaceAdmissionSnapshot {
         await store.agentAdmissionSnapshot(workspaceID)
     }
