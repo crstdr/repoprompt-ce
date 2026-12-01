@@ -3728,6 +3728,17 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     private func setupObservers() {
+        if let securePermissions = providerBindingService.preferences.securePermissions {
+            NotificationCenter.default.publisher(for: .agentPermissionSecureStoreDidChange, object: securePermissions)
+                .filter { notification in
+                    notification.userInfo?[AgentPermissionSecureStoreNotificationKey.domain] as? String == AgentPermissionSecureDomain.antigravity.rawValue
+                }
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in
+                    self?.providerPreferenceDidChange(.antigravity)
+                }
+                .store(in: &cancellables)
+        }
         OracleBackgroundInvocationRegistry.shared.availabilityChanges
             .sink { [weak self] owner in self?.refreshOracleBackgroundCancelTarget(owner: owner) }
             .store(in: &cancellables)

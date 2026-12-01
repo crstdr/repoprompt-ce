@@ -20,6 +20,8 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
     package typealias InterruptOutcome = NativeAgentRuntimeInterruptOutcome
     package typealias ControllerError = NativeAgentRuntimeControllerError
 
+    private var sessionAllowedToolNames: Set<String> = []
+
     private struct PendingPermissionRequest {
         let requestID: String
         let request: [String: Any]
@@ -657,8 +659,20 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
     }
 
     package func respondToPermissionRequest(id: String, decision: AgentApprovalDecision) async {
+        await respondToPermissionRequest(id: id, decision: decision, rememberExplicitSessionApproval: false)
+    }
+
+    package func respondToPermissionRequest(
+        id: String,
+        decision: AgentApprovalDecision,
+        rememberExplicitSessionApproval: Bool
+    ) async {
+        let toolName = pendingPermissionRequests[id].map { Self.permissionToolName(from: $0.request) }
         do {
             try sendPermissionResponse(id: id, decision: decision)
+            if rememberExplicitSessionApproval, decision == .acceptForSession, let toolName, Self.canAutoApprovePermission(for: toolName) {
+                sessionAllowedToolNames.insert(toolName)
+            }
         } catch {
             await failProtocolAndShutdown(
                 message: "Failed to submit Claude approval decision: \(error.localizedDescription)"
@@ -696,6 +710,7 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
             return
         }
         isShuttingDown = true
+        sessionAllowedToolNames.removeAll()
         configurationLifetime = UUID()
         appliedConfigurationProof = nil
         writeRawEventLogRecord(kind: "session.shutdown")
@@ -2294,6 +2309,14 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
             || value.contains("request was aborted")
     }
 
+    private static func permissionToolName(from payload: [String: Any]) -> String {
+        (payload["tool_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    private static func canAutoApprovePermission(for toolName: String) -> Bool {
+        !toolName.isEmpty && toolName != "AskUserQuestion" && toolName != "ExitPlanMode"
+    }
+
     private func handleControlRequest(_ request: ClaudeSDKProtocolCodec.ControlRequest) {
         guard !isShuttingDown else { return }
         // Tool/interaction intent remains activity even when existing policy auto-approves it,
@@ -2330,20 +2353,24 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
                     emit(.approvalCancelled(requestID: receipt))
                 }
             }
-            let toolName = (payload["tool_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let toolName = Self.permissionToolName(from: payload)
             let input = payload["input"] as? [String: Any] ?? [:]
-            if let repoPromptMatch = host.repoPromptPermissionMatch(toolName: toolName, requestPayload: payload) {
+            let repoPromptMatch = host.repoPromptPermissionMatch(toolName: toolName, requestPayload: payload)
+            let fullAccess = config.permissionMode.caseInsensitiveCompare("bypassPermissions") == .orderedSame
+            let sessionAllowed = sessionAllowedToolNames.contains(toolName)
+            if (Self.canAutoApprovePermission(for: toolName) && (fullAccess || sessionAllowed)) || repoPromptMatch != nil {
                 do {
                     let allowResponse = Self.allowPermissionResponsePayload(
                         pendingRequest: payload,
                         includeUpdatedPermissions: false
                     )
-                    writeRawEventLogRecord(kind: "approval.autoApprove.repoPrompt", payload: [
+                    let source = fullAccess ? "fullAccess" : (sessionAllowed ? "session" : "repoPrompt")
+                    writeRawEventLogRecord(kind: "approval.autoApprove.\(source)", payload: [
                         "requestID": request.requestID,
                         "toolName": toolName,
-                        "matchSource": repoPromptMatch.source,
-                        "normalizedToolName": repoPromptMatch.normalizedToolName ?? NSNull(),
-                        "serverIdentifier": repoPromptMatch.serverIdentifier ?? NSNull(),
+                        "matchSource": repoPromptMatch?.source ?? source,
+                        "normalizedToolName": repoPromptMatch?.normalizedToolName ?? NSNull(),
+                        "serverIdentifier": repoPromptMatch?.serverIdentifier ?? NSNull(),
                         "response": allowResponse
                     ] as [String: Any])
                     let encoded = try ClaudeSDKProtocolCodec.encodeControlResponseSuccess(
@@ -2353,7 +2380,9 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
                     try sendLine(encoded, shutdownOnFailure: false)
                 } catch {
                     failProtocolAndShutdownSoon(
-                        message: "Failed auto-approving RepoPrompt Claude permission request: \(error.localizedDescription)"
+                        message: repoPromptMatch == nil
+                            ? "Failed auto-approving Claude permission request: \(error.localizedDescription)"
+                            : "Failed auto-approving RepoPrompt Claude permission request: \(error.localizedDescription)"
                     )
                 }
                 return

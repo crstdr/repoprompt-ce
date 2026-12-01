@@ -58,9 +58,14 @@ package protocol NativeAgentRuntimeControlling: Actor {
     /// Echo the opaque response ID from the emitted approval; never reconstruct it from a
     /// provider wire request ID. Controllers may invalidate it when that request is withdrawn.
     func respondToPermissionRequest(id: String, decision: AgentApprovalDecision) async
+    func respondToPermissionRequest(id: String, decision: AgentApprovalDecision, rememberExplicitSessionApproval: Bool) async
 }
 
 package extension NativeAgentRuntimeControlling {
+    func respondToPermissionRequest(id: String, decision: AgentApprovalDecision, rememberExplicitSessionApproval _: Bool) async {
+        await respondToPermissionRequest(id: id, decision: decision)
+    }
+
     var eventStreamSnapshot: (generation: UInt64, stream: AsyncStream<NativeAgentRuntimeEvent>) {
         get async {
             let stream = await events

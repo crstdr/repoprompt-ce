@@ -8,6 +8,7 @@ import RepoPromptProcess
 package struct AntigravityACPAgentProvider: ACPAgentProvider {
     /// agy ACP 1.5.17 truncates model-facing prompt text after this many UTF-8 bytes.
     package static let maximumPromptTextBytes = 192_000
+    static let yoloLaunchArgument = "--dangerously-skip-permissions"
 
     package let providerID: ACPProviderID = .antigravity
     package let executablePath: String
@@ -62,6 +63,9 @@ package struct AntigravityACPAgentProvider: ACPAgentProvider {
         if managed == nil || isolatedProfile != nil, let cli = installedCLI() {
             let identity = try ExecutableFileIdentity.captureForTrustedPathLaunch(atPath: cli)
             var arguments = ["acp"]
+            if request.autoApproveAllToolPermissions {
+                arguments.append(Self.yoloLaunchArgument)
+            }
             if let isolatedProfile {
                 arguments += ["--gemini-dir", isolatedProfile.path]
             }

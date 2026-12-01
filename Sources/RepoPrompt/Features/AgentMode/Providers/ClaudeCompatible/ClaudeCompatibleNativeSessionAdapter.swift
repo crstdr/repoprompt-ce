@@ -188,6 +188,10 @@ actor ClaudeCompatibleNativeSessionAdapter: NativeAgentRuntimeControlling, MCPRu
         await controller.respondToPermissionRequest(id: id, decision: decision)
     }
 
+    func respondToPermissionRequest(id: String, decision: AgentApprovalDecision, rememberExplicitSessionApproval: Bool) async {
+        await controller.respondToPermissionRequest(id: id, decision: decision, rememberExplicitSessionApproval: rememberExplicitSessionApproval)
+    }
+
     static func streamResult(from providerResult: ClaudeCompatiblePluginStreamResult) -> AIStreamResult {
         ClaudeCompatiblePluginBridge.streamResult(from: providerResult)
     }
