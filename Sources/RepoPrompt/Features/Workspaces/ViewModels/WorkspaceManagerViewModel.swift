@@ -6422,6 +6422,11 @@ class WorkspaceManagerViewModel: ObservableObject {
         return .blocked(report.message)
     }
 
+    /// Fallback recovery never publishes the requested destination, even if the fallback commits.
+    var hasCommittedRequestedWorkspaceSwitch: Bool {
+        committedWorkspaceSwitchOperationID != nil && recoveringWorkspaceSwitchOperationID == nil
+    }
+
     private func cancellationResult(
         operationID: UUID,
         targetWorkspace: WorkspaceModel,

@@ -25,6 +25,89 @@ import XCTest
     final class NewWindowInitialSelectionTests: XCTestCase {
         private typealias Fixture = NewWindowInitialSelectionFixture
 
+        func testCorrelatedOpenDeferralCannotBeClaimedByAnOrdinaryWindow() async throws {
+            try await Fixture.run { fixture in
+                let manager = WindowStatesManager.makeForTesting(
+                    windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent("correlated-open-\(UUID()).json")
+                )
+                let requestID = UUID()
+                let dispatched = Signal("correlated window dispatched")
+                AppWindowOpener.shared.installCorrelatedMainWindow { id in
+                    XCTAssertEqual(id, requestID)
+                    dispatched.fire()
+                }
+                defer { AppWindowOpener.shared.resetForTesting() }
+                let open = Task {
+                    try await manager.openNewMainWindow(
+                        deferringInitialAgentSystemWorkspaceRefresh: true, correlatedRequestID: requestID
+                    )
+                }
+                defer { open.cancel() }
+                try await fixture.wait(dispatched)
+                XCTAssertNil(manager.claimInitialRefreshDeferralForNewWindow())
+                XCTAssertNil(manager.claimInitialRefreshDeferralForNewWindow(requestID: UUID()))
+                XCTAssertEqual(manager.claimInitialRefreshDeferralForNewWindow(requestID: requestID)?.requestID, requestID)
+                open.cancel()
+                do {
+                    _ = try await open.value
+                    XCTFail("The unregistered window should not complete the open")
+                } catch is CancellationError {}
+            }
+        }
+
+        func testCorrelatedOpenWaiterIgnoresRegistrationFromAnotherScene() async throws {
+            try await Fixture.run { fixture in
+                let manager = WindowStatesManager.makeForTesting(
+                    windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent("correlated-waiter-\(UUID()).json")
+                )
+                let requestID = UUID()
+                let dispatched = Signal("window opener called")
+                AppWindowOpener.shared.installCorrelatedMainWindow { _ in dispatched.fire() }
+                defer { AppWindowOpener.shared.resetForTesting() }
+                let opening = Task { try await manager.openNewMainWindow(correlatedRequestID: requestID) }
+                defer { opening.cancel() }
+                try await fixture.wait(dispatched)
+
+                let ordinary = fixture.makeWindow()
+                let exact = WindowState(
+                    domainRuntime: AppDomainRuntimeComposition.shared.runtime,
+                    automaticProviderModelDiscoveryEnabled: false,
+                    openRequestID: requestID
+                )
+                ordinary.windowStatesManager = manager
+                exact.windowStatesManager = manager
+                manager.registerWindowState(ordinary)
+                manager.registerWindowState(exact)
+                defer {
+                    manager.unregisterWindowState(exact)
+                    manager.unregisterWindowState(ordinary)
+                }
+                let opened = try await opening.value
+                XCTAssertTrue(opened === exact)
+            }
+        }
+
+        func testCorrelatedOpenChecksAdmissionBeforeCallingTheOpener() async throws {
+            let manager = WindowStatesManager.makeForTesting(
+                windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent("open-admission-\(UUID()).json")
+            )
+            let requestID = UUID()
+            AppWindowOpener.shared.installCorrelatedMainWindow { _ in
+                XCTFail("A revoked request must never dispatch a SwiftUI open")
+            }
+            defer { AppWindowOpener.shared.resetForTesting() }
+            do {
+                _ = try await manager.openNewMainWindow(
+                    deferringInitialAgentSystemWorkspaceRefresh: true,
+                    correlatedRequestID: requestID,
+                    admitCorrelatedDispatch: { false }
+                )
+                XCTFail("Expected cancellation at the dispatch boundary")
+            } catch is CancellationError {
+                XCTAssertNil(manager.claimInitialRefreshDeferralForNewWindow(requestID: requestID))
+            }
+        }
+
         // MARK: Workspace links
 
         func testWorkspaceLinkWaitsForRestoringWindowBeforeOpeningAnother() async throws {
@@ -2277,6 +2360,7 @@ import XCTest
                 await manager.cancelCurrentWorkspaceSwitchAndReturnToSystem()
                 hydration.gate.release()
                 try await f.wait(recoveryEntered)
+                XCTAssertFalse(manager.hasCommittedRequestedWorkspaceSwitch, "Fallback recovery does not own the requested destination")
 
                 await window.joinDomainWorkspaceBridgeForTesting()
                 let teardown = f.startOwned { await window.tearDown() }

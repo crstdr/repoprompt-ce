@@ -11,6 +11,7 @@ import Foundation
 import Logging
 import MCP
 import Ontology
+import os
 import OSLog
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -1563,8 +1564,25 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         willSet { revokeBecomeOverseerActivationProofs { pendingPolicyApplicationIDByRunID[$0.runID] != newValue[$0.runID] } }
     }
 
-    private var runRoutingAuthorityGenerationByRunID: [UUID: UInt64] = [:] {
-        willSet { revokeBecomeOverseerActivationProofs { runRoutingAuthorityGenerationByRunID[$0.runID] != newValue[$0.runID] } }
+    private let runRoutingAuthorityGenerations = OSAllocatedUnfairLock(initialState: [UUID: UInt64]())
+    private var runRoutingAuthorityGenerationByRunID: [UUID: UInt64] {
+        get { runRoutingAuthorityGenerations.withLock { $0 } }
+        set {
+            let oldValue = runRoutingAuthorityGenerationByRunID
+            revokeBecomeOverseerActivationProofs { oldValue[$0.runID] != newValue[$0.runID] }
+            runRoutingAuthorityGenerations.withLock { $0 = newValue }
+        }
+    }
+
+    /// Share the actor's generation owner, not a cached projection. The callback may only claim
+    /// dispatch; do not run SwiftUI or other application code under this lock.
+    nonisolated func claimWorkspaceOpenDispatch(
+        token: AgentSessionLinkRunCatalogRouteToken,
+        claim: @Sendable () -> Bool
+    ) -> Bool {
+        runRoutingAuthorityGenerations.withLock { generations in
+            generations[token.runID] == token.routingAuthorityGeneration && claim()
+        }
     }
 
     private var revocationFenceGenerationByRunID: [UUID: UInt64] = [:] {
@@ -4469,6 +4487,14 @@ actor ServerNetworkManager: MCPServerConnectionHost {
             else { return nil }
             return .init(connectionID: connectionID, endpoint: endpoint)
         }
+    }
+
+    func overseerWorkspaceOpenRouteToken(
+        runID: UUID, windowID: Int, tabID: UUID
+    ) async -> AgentSessionLinkRunCatalogRouteToken? {
+        guard let token = await authoritativeRunCatalogRouteToken(runID: runID, windowID: windowID, tabID: tabID),
+              let state = runPolicyStateByRunID[runID], state.taskLabelKind != .explore else { return nil }
+        return token
     }
 
     /// Returns exact actor-owned route/policy/connection proof, independently of catalog discovery.

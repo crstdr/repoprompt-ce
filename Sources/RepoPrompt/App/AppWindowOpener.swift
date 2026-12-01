@@ -18,12 +18,31 @@ import SwiftUI
 /// Usage:
 /// 1. A SwiftUI view calls `install(openMainWindow:)` to register the action
 /// 2. Non-SwiftUI code calls `openMainWindow()` to trigger window creation
+struct MainWindowOpenToken: Codable, Hashable {
+    private static let currentLaunch = UUID()
+    private let presentationID: UUID
+    private let correlationID: UUID?
+    private let launch: UUID
+
+    init(requestID: UUID? = nil) {
+        presentationID = UUID()
+        correlationID = requestID
+        launch = Self.currentLaunch
+    }
+
+    /// SwiftUI can restore the value, but the request that scheduled it is process-local.
+    var requestID: UUID? {
+        launch == Self.currentLaunch ? correlationID : nil
+    }
+}
+
 @MainActor
 final class AppWindowOpener: ObservableObject {
     static let shared = AppWindowOpener()
     let commandCenter = CommandCenterWindowOpener()
 
     private var openMainWindowImpl: (() -> Void)?
+    private var openCorrelatedMainWindowImpl: ((UUID) -> Void)?
     @Published private(set) var pendingDockWindowRequestCount = 0
     private var queuedURLWindowInFlight = false
     @Published private(set) var pendingURLWindowRequest = false
@@ -43,6 +62,15 @@ final class AppWindowOpener: ObservableObject {
         }
         for _ in 0 ..< pendingRequestCount {
             openMainWindow()
+        }
+    }
+
+    func install(sceneOpenWindow: OpenWindowAction) {
+        installCorrelatedMainWindow { id in
+            sceneOpenWindow(id: "main", value: MainWindowOpenToken(requestID: id))
+        }
+        install {
+            sceneOpenWindow(id: "main", value: MainWindowOpenToken())
         }
     }
 
@@ -80,6 +108,15 @@ final class AppWindowOpener: ObservableObject {
         impl()
     }
 
+    func installCorrelatedMainWindow(_ open: @escaping (UUID) -> Void) {
+        openCorrelatedMainWindowImpl = open
+    }
+
+    func openCorrelatedMainWindow(requestID: UUID) throws {
+        guard let openCorrelatedMainWindowImpl else { throw WindowOpenError.openerUnavailable }
+        openCorrelatedMainWindowImpl(requestID)
+    }
+
     /// Checks if the opener is ready to create windows.
     var isAvailable: Bool {
         openMainWindowImpl != nil
@@ -92,6 +129,7 @@ final class AppWindowOpener: ObservableObject {
 
         func resetForTesting() {
             openMainWindowImpl = nil
+            openCorrelatedMainWindowImpl = nil
             pendingDockWindowRequestCount = 0
             queuedURLWindowInFlight = false
             pendingURLWindowRequest = false
@@ -122,10 +160,10 @@ struct MainWindowCommands: Commands {
                 opener.requestMainWindowFromDock()
             }
             .onChange(of: opener.pendingURLWindowRequest, initial: true) { _, _ in
-                opener.install { openWindow(id: "main") }
+                opener.install(sceneOpenWindow: openWindow)
             }
             .onChange(of: opener.pendingDockWindowRequestCount, initial: true) { _, _ in
-                opener.install { openWindow(id: "main") }
+                opener.install(sceneOpenWindow: openWindow)
             }
         }
     }
