@@ -2340,7 +2340,7 @@ struct CLIProvidersSettingsView: View {
                         .foregroundColor(.secondary)
                 }
 
-                if viewModel.isAntigravityRuntimeInstalled, AntigravityCLILocator.installedCommand() == nil {
+                if viewModel.isAntigravityRuntimeInstalled, !viewModel.isAntigravityCLIInstalled {
                     Text("Install and sign in with agy to also use Antigravity in Oracle and Built-in Chat.")
                         .font(.caption)
                         .foregroundColor(.secondary)

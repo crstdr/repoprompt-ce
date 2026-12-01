@@ -348,6 +348,7 @@ public class APISettingsViewModel: ObservableObject {
     /// Installed-runtime inputs are refreshed when CLI Providers or Agent Decisions is shown.
     /// They intentionally remain separate from current-process Router verification.
     @Published private(set) var isAntigravityRuntimeInstalled = false
+    @Published private(set) var isAntigravityCLIInstalled = false
     @Published private(set) var isAntigravityConnected = false
     @Published private(set) var isTestingAntigravity = false
     @Published private(set) var antigravityError: String?
@@ -455,7 +456,7 @@ public class APISettingsViewModel: ObservableObject {
             cursorAvailable: isCursorConnected,
             grokBuildAvailable: isGrokBuildConnected,
             antigravityAvailable: isAntigravityRuntimeInstalled,
-            antigravityCLIAvailable: antigravityCLIInstalledProvider(),
+            antigravityCLIAvailable: isAntigravityCLIInstalled,
             devinAvailable: isDevinRuntimeInstalled,
             zaiConfigured: compatibleBackendIsActive(.glmZAI),
             kimiConfigured: compatibleBackendIsActive(.kimi),
@@ -477,11 +478,25 @@ public class APISettingsViewModel: ObservableObject {
         agentAvailability = next
     }
 
-    /// Refreshes the shared predicates used by every direct CLI Provider card. This is UI
-    /// connection state only: routing still validates executable metadata independently.
+    /// Refreshes the availability used by provider cards and model pickers. Launches
+    /// still validate executable metadata independently.
     func refreshDirectCLIProviderConnectionState() {
-        let antigravityInstalled = antigravityRuntimeInstalledProvider()
-        let devinInstalled = devinRuntimeInstalledProvider()
+        let previousStandalone = isAntigravityCLIInstalled
+        let previousDevin = isDevinRuntimeInstalled
+        refreshCLIAvailability(forceDevinRefresh: true)
+        if previousStandalone != isAntigravityCLIInstalled || previousDevin != isDevinRuntimeInstalled {
+            rebuildAvailableModels()
+        }
+    }
+
+    private func refreshCLIAvailability(forceDevinRefresh: Bool = false) {
+        let antigravityCLIInstalled = antigravityCLIInstalledProvider()
+        let antigravityInstalled = antigravityRuntimeInstalledProvider?()
+            ?? (antigravityCLIInstalled || AntigravityRuntimeManager.installedRuntimeSync() != nil)
+        let devinInstalled = devinRuntimeInstalledProvider?() ?? DevinRuntimeLocator.isInstalledSync(forceRefresh: forceDevinRefresh)
+        if isAntigravityCLIInstalled != antigravityCLIInstalled {
+            isAntigravityCLIInstalled = antigravityCLIInstalled
+        }
         if isAntigravityRuntimeInstalled != antigravityInstalled {
             isAntigravityRuntimeInstalled = antigravityInstalled
         }
@@ -540,7 +555,7 @@ public class APISettingsViewModel: ObservableObject {
     /// check succeeds. Compatible backends are loaded from their actual config/secret state
     /// before the validation pass completes.
     var contextBuilderRestorationAvailabilityContext: AgentModelCatalog.AvailabilityContext {
-        verifiedAgentAvailability(antigravityCLIAvailable: antigravityCLIInstalledProvider())
+        verifiedAgentAvailability(antigravityCLIAvailable: isAntigravityCLIInstalled)
     }
 
     private func verifiedAgentAvailability(antigravityCLIAvailable: Bool) -> AgentModelCatalog.AvailabilityContext {
@@ -571,7 +586,7 @@ public class APISettingsViewModel: ObservableObject {
             cursorCLI: recommendationAvailability(isConnected: isCursorConnected, provider: .cursor),
             grokBuildCLI: recommendationAvailability(isConnected: isGrokBuildConnected, provider: .grokBuild),
             openAI: isOpenAIKeyValid ? .ready : (!openAIApiKey.isEmpty ? .configured : .notConfigured),
-            antigravityCLI: isAntigravityConnected && AntigravityCLILocator.installedCommand() != nil
+            antigravityCLI: isAntigravityConnected && isAntigravityCLIInstalled
                 ? .ready : (isAntigravityRuntimeInstalled ? .configured : .notConfigured)
         )
     }
@@ -1141,9 +1156,9 @@ public class APISettingsViewModel: ObservableObject {
     private let aiQueriesService: AIQueriesService
     private let keyManager: KeyManager
     private let cursorModelPollingService: CursorACPModelPollingService
-    private let antigravityRuntimeInstalledProvider: @MainActor () -> Bool
+    private let antigravityRuntimeInstalledProvider: (@MainActor () -> Bool)?
     private let antigravityCLIInstalledProvider: @MainActor () -> Bool
-    private let devinRuntimeInstalledProvider: @MainActor () -> Bool
+    private let devinRuntimeInstalledProvider: (@MainActor () -> Bool)?
     private let codexModelPollingService: CodexModelPollingService
     private let codexManagedAuthRecovery: any CodexManagedAuthRecovering
     private let codexSessionFence: CodexManagedSessionFence
@@ -1165,15 +1180,11 @@ public class APISettingsViewModel: ObservableObject {
         },
         storedDataLoadBoundary: (@MainActor @Sendable () async -> Void)? = nil,
         contextBuilderProviderValidationWillBegin: (@MainActor @Sendable () async -> Void)? = nil,
-        antigravityRuntimeInstalledProvider: @escaping @MainActor () -> Bool = {
-            AntigravityCLILocator.isRuntimeInstalled()
-        },
+        antigravityRuntimeInstalledProvider: (@MainActor () -> Bool)? = nil,
         antigravityCLIInstalledProvider: @escaping @MainActor () -> Bool = {
             AntigravityCLILocator.installedCommand() != nil
         },
-        devinRuntimeInstalledProvider: @escaping @MainActor () -> Bool = {
-            DevinRuntimeLocator.isInstalledSync()
-        }
+        devinRuntimeInstalledProvider: (@MainActor () -> Bool)? = nil
     ) {
         self.aiQueriesService = aiQueriesService
         self.keyManager = keyManager
@@ -1966,7 +1977,7 @@ public class APISettingsViewModel: ObservableObject {
     private func startAntigravityModelsSubscriptionIfNeeded() {
         // The managed legacy runtime can launch OAuth in a browser. Poll it only after
         // the user connects or opens an Agent Mode session.
-        guard AntigravityCLILocator.installedCommand() != nil,
+        guard isAntigravityCLIInstalled,
               AntigravityRuntimeManager.installedRuntimeSync() == nil,
               antigravityModelsTask == nil
         else { return }
@@ -2012,6 +2023,11 @@ public class APISettingsViewModel: ObservableObject {
     }
 
     func updateAvailableModels() async {
+        refreshCLIAvailability()
+        rebuildAvailableModels()
+    }
+
+    private func rebuildAvailableModels() {
         var modelSet = Set<AIModel>()
 
         // ── Key-/token-based providers ─────────────────────────────────────────
@@ -2131,11 +2147,11 @@ public class APISettingsViewModel: ObservableObject {
             modelSet.formUnion(AIModel.modelsForProvider(.grokBuild))
         }
 
-        if AntigravityCLILocator.installedCommand() != nil {
+        if isAntigravityCLIInstalled {
             modelSet.formUnion(AIModel.modelsForProvider(.antigravity))
         }
 
-        if DevinRuntimeLocator.isInstalledSync() {
+        if isDevinRuntimeInstalled {
             modelSet.formUnion(AIModel.modelsForProvider(.devin))
         }
 

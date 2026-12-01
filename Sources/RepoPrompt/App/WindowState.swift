@@ -1314,6 +1314,7 @@ class WindowState: ObservableObject {
         guard !shouldSuppressObservationSideEffects else { return }
         guard isCurrentlyFocused != focused else { return }
         isCurrentlyFocused = focused
+        if focused { apiSettingsViewModel.refreshDirectCLIProviderConnectionState() }
         NotificationService.shared.agentNotifications.visibilityMayHaveChanged()
         workspaceFilesViewModel.setWindowFocused(focused)
         scheduleFocusSideEffects(focused)

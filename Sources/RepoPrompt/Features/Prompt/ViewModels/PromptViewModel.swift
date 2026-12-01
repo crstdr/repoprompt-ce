@@ -6983,10 +6983,10 @@ class PromptViewModel: ObservableObject {
         case .grokBuild:
             return api.isGrokBuildConnected
         case .antigravity:
-            return AntigravityCLILocator.installedCommand() != nil
+            return api.isAntigravityCLIInstalled
                 && ACPAIModelCatalog.antigravityModelOption(for: model.modelName) != nil
         case .devin:
-            return DevinRuntimeLocator.isInstalledSync()
+            return api.isDevinRuntimeInstalled
         }
     }
 
