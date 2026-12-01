@@ -1585,7 +1585,11 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         let listener: ClaudeControllerEventListener
     }
 
-    private func fixture(mcp: Bool = false, write: @escaping @Sendable (Data) throws -> Void = { _ in }) async throws -> Fixture {
+    private func fixture(
+        mcp: Bool = false,
+        config: ClaudeCodeAgentConfig = .discovery(commandName: "/usr/bin/false"),
+        write: @escaping @Sendable (Data) throws -> Void = { _ in }
+    ) async throws -> Fixture {
         let harness = AgentSessionLinkRunnerHarness(headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() })
         let session = harness.host.session(for: UUID())
         // A live provider conversation already has a persistent runtime writer, whether or
@@ -1604,7 +1608,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         let controller = ClaudeNativeProcessSessionController(
             host: ClaudeNativeSessionAppHost(),
             runID: runID, tabID: session.tabID, windowID: 1, workspacePath: nil,
-            config: .discovery(commandName: "/usr/bin/false")
+            config: config
         )
         await controller.test_installConfigurationTransport(write: write)
         session.claudeController = controller
@@ -1712,7 +1716,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
     }
 
     func testApprovalFirstAdoptsBeforePermissionAndStopRetiresListener() async throws {
-        let f = try await fixture()
+        let f = try await fixture(config: .agentMode(commandName: "/usr/bin/false", permissionMode: "default"))
         try await feed(["type": "control_request", "request_id": "permission-first", "request": ["subtype": "can_use_tool", "tool_name": "Bash", "input": ["command": "echo fixture"]]], f.controller)
         await until("Approval-first cannot hang invisibly") { f.session.runState == .waitingForApproval }
         if case let .claudeControl(receipt) = f.session.pendingApproval?.requestID {

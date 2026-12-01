@@ -184,6 +184,10 @@ actor ClaudeCompatibleNativeSessionAdapter: NativeAgentRuntimeControlling, MCPRu
         await task.value
     }
 
+    func autoApproveAdmittedPermissionRequest(id: String, isCurrent: @MainActor @Sendable () -> Bool) async -> Bool {
+        await controller.autoApproveAdmittedPermissionRequest(id: id, isCurrent: isCurrent)
+    }
+
     func respondToPermissionRequest(id: String, decision: AgentApprovalDecision) async {
         await controller.respondToPermissionRequest(id: id, decision: decision)
     }

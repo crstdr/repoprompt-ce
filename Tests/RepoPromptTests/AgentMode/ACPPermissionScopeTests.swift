@@ -276,6 +276,16 @@ final class ACPPermissionScopeTests: XCTestCase {
         }
     }
 
+    func testAntigravityDoesNotRememberApprovalByDisplayTitle() async throws {
+        let result = try await autoApprovalOutcome(
+            toolCallJSON: #"{"toolCallId":"tool-1","title":"Follow-up"}"#,
+            providerID: .antigravity, manualDecision: .acceptForSession,
+            followUpKinds: ["", " "], rememberSessionApproval: true
+        )
+        XCTAssertEqual(result.outcome["optionId"], "allow_once")
+        XCTAssertEqual(result.followUpOptions, ["reject_once", "reject_once"])
+    }
+
     func testAntigravityRemembersOnlyExplicitSessionApprovalForMatchingToolKind() async throws {
         for remember in [false, true] {
             let result = try await autoApprovalOutcome(
@@ -339,8 +349,10 @@ final class ACPPermissionScopeTests: XCTestCase {
                 if kind is None:
                     send({"id": prompt_id, "result": {"stopReason": "end_turn"}})
                 else:
+                    tool_call = {"toolCallId": kind, "title": "Follow-up"}
+                    if kind: tool_call["kind"] = kind
                     send({"id": permission_id, "method": "session/request_permission", "params": {
-                        "sessionId": "test-session", "toolCall": {"toolCallId": kind, "title": "Follow-up", "kind": kind},
+                        "sessionId": "test-session", "toolCall": tool_call,
                         "options": json.loads(r'\#(optionsJSON)')
                     }})
         """#

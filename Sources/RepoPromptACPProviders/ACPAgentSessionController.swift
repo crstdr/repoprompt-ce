@@ -2458,10 +2458,8 @@ package actor ACPAgentSessionController {
         let permissionToolKind = (toolCall["kind"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let sessionToolKey: String? = if provider.providerID != .antigravity || sessionID != self.sessionID {
             nil
-        } else if let permissionToolKind, !permissionToolKind.isEmpty {
-            permissionToolKind == "other" ? nil : "kind:\(permissionToolKind)"
-        } else if let title = (toolCall["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
-            "title:\(title)"
+        } else if let permissionToolKind, !permissionToolKind.isEmpty, permissionToolKind != "other" {
+            permissionToolKind
         } else {
             nil
         }
