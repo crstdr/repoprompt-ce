@@ -98,6 +98,10 @@ final class AgentSessionRunStartRuntime {
         func isCurrent() -> Bool {
             guard owner.sessions[tabID] === session, !owner.isRetiring, !owner.hasReleasedWriterClaims,
                   overflowInputIsAllowed(), resourcesAreCurrent() else { return false }
+            if let id = session.activeAgentSessionID,
+               AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: id)
+               || AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: id)
+            { return false }
             if let writer { return writer.isCurrent }
             // A blank draft has no persistent Writer yet. Its slot still has exact provenance:
             // preparation must not adopt a remove/re-add of the same unbound object.

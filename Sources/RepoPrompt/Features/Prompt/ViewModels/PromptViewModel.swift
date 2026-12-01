@@ -306,7 +306,10 @@ class PromptViewModel: ObservableObject {
     ) -> AgentSessionCascadePlan
     private var composeTabsWillCloseListeners: [UUID: ComposeTabsWillCloseListener] = [:]
     private var composeTabsDidRemoveListeners: [UUID: ComposeTabsDidRemoveListener] = [:]
-    private var composeTabsRemovalPreflight: (token: UUID, hook: ComposeTabsRemovalHook)?
+    typealias ExactStashSettlement = @MainActor () async -> [ComposeTabPostRemovalIssue]
+    typealias PrepareExactStashCleanup = @MainActor ([UUID: UUID?], UUID) -> ExactStashSettlement
+
+    private var composeTabsRemovalPreflight: (token: UUID, hook: ComposeTabsRemovalHook, prepareExactStash: PrepareExactStashCleanup?)?
     var composeTabCascadeResolver: ComposeTabCascadeResolver?
     var stashedTabCascadeResolver: StashedTabCascadeResolver?
     var agentSessionCascadeSnapshotResolver: AgentSessionCascadeSnapshotResolver?
@@ -2754,9 +2757,11 @@ class PromptViewModel: ObservableObject {
     }
 
     @MainActor
-    func setComposeTabsRemovalPreflight(_ hook: @escaping ComposeTabsRemovalHook) -> UUID {
+    func setComposeTabsRemovalPreflight(
+        prepareExactStash: PrepareExactStashCleanup? = nil, _ hook: @escaping ComposeTabsRemovalHook
+    ) -> UUID {
         let token = UUID()
-        composeTabsRemovalPreflight = (token, hook)
+        composeTabsRemovalPreflight = (token, hook, prepareExactStash)
         return token
     }
 
@@ -2824,18 +2829,47 @@ class PromptViewModel: ObservableObject {
         }
     }
 
+    @TaskLocal static var exactRemovalPreflightProof: (@MainActor @Sendable () -> Bool)?
+
+    @TaskLocal private static var stashedTabCleanupProof: (@MainActor @Sendable (UUID) -> Bool)?
+
+    @MainActor
+    static func permitsPostStashCleanup(tabID: UUID) -> Bool {
+        stashedTabCleanupProof?(tabID) ?? true
+    }
+
+    static var hasExactPostStashCleanup: Bool {
+        stashedTabCleanupProof != nil
+    }
+
     @MainActor
     private func runPostProjectionComposeTabCleanup(
         _ tabIDs: Set<UUID>,
         reason: ComposeTabRemovalReason,
-        workspaceID: UUID
+        workspaceID: UUID,
+        expectedStashIDs: [UUID: UUID]? = nil
     ) async -> [ComposeTabPostRemovalIssue] {
         if reason != .stash {
             deleteGitDataForClosingTabs(tabIDs: tabIDs)
         }
-        await notifyComposeTabsWillClose(tabIDs, reason: reason)
-        await cleanupMCPStateForClosingTabs(tabIDs)
-        let issues = await notifyComposeTabsDidRemove(tabIDs, reason: reason, workspaceID: workspaceID)
+        let proof: (@MainActor @Sendable (UUID) -> Bool)? = expectedStashIDs.map { expectedStashIDs in
+            { @MainActor @Sendable tabID in
+                guard let stashID = expectedStashIDs[tabID],
+                      let workspace = self.workspaceManager?.composeTabCarrierWorkspace(workspaceID: workspaceID)?.workspace
+                else { return false }
+                return !workspace.composeTabs.contains { $0.id == tabID }
+                    && workspace.stashedTabs.contains { $0.id == stashID && $0.tab.id == tabID }
+            }
+        }
+        let issues = await Self.$stashedTabCleanupProof.withValue(proof) {
+            await notifyComposeTabsWillClose(tabIDs.filter { Self.permitsPostStashCleanup(tabID: $0) }, reason: reason)
+            await cleanupMCPStateForClosingTabs(tabIDs, includeTabWideRunCleanup: proof == nil) {
+                Self.permitsPostStashCleanup(tabID: $0)
+            }
+            return await notifyComposeTabsDidRemove(
+                tabIDs.filter { Self.permitsPostStashCleanup(tabID: $0) }, reason: reason, workspaceID: workspaceID
+            )
+        }
         #if DEBUG
             for tabID in tabIDs {
                 perfRecorder.markSidebarDeleteFullCleanupComplete(
@@ -4216,6 +4250,7 @@ class PromptViewModel: ObservableObject {
         withIDs ids: Set<UUID>,
         isMutationContextCurrent: (@MainActor () -> Bool)? = nil,
         postPreflightValidation: (@MainActor () -> Bool)? = nil,
+        validateBeforeRequiredSave: (@MainActor () async -> Bool)? = nil,
         expandCascade: Bool = true,
         validateOnly: Bool = false,
         onProjectionRemovalCommitted: ComposeTabsProjectionRemovalCallback? = nil
@@ -4226,6 +4261,7 @@ class PromptViewModel: ObservableObject {
             expandCascade: expandCascade,
             isMutationContextCurrent: isMutationContextCurrent,
             postPreflightValidation: postPreflightValidation,
+            validateBeforeRequiredSave: validateBeforeRequiredSave,
             validateOnly: validateOnly,
             onProjectionRemovalCommitted: onProjectionRemovalCommitted
         )
@@ -4284,6 +4320,7 @@ class PromptViewModel: ObservableObject {
         expandCascade: Bool = true,
         isMutationContextCurrent: (@MainActor () -> Bool)? = nil,
         postPreflightValidation: (@MainActor () -> Bool)? = nil,
+        validateBeforeRequiredSave: (@MainActor () async -> Bool)? = nil,
         validateOnly: Bool = false,
         onProjectionRemovalCommitted: ComposeTabsProjectionRemovalCallback? = nil
     ) async -> ComposeTabMutationReport {
@@ -4313,14 +4350,11 @@ class PromptViewModel: ObservableObject {
             )])
         }
 
-        func mutationOwnerIsCurrent() -> Bool {
+        let mutationContextIsCurrent: @MainActor @Sendable () -> Bool = {
             manager.activeWorkspace?.id == workspace.id
                 && manager.workspaces.indices.contains(index)
                 && manager.workspaces[index].id == workspace.id
-        }
-
-        func mutationContextIsCurrent() -> Bool {
-            mutationOwnerIsCurrent() && (isMutationContextCurrent?() ?? true)
+                && (isMutationContextCurrent?() ?? true)
         }
 
         guard mutationContextIsCurrent() else {
@@ -4383,15 +4417,20 @@ class PromptViewModel: ObservableObject {
             return report
         }
 
+        // Validate asynchronous authority before required persistence. Its final save claim must
+        // remain current through the remaining synchronous commit checks.
+        if let validateBeforeRequiredSave, await !validateBeforeRequiredSave() {
+            return rejection(.mutationContextChanged, message: "Authority changed before required persistence.")
+        }
         // Required persistence must succeed before any runtime teardown or projection mutation.
         guard mutationContextIsCurrent() else {
             return rejection(.mutationContextChanged, message: "The workspace or selection changed before preflight.")
         }
-        switch await runComposeTabsRemovalPreflight(
-            tabsBeingClosed,
-            reason: reason,
-            workspaceID: workspace.id
-        ) {
+        let preflightProof: (@MainActor @Sendable () -> Bool)? = validateBeforeRequiredSave == nil ? nil : mutationContextIsCurrent
+        let preflight = await Self.$exactRemovalPreflightProof.withValue(preflightProof) {
+            await runComposeTabsRemovalPreflight(tabsBeingClosed, reason: reason, workspaceID: workspace.id)
+        }
+        switch preflight {
         case .proceed:
             break
         case let .abort(failure):
@@ -4497,12 +4536,22 @@ class PromptViewModel: ObservableObject {
         report.removedComposeTabIDs.formUnion(tabsBeingClosed)
         report.stashIDsByComposeTabID = newStashIDs
         dirtyTabIDs.subtract(resolvedIDs)
+        // Detach the committed stash's runtime before listeners or activation can restore it.
+        let settleExactStash: ExactStashSettlement? = if reason == .stash, validateBeforeRequiredSave != nil {
+            composeTabsRemovalPreflight?.prepareExactStash?(
+                Dictionary(uniqueKeysWithValues: stashedTabs.filter { newStashIDs[$0.tab.id] == $0.id }.map { ($0.tab.id, $0.tab.activeAgentSessionID) }),
+                workspace.id
+            )
+        } else {
+            nil
+        }
 
         func currentRemovalOwner() -> (index: Int, workspace: WorkspaceModel)? {
             guard manager.activeWorkspaceID == workspace.id else { return nil }
             return manager.composeTabCarrierWorkspace(workspaceID: workspace.id)
         }
-        func supersededContinuation() -> ComposeTabMutationReport {
+        func supersededContinuation() async -> ComposeTabMutationReport {
+            if let settleExactStash { await report.cleanupIssues.append(contentsOf: settleExactStash()) }
             // The removal publication already happened. Preserve that receipt while refusing
             // to apply selection or editor state through a replacement owner.
             report.cleanupIssues.append(contentsOf: tabsBeingClosed.map {
@@ -4513,10 +4562,10 @@ class PromptViewModel: ObservableObject {
         guard let published = currentRemovalOwner(),
               published.workspace.composeTabs == tabs, published.workspace.stashedTabs == stashedTabs,
               published.workspace.activeComposeTabID == previousActiveID
-        else { return supersededContinuation() }
+        else { return await supersededContinuation() }
         if tabs.isEmpty {
             await appendReplacementBlankComposeTabIfNeeded(manager: manager, workspaceIndex: published.index)
-            guard let current = currentRemovalOwner() else { return supersededContinuation() }
+            guard let current = currentRemovalOwner() else { return await supersededContinuation() }
             loadComposeTabsFromWorkspace(current.workspace)
             onProjectionRemovalCommitted?(tabsBeingClosed)
             #if DEBUG
@@ -4533,8 +4582,10 @@ class PromptViewModel: ObservableObject {
             await report.cleanupIssues.append(contentsOf: runPostProjectionComposeTabCleanup(
                 tabsBeingClosed,
                 reason: reason,
-                workspaceID: workspace.id
+                workspaceID: workspace.id,
+                expectedStashIDs: reason == .stash && validateBeforeRequiredSave != nil ? newStashIDs : nil
             ))
+            if let settleExactStash { await report.cleanupIssues.append(contentsOf: settleExactStash()) }
             if reason == .close, expandCascade, !archivedTargetsToDelete.isEmpty {
                 await report.merge(deleteResolvedStashedTabs(
                     targets: archivedTargetsToDelete,
@@ -4581,7 +4632,7 @@ class PromptViewModel: ObservableObject {
             activeComposeTabID = newActiveID
         }
 
-        guard let current = currentRemovalOwner() else { return supersededContinuation() }
+        guard let current = currentRemovalOwner() else { return await supersededContinuation() }
         loadComposeTabsFromWorkspace(current.workspace)
         onProjectionRemovalCommitted?(tabsBeingClosed)
         #if DEBUG
@@ -4598,8 +4649,10 @@ class PromptViewModel: ObservableObject {
         await report.cleanupIssues.append(contentsOf: runPostProjectionComposeTabCleanup(
             tabsBeingClosed,
             reason: reason,
-            workspaceID: workspace.id
+            workspaceID: workspace.id,
+            expectedStashIDs: reason == .stash && validateBeforeRequiredSave != nil ? newStashIDs : nil
         ))
+        if let settleExactStash { await report.cleanupIssues.append(contentsOf: settleExactStash()) }
         if reason == .close, expandCascade, !archivedTargetsToDelete.isEmpty {
             await report.merge(deleteResolvedStashedTabs(
                 targets: archivedTargetsToDelete,
@@ -4611,13 +4664,19 @@ class PromptViewModel: ObservableObject {
     }
 
     @MainActor
-    private func cleanupMCPStateForClosingTabs(_ tabIDs: Set<UUID>) async {
+    private func cleanupMCPStateForClosingTabs(
+        _ tabIDs: Set<UUID>, includeTabWideRunCleanup: Bool, isCurrent: (UUID) -> Bool
+    ) async {
         guard !tabIDs.isEmpty else { return }
         guard let windowState = WindowStatesManager.shared.allWindows.first(where: { $0.windowID == windowID }) else { return }
 
-        for tabID in tabIDs {
+        for tabID in tabIDs where isCurrent(tabID) {
             windowState.mcpServer.purgeClosedTabContext(route: windowState.mcpServer.routeResources, tabID: tabID)
-            await ServerNetworkManager.shared.cleanupRunRoutingState(forTabID: tabID, windowID: windowID)
+            // Identity-checked stash cleanup leaves run routing to the Agent removal listener, which
+            // has the original run ID. A later network-actor tab sweep could catch a restored route.
+            if includeTabWideRunCleanup {
+                await ServerNetworkManager.shared.cleanupRunRoutingState(forTabID: tabID, windowID: windowID)
+            }
         }
     }
 

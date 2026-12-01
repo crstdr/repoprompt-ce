@@ -8,6 +8,23 @@ import XCTest
 final class SessionAdminToolCatalogPolicyTests: XCTestCase {
     private let toolName = MCPWindowToolName.sessionAdmin
 
+    func testCleanupSubagentsHasDistinctNormalizedOperationIdentity() throws {
+        let toolName = MCPWindowToolName.agentManage
+        let definition = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: toolName))
+        let properties = try XCTUnwrap(definition.inputSchema.objectValue?["properties"]?.objectValue)
+        XCTAssertTrue(properties["op"]?.objectValue?["enum"]?.arrayValue?.contains(.string("cleanup_subagents")) == true)
+        XCTAssertEqual(properties["action"]?.objectValue?["enum"], .array([.string("delete"), .string("archive")]))
+        XCTAssertTrue(definition.description.contains("- `cleanup_subagents`: Delete or archive your inactive direct MCP subagents. Requires action; limit 1–256 (100)."))
+        XCTAssertEqual(
+            MCPDomainToolCatalog.operationIdentity(for: toolName, input: .value(" CLEANUP_SUBAGENTS ")).normalizedOperation,
+            "cleanup_subagents"
+        )
+        XCTAssertEqual(
+            MCPDomainToolCatalog.operationIdentity(for: toolName, input: .value("cleanup_sessions")).normalizedOperation,
+            "cleanup_sessions"
+        )
+    }
+
     // MARK: - Canonical entry
 
     func testCanonicalEntryFollowsAgentSessionLinkWithItsOwnCapability() throws {
