@@ -330,22 +330,53 @@ final class ACPToolObservationCorrelationTests: XCTestCase {
             )
             let (harness, session, runner) = fixture(toolTrackingHooks: hooks, agent: .antigravity)
             let tracker = UUID()
-            let output = #"{"accepted":true}"#
+            let output = #"{"result":"done"}"#
+            let name = "mcp_RepoPromptCE_self_noop"
+            let input = ["toolSummary": "Quietly close routine wake"]
+            let order = trackerFirst ? "host first" : "ACP first"
             func deliverTracker() {
                 runner.testHandleTrackerToolCall(invocationID: tracker, toolName: "self_noop", args: [:], session: session)
                 runner.testHandleTrackerToolResult(invocationID: tracker, toolName: "self_noop", args: [:], resultJSON: output, isError: false, session: session)
             }
             if trackerFirst { deliverTracker() }
-            try deliverAntigravity("native", status: "pending", name: "mcp_RepoPromptCE_self_noop", runner: runner, session: session)
+            try deliverAntigravity("native", status: "in_progress", name: name, input: input, isStart: true, runner: runner, session: session)
             let rowID = try XCTUnwrap(session.items.first?.id)
-            try deliverAntigravity("native", status: "in_progress", name: "mcp_RepoPromptCE_self_noop", runner: runner, session: session)
+            try deliverAntigravity("native", status: "pending", name: name, input: input, isStart: false, runner: runner, session: session)
+            try deliverAntigravity("native", status: "in_progress", name: name, input: input, runner: runner, session: session)
             if !trackerFirst { deliverTracker() }
-            try deliverAntigravity("native", status: "completed", runner: runner, session: session)
-            XCTAssertEqual(session.items.map(\.id), [rowID])
-            XCTAssertEqual(session.items.map(\.toolName), ["self_noop"])
-            XCTAssertEqual(session.items.first?.toolResultJSON, output)
-            XCTAssertEqual(accountedOutputs.count, 1)
+            try deliverAntigravity("native", status: "completed", name: name, input: input, output: output, runner: runner, session: session)
+
+            var items = session.items
+            let repaired = AgentSessionStreamRuntime.finalizePendingToolCallsInItems(
+                &items,
+                terminalState: .completed,
+                includeExplicitRepoPromptToolCalls: true,
+                maxSequenceIndexExclusive: nil
+            )
+            XCTAssertEqual(repaired, 0, order)
+            XCTAssertEqual(items.map(\.id), [rowID], order)
+            XCTAssertEqual(items.map(\.toolName), ["self_noop"], order)
+            XCTAssertEqual(items.map(\.toolResultJSON), [output], order)
+            XCTAssertEqual(try AgentTranscriptToolNormalizer.toolExecution(for: XCTUnwrap(items.first))?.status, .success, order)
+            XCTAssertEqual(accountedOutputs.count, 1, order)
             withExtendedLifetime(harness) {}
+        }
+    }
+
+    func testAntigravityUnqualifiedSummaryDoesNotClaimHostRow() throws {
+        for trackerFirst in [false, true] {
+            let (harness, session, runner) = fixture(agent: .antigravity)
+            defer { withExtendedLifetime(harness) {} }
+            let tracker = UUID()
+            func deliverTracker() {
+                runner.testHandleTrackerToolCall(invocationID: tracker, toolName: "self_noop", args: [:], session: session)
+                runner.testHandleTrackerToolResult(invocationID: tracker, toolName: "self_noop", args: [:], resultJSON: #"{"result":"done"}"#, isError: false, session: session)
+            }
+            if trackerFirst { deliverTracker() }
+            try deliverAntigravity("unqualified", status: "pending", name: "self_noop", input: ["toolSummary": "Call self_noop"], runner: runner, session: session)
+            if !trackerFirst { deliverTracker() }
+            XCTAssertEqual(session.items.count, 2, trackerFirst ? "host first" : "ACP first")
+            XCTAssertEqual(session.items.first(where: { $0.toolInvocationID == tracker })?.toolResultJSON, #"{"result":"done"}"#)
         }
     }
 
@@ -372,20 +403,31 @@ final class ACPToolObservationCorrelationTests: XCTestCase {
     }
 
     private func deliverAntigravity(
-        _ id: String, status: String, name: String? = nil, runner: ACPIntegratedAgentModeRunner, session: AgentTabSession
+        _ id: String,
+        status: String,
+        name: String? = nil,
+        input: [String: Any] = [:],
+        output: String? = nil,
+        isStart: Bool? = nil,
+        runner: ACPIntegratedAgentModeRunner,
+        session: AgentTabSession
     ) throws {
-        let event = try antigravityEvent(id, status: status, name: name)
+        let event = try antigravityEvent(id, status: status, name: name, input: input, output: output, isStart: isStart)
         XCTAssertTrue(runner.handleToolStreamEvent(event, session: session))
     }
 
-    private func antigravityEvent(_ id: String, status: String, name: String?) throws -> AgentToolStreamEvent {
-        var payload: [String: Any] = ["sessionUpdate": status == "pending" ? "tool_call" : "tool_call_update", "toolCallId": id, "status": status]
+    private func antigravityEvent(
+        _ id: String, status: String, name: String?, input: [String: Any] = [:], output: String? = nil, isStart: Bool? = nil
+    ) throws -> AgentToolStreamEvent {
+        let update = (isStart ?? (status == "pending")) ? "tool_call" : "tool_call_update"
+        var payload: [String: Any] = ["sessionUpdate": update, "toolCallId": id, "status": status]
         if let name {
-            payload["toolName"] = name
+            payload["name"] = name
             payload["title"] = "Run \(name)"
             payload["kind"] = "other"
-            payload["rawInput"] = [String: Any]()
+            payload["rawInput"] = input
         }
+        payload["rawOutput"] = output
         let events = ACPDefaultSessionUpdateNormalizer.normalize(payload, providerID: .antigravity)
         return try XCTUnwrap(events.compactMap { event in
             guard case let .stream(result) = event else { return nil }
