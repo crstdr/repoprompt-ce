@@ -43,7 +43,7 @@ struct CommandCenterRootView: View {
         }
         .frame(minWidth: 900, minHeight: 600)
         .onAppear {
-            AppWindowOpener.shared.install { openWindow(id: "main") }
+            AppWindowOpener.shared.install(sceneOpenWindow: openWindow)
             AppWindowOpener.shared.commandCenter.install { openWindow(id: "command-center") }
             installCreationCallback()
             if settings.experimentalCommandCenter() { model.start()

@@ -643,6 +643,8 @@ class WindowState: ObservableObject {
     private(set) var claimedInitialRefreshDeferralID: UUID?
     private(set) var claimedInitialRefreshDeferralWaiterID: UUID?
 
+    let openRequestID: UUID?
+
     // MARK: - Initialization
 
     convenience init(automaticProviderModelDiscoveryEnabled: Bool = true) {
@@ -655,13 +657,18 @@ class WindowState: ObservableObject {
         )
     }
 
-    convenience init(domainRuntime: MCPDomainRuntime, automaticProviderModelDiscoveryEnabled: Bool = true) {
+    convenience init(
+        domainRuntime: MCPDomainRuntime,
+        automaticProviderModelDiscoveryEnabled: Bool = true,
+        openRequestID: UUID? = nil
+    ) {
         self.init(
             contextBuilderProviderFactory: nil,
             loadStoredAPISettingsDataOnInit: true,
             codexModelPollingService: .shared,
             automaticProviderModelDiscoveryEnabled: automaticProviderModelDiscoveryEnabled,
-            domainRuntimeOverride: domainRuntime
+            domainRuntimeOverride: domainRuntime,
+            openRequestID: openRequestID
         )
     }
 
@@ -840,8 +847,10 @@ class WindowState: ObservableObject {
         agentModeViewModelFactory: WindowStateCompositionFactory.AgentModeViewModelFactory? = nil,
         sessionRuntimeWorkspace: WorkspaceModel? = nil,
         borrowedAPISettingsViewModel: APISettingsViewModel? = nil,
-        managedSettingsLease: APISettingsRuntimeLease? = nil
+        managedSettingsLease: APISettingsRuntimeLease? = nil,
+        openRequestID: UUID? = nil
     ) {
+        self.openRequestID = openRequestID
         self.managedSettingsLease = managedSettingsLease
         isPreparedSessionOwner = sessionRuntimeWorkspace != nil
         compositionDomainRuntime = domainRuntimeOverride
@@ -849,7 +858,8 @@ class WindowState: ObservableObject {
         windowID = WindowState.allocateWindowID()
         let manager = WindowStatesManager.shared
 
-        let claimedInitialRefreshDeferral = sessionRuntimeWorkspace == nil ? manager.claimInitialRefreshDeferralForNewWindow() : nil
+        let claimedInitialRefreshDeferral = sessionRuntimeWorkspace == nil
+            ? manager.claimInitialRefreshDeferralForNewWindow(requestID: openRequestID) : nil
         let deferredInitialAgentSystemWorkspaceRefresh = sessionRuntimeWorkspace != nil || claimedInitialRefreshDeferral != nil
         claimedInitialRefreshDeferralID = claimedInitialRefreshDeferral?.id
         claimedInitialRefreshDeferralWaiterID = claimedInitialRefreshDeferral?.waiterID

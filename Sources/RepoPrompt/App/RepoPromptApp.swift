@@ -148,10 +148,10 @@ struct RepoPromptSwiftUIApp: App {
     // MARK: - Body
 
     var body: some Scene {
-        WindowGroup(id: "main") {
+        WindowGroup(id: "main", for: MainWindowOpenToken.self) { token in
             // IMPORTANT: Each time a new SwiftUI window/scene is created,
             // we instantiate a fresh WindowContentView (and thus a new WindowState)
-            WindowContentView()
+            WindowContentView(openRequestID: token.wrappedValue.requestID)
                 .environment(\.navigateToLoadedAgentSession) { sessionID in
                     await AppDeepLinkRouter.shared.routeLoadedAgentSession(sessionID: sessionID)
                 }
@@ -165,6 +165,7 @@ struct RepoPromptSwiftUIApp: App {
                 .environment(\.font, fontScale.preset.font)
                 .environment(\.repoPromptFontScalePreset, fontScale.preset)
         }
+        defaultValue: { MainWindowOpenToken() }
         .handlesExternalEvents(matching: [])
         // .windowStyle(.hiddenTitleBar)
         .windowStyle(.automatic)
