@@ -2793,12 +2793,13 @@ package actor ACPAgentSessionController {
                 supersededPromptRequestKey = activePromptRequestKey
                 supersededPromptTurnID = activePromptTurnID
                 self.activePromptTurnID = dispatch.turnID
+                // The pipe writer reports errno, not whether a prefix was written.
+                dispatch.receipt?.noteWriteAttempted()
             } else if activePromptTurnID != dispatch.turnID {
                 throw ControllerError.invalidState(expected: "current Antigravity prompt", actual: state)
             }
             activePromptRequestKey = requestKey
         }
-        dispatch.receipt?.noteWriteAttempted()
     }
 
     private func sendJSONLine(_ payload: [String: Any], onWriteAttempt: (() throws -> Void)? = nil) throws {
