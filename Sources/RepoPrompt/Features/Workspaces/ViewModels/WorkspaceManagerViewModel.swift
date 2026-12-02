@@ -6493,7 +6493,7 @@ class WorkspaceManagerViewModel: ObservableObject {
     }
 
     static func qualifiesAsAgentOpenDestination(_ workspace: WorkspaceModel) -> Bool {
-        workspace.isSavedWorkspace == true && !workspace.isSystemWorkspace && !workspace.isEphemeral
+        !workspace.isTemporaryWorkspace && !workspace.isSystemWorkspace
             && !workspace.isHiddenInMenus && workspace.consolidatedIntoWorkspaceID == nil
     }
 
@@ -6540,7 +6540,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                 guard let metadata = snapshot?.document.metadata,
                       metadata.workspaceID == id, metadata.repoPaths == paths,
                       !self.pendingConsolidatedRestoreIDs.contains(id), !Task.isCancelled,
-                      metadata.isSavedWorkspace == true, !metadata.isSystemWorkspace, !metadata.isEphemeral,
+                      !metadata.isTemporaryWorkspace, !metadata.isSystemWorkspace,
                       !metadata.isHiddenInMenus, metadata.consolidatedIntoWorkspaceID == nil else { return false }
                 return publish()
             }
