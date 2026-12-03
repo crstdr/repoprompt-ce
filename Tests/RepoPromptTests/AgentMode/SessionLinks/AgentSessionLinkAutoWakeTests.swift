@@ -7993,6 +7993,95 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
 
     // MARK: - Periodic idle scheduling and shared dispatch ownership
 
+    func testGlobalPauseKeepsNoticesAndAllowsManualWakeOrNormalResume() throws {
+        let settings = GlobalSettingsStore.shared
+        let previous = settings.scalarPreferences.agentMode?.automaticWakesPaused
+        defer { settings.updateAgentModeScalar(commit: false) { $0.automaticWakesPaused = previous } }
+        for useAttention in [false, true] {
+            settings.setAutomaticWakesPaused(true, commit: false)
+            let fixture = try makeFixture()
+            let runtime = fixture.viewModel.linkExecutionRuntime
+            let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.viewModel, tabID: fixture.tabID)
+            defer { runtime.cancelAgentSessionLinkAutoWake(for: endpoint, reason: .eligibilityLost) }
+            try publishInventory(fixture, revision: 1)
+            fixture.session.oversight.autoWakeOnUpdates = true
+            try publishLane(
+                fixture,
+                linkSetRevision: 1,
+                queueRevision: 1,
+                attentionRequests: useAttention ? [Self.attentionRequest(0)] : []
+            )
+            XCTAssertNil(fixture.session.oversight.pendingAutoWake)
+            let retained = try XCTUnwrap(fixture.viewModel.agentSessionLinkPassiveNoticesBySessionID[fixture.sessionID])
+            XCTAssertTrue(retained.hasDeliverableContent)
+            XCTAssertNil(fixture.session.oversight.lastOversightWakeDispatch)
+
+            if useAttention {
+                XCTAssertEqual(runtime.agentSessionLinkRequestManualWakeNow(for: endpoint), .scheduled)
+                let manual = try XCTUnwrap(fixture.session.oversight.pendingAutoWake)
+                XCTAssertTrue(manual.isManual)
+                XCTAssertTrue(try driveToPhysicalDispatch(fixture, wakeID: manual.wakeID))
+                runtime.agentSessionLinkRecordPhysicalDispatchFailure(for: fixture.session, dispatchID: .autoWake(wakeID: manual.wakeID))
+            } else {
+                settings.setAutomaticWakesPaused(false, commit: false)
+                let wake = try XCTUnwrap(fixture.session.oversight.pendingAutoWake)
+                XCTAssertFalse(wake.isManual)
+                XCTAssertEqual(fixture.viewModel.agentSessionLinkPassiveNoticesBySessionID[fixture.sessionID], retained)
+                XCTAssertFalse(fixture.session.oversight.autoWakeReevaluationOwed)
+            }
+        }
+    }
+
+    func testGlobalPauseRejectsStaleKeepAliveDeadlineAndResumesWithFreshInterval() throws {
+        let settings = GlobalSettingsStore.shared
+        let previous = settings.scalarPreferences.agentMode?.automaticWakesPaused
+        settings.setAutomaticWakesPaused(false, commit: false)
+        defer { settings.updateAgentModeScalar(commit: false) { $0.automaticWakesPaused = previous } }
+        let (fixture, clock, endpoint) = try periodicFixture()
+        let runtime = fixture.viewModel.linkExecutionRuntime
+        defer { fixture.session.oversight.retirePeriodicScheduling() }
+        let oldDeadline = try XCTUnwrap(fixture.session.oversight.periodicDeadline)
+        let oldToken = try XCTUnwrap(fixture.session.oversight.periodicDeadlineToken)
+        settings.setAutomaticWakesPaused(true, commit: false)
+        XCTAssertNil(fixture.session.oversight.periodicDeadline)
+        clock.advanceWithoutFiring(seconds: 1800)
+        runtime.agentSessionLinkPeriodicWakeDeadline(endpoint: endpoint, token: oldToken, deadline: oldDeadline)
+        runtime.agentSessionLinkReconcilePeriodicWake(for: endpoint)
+        XCTAssertNil(fixture.session.oversight.periodicDeadline)
+        XCTAssertNil(fixture.session.oversight.pendingAutoWake)
+        settings.setAutomaticWakesPaused(false, commit: false)
+        XCTAssertEqual(fixture.session.oversight.periodicDeadline, clock.instant.advanced(by: .seconds(600)))
+        XCTAssertNotEqual(fixture.session.oversight.periodicDeadlineToken, oldToken)
+        XCTAssertNil(fixture.session.oversight.pendingAutoWake)
+    }
+
+    func testGlobalPausePreservesInFlightWakeAndRoutineSpacing() throws {
+        let settings = GlobalSettingsStore.shared
+        let previous = settings.scalarPreferences.agentMode?.automaticWakesPaused
+        settings.setAutomaticWakesPaused(false, commit: false)
+        defer { settings.updateAgentModeScalar(commit: false) { $0.automaticWakesPaused = previous } }
+        let fixture = try makeFixture()
+        let clock = installSnoozeClock(fixture)
+        let runtime = fixture.viewModel.linkExecutionRuntime
+        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.viewModel, tabID: fixture.tabID)
+        try publishInventory(fixture, revision: 1)
+        fixture.session.oversight.autoWakeOnUpdates = true
+        try publishLane(fixture, linkSetRevision: 1, queueRevision: 1)
+        let wake = try XCTUnwrap(fixture.session.oversight.pendingAutoWake)
+        XCTAssertTrue(try driveToPhysicalDispatch(fixture, wakeID: wake.wakeID))
+        let dispatchID = AgentSessionLinkPromptDispatchID.autoWake(wakeID: wake.wakeID)
+        XCTAssertTrue(fixture.viewModel.agentSessionLinkSetRoutineWakeInterval(enabled: true, seconds: 300, for: endpoint))
+        settings.setAutomaticWakesPaused(true, commit: false)
+        XCTAssertEqual(fixture.session.oversight.pendingAutoWake?.phase, .dispatching)
+        XCTAssertTrue(runtime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: dispatchID))
+        runtime.agentSessionLinkRecordPhysicalDispatchFailure(for: fixture.session, dispatchID: dispatchID)
+        try publishLane(fixture, linkSetRevision: 1, queueRevision: 2, edgeSequenceOffset: 1)
+        clock.advanceWithoutFiring(seconds: 120)
+        settings.setAutomaticWakesPaused(false, commit: false)
+        XCTAssertNil(fixture.session.oversight.pendingAutoWake)
+        XCTAssertNotNil(fixture.session.oversight.snoozeDeadlineTask, "Resume defers the retained update to the original spacing boundary")
+    }
+
     func testUnlinkedKeepAliveReachesNativeProviderWithoutCatalog() async throws {
         // Startup can reload connection flags. Use the test runner's isolated defaults, never
         // a real CLI connection or the user's defaults, and restore the fixture flag on exit.

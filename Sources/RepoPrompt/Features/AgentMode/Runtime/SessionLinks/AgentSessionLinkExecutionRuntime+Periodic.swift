@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
 
 extension AgentSessionLinkExecutionRuntime {
     static let periodicWakeMessage = "[Periodic wake-up. Perform only checks or follow-ups previously requested by the user. If none are due, take no action and return to idle.]"
@@ -18,9 +19,11 @@ extension AgentSessionLinkExecutionRuntime {
     }
 
     func agentSessionLinkPeriodicWakeIsEligible(
-        _ session: TabSession, endpoint: DomainAgentSessionLinkEndpointIdentity
+        _ session: TabSession, endpoint: DomainAgentSessionLinkEndpointIdentity,
+        ignoresAutomaticWakePause: Bool = false
     ) -> Bool {
-        guard !session.claudeContextBlocksAutoWake,
+        guard ignoresAutomaticWakePause || !GlobalSettingsStore.shared.automaticWakesPaused(),
+              !session.claudeContextBlocksAutoWake,
               session.oversight.periodicIdleWakeEnabled,
               session.permitsBoundOperationAndSave,
               admit(endpoint: endpoint)?.writer.session === session

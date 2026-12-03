@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -97,11 +98,16 @@ final class AgentSessionLinkExecutionRuntime {
     /// Display labels are optional and never participate in authority or receipt qualification.
     var displayProps: (@MainActor (DomainAgentSessionLinkEndpointIdentity) -> AgentMonitorPillProps?)?
 
+    private var automaticWakePauseObservation: AnyCancellable?
+
     init(scope: AgentSessionRuntimeStore.Scope, routeID: Int, commands: Commands, diagnostics: any AgentSessionLinkCatalogEventSink) {
         self.scope = scope
         self.routeID = routeID
         self.commands = commands
         catalogDiagnosticsSink = diagnostics
+        automaticWakePauseObservation = GlobalSettingsStore.shared.automaticWakePauseChanges.sink { [weak self] paused in
+            MainActor.assumeIsolated { self?.agentSessionLinkAutomaticWakePauseDidChange(paused) }
+        }
     }
 
     var sessions: [UUID: AgentTabSession] {
