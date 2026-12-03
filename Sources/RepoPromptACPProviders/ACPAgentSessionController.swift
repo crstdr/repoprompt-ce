@@ -2397,7 +2397,11 @@ package actor ACPAgentSessionController {
             {
                 result.antigravityQuietEvidence = evidence
                 normalizedEvents[0] = .stream(result)
-            } else {
+            } else if !normalizedEvents.contains(where: { event in
+                guard case let .stream(result) = event else { return false }
+                return result.type == "tool_call" || result.type == "tool_result"
+            }) {
+                // An unmarked tool event already vetoes quiet. Preserve its existing stream order.
                 normalizedEvents.insert(.stream(AIStreamResult(type: "event", text: nil)), at: 0)
             }
         }

@@ -691,7 +691,8 @@ extension AgentQuietCheckInLifecycleTests {
             if !expected {
                 XCTAssertTrue(events.contains { event in
                     guard case let .stream(result) = event else { return false }
-                    return result.type == "event"
+                    return result.antigravityQuietEvidence == nil
+                        && ["event", "tool_call", "tool_result"].contains(result.type)
                 }, "Invalid wire tool activity must reach the quiet veto")
             }
         }
