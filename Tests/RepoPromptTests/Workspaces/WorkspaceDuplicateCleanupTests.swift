@@ -50,8 +50,10 @@ import XCTest
 
         func testLegacyGlobalStorageMoveUpdatesRenamedWorkspaceWitnessAndSidecarDestination() async throws {
             let original = WorkspaceModel(name: "Before relocation", repoPaths: [])
+            let alreadyMoved = WorkspaceModel(name: "Moved before earlier attempt failed", repoPaths: [])
             try writeWorkspace(original)
-            try writeLegacyIndex([original])
+            try writeWorkspace(alreadyMoved)
+            try writeLegacyIndex([original, alreadyMoved])
             let manager = makeManager(windowID: -786)
             await manager.awaitInitialized()
             XCTAssertTrue(manager.supportsGlobalStorageRelocation)
@@ -63,8 +65,20 @@ import XCTest
             manager.workspaces[index] = renamed
             manager.activeWorkspace = renamed
 
-            try manager.updateGlobalStoragePath(storageRoot.appendingPathComponent("relocated", isDirectory: true))
+            let selectedRoot = storageRoot.appendingPathComponent("relocated", isDirectory: true)
+            let expectedRoot = AppProfileLocations.current.customWorkspaceDirectory(selectedDirectory: selectedRoot)
+            let priorDirectory = expectedRoot.appendingPathComponent(manager.directoryName(for: alreadyMoved), isDirectory: true)
+            let priorDocument = priorDirectory.appendingPathComponent("workspace.json")
+            // Reproduce the state left by a partial attempt, without relying on filesystem permissions.
+            try FileManager.default.createDirectory(at: expectedRoot, withIntermediateDirectories: true)
+            try FileManager.default.moveItem(at: workspaceFileURL(for: alreadyMoved).deletingLastPathComponent(), to: priorDirectory)
+            let movedIndex = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == alreadyMoved.id })
+            manager.workspaces[movedIndex] = alreadyMoved.withRegisteredDocumentURL(priorDocument)
+
+            try manager.updateGlobalStoragePath(selectedRoot)
             let newRoot = try XCTUnwrap(manager.globalCustomStorageURL)
+            XCTAssertEqual(manager.workspace(withID: alreadyMoved.id)?.registeredDocumentURL?.path, priorDocument.path)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: priorDocument.path))
             let relocated = try XCTUnwrap(manager.activeWorkspace)
             let destination = newRoot.appendingPathComponent(manager.directoryName(for: renamed), isDirectory: true)
             XCTAssertEqual(relocated.registeredDocumentURL?.path, destination.appendingPathComponent("workspace.json").path)

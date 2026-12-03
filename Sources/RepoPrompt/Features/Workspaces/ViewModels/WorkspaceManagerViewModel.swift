@@ -18553,11 +18553,12 @@ class WorkspaceManagerViewModel: ObservableObject {
             guard let oldFolder = qualifiedSidecarDirectory(for: ws) else {
                 throw CocoaError(.fileReadNoSuchFile)
             }
+            let newFolder = newURL.appendingPathComponent(directoryName(for: ws))
+            // A prior attempt may have completed this move before a later workspace failed.
+            guard oldFolder.path != newFolder.path else { continue }
             guard oldFolder.deletingLastPathComponent().standardizedFileURL.path == oldBase.path else {
                 throw CocoaError(.fileWriteNoPermission)
             }
-            let newFolder = newURL.appendingPathComponent(directoryName(for: ws))
-            guard oldFolder.path != newFolder.path else { continue }
             try locations.validateMetadataFile(oldFolder)
             try locations.validateMetadataFile(newFolder)
             guard sources.insert(oldFolder.path).inserted,
