@@ -598,6 +598,7 @@ class WindowState: ObservableObject {
         }
         if !isPreparedSessionOwner { manager.detachPreparedRuntimeCarriers(from: self) }
         isClosing = true
+        windowStatesManager?.scheduleMCPApprovalHostUpdate()
         agentModeViewModel.closeOracleBackgroundWindowAdmission()
         failUnstartedCommandsForWindowClose()
 
@@ -1135,6 +1136,7 @@ class WindowState: ObservableObject {
     }
 
     private func updateAttachedWindow(_ window: NSWindow?) {
+        defer { windowStatesManager?.scheduleMCPApprovalHostUpdate() }
         // Detach path (always do the cleanup even if both are nil)
         if window == nil {
             let oldWindow = nsWindow

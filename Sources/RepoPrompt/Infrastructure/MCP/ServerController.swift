@@ -46,7 +46,7 @@ final actor ServerController: ObservableObject {
     private static let alwaysAllowedKey = "mcp.alwaysAllowedClients"
     private static let defaultAlwaysAllowedClients: Set<String> = [
         "claude-code", "codex-mcp-client", "gemini-cli-mcp-client",
-        "opencode", "cursor", "cursor-mcp-client", "claude-ai"
+        "opencode", "cursor", "cursor-mcp-client", "claude-ai", "antigravity-client"
     ]
     private var alwaysAllowedClients: Set<String>
     private let approvalDefaults: UserDefaults

@@ -592,6 +592,15 @@ class WindowStatesManager: ObservableObject {
                 .sink { [weak self] _ in self?.updateKeyboardShortcutsState() }
                 .store(in: &focusCancellables)
         }
+        for name in WindowPresentationVisibility.windowNotifications + WindowPresentationVisibility.applicationNotifications + [
+            NSApplication.didBecomeActiveNotification, NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
+            NSWindow.didBecomeMainNotification, NSWindow.didResignMainNotification
+        ] {
+            NotificationCenter.default.publisher(for: name)
+                .receive(on: RunLoop.main)
+                .sink { [weak self] _ in self?.scheduleMCPApprovalHostUpdate() }
+                .store(in: &focusCancellables)
+        }
         updateKeyboardShortcutsState()
     }
 
@@ -606,7 +615,68 @@ class WindowStatesManager: ObservableObject {
                 allWindows.enumerated().map { ($1.windowID, $0) },
                 uniquingKeysWith: { _, _ in -1 }
             )
+            scheduleMCPApprovalHostUpdate()
         }
+    }
+
+    @Published private(set) var mcpApprovalHostWindowID: Int?
+    private var mcpApprovalHostUpdateScheduled = false
+    // The same request can outlive its overlay. Carry only the opt-out to its next host.
+    @Published private(set) var mcpApprovalSessionOnlyGeneration: UInt64?
+    private var lastAnnouncedMCPApprovalGeneration: UInt64 = 0
+
+    func setMCPApprovalAlwaysAllow(_ alwaysAllow: Bool, generation: UInt64) {
+        if alwaysAllow {
+            if mcpApprovalSessionOnlyGeneration == generation {
+                mcpApprovalSessionOnlyGeneration = nil
+            }
+        } else if mcpApprovalSessionOnlyGeneration.map({ $0 < generation }) ?? true {
+            mcpApprovalSessionOnlyGeneration = generation
+        }
+    }
+
+    func announceMCPApprovalIfNeeded(generation: UInt64, windowID: Int) {
+        guard !isTerminating, generation > lastAnnouncedMCPApprovalGeneration,
+              allWindows.contains(where: { $0.windowID == windowID && !$0.isClosing }),
+              let app = NSApp else { return }
+        lastAnnouncedMCPApprovalGeneration = generation
+        if !app.isActive || currentMCPApprovalHostWindowID() == nil {
+            app.requestUserAttention(.criticalRequest)
+        }
+    }
+
+    func scheduleMCPApprovalHostUpdate() {
+        guard !isTerminating, !mcpApprovalHostUpdateScheduled else { return }
+        mcpApprovalHostUpdateScheduled = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            mcpApprovalHostUpdateScheduled = false
+            guard !isTerminating else { return }
+            let host = currentMCPApprovalHostWindowID()
+            if mcpApprovalHostWindowID != host {
+                mcpApprovalHostWindowID = host
+            }
+        }
+    }
+
+    private func currentMCPApprovalHostWindowID() -> Int? {
+        guard let app = NSApp, !app.isHidden else { return nil }
+        let candidates = allWindows.compactMap { state -> (id: Int, window: NSWindow)? in
+            guard !state.isClosing, let window = state.nsWindow,
+                  window.isVisible, !window.isMiniaturized else { return nil }
+            return (state.windowID, window)
+        }
+        return Self.selectMCPApprovalHost(
+            eligibleWindowIDs: candidates.map(\.id),
+            keyWindowID: candidates.first { $0.window === app.keyWindow }?.id,
+            mainWindowID: candidates.first { $0.window === app.mainWindow }?.id
+        )
+    }
+
+    static func selectMCPApprovalHost(eligibleWindowIDs: [Int], keyWindowID: Int?, mainWindowID: Int?) -> Int? {
+        if let keyWindowID, eligibleWindowIDs.contains(keyWindowID) { return keyWindowID }
+        if let mainWindowID, eligibleWindowIDs.contains(mainWindowID) { return mainWindowID }
+        return eligibleWindowIDs.last
     }
 
     // Nonvisual exact-session owners are not windows: never persist them in window restore state,
