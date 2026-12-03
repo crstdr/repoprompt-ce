@@ -18534,6 +18534,23 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
     }
 
+    /// The MainActor owns fence replacement; publishers only hold the captured fence during disk commit.
+    private static var storageCommitFence = OSAllocatedUnfairLock(initialState: true)
+
+    static func captureStorageCommitFence() -> GitDiffSnapshotPublisher.CommitFence {
+        let fence = storageCommitFence
+        return { commit in
+            try fence.withLockUnchecked { isCurrent in
+                guard isCurrent else {
+                    throw CocoaError(.fileNoSuchFile, userInfo: [
+                        NSLocalizedDescriptionKey: "Workspace storage changed during the Git operation."
+                    ])
+                }
+                return try commit()
+            }
+        }
+    }
+
     var supportsGlobalStorageRelocation: Bool {
         domainWorkspaceAuthorityClient == nil
             || (hasAcceptedDomainCatalogForRestoration && domainWorkspaceFileURLsByID.isEmpty && !workspaces.contains(where: { !$0.isEphemeral }))
@@ -18562,6 +18579,10 @@ class WorkspaceManagerViewModel: ObservableObject {
         try locations.validateMetadataFile(oldBase)
         try locations.validateMetadataFile(newURL)
         try domainWorkspaceAuthorityClient?.admitStorageRoot(newURL)
+        // Wait for admitted commits before inspecting sources. No new fence can be captured
+        // until this synchronous MainActor relocation finishes, including a partial move.
+        Self.storageCommitFence.withLock { $0 = false }
+        defer { Self.storageCommitFence = OSAllocatedUnfairLock(initialState: true) }
         let fm = FileManager.default
         var moves: [(index: Int, source: URL, destination: URL)] = []
         var sources = Set<String>(), destinations = Set<String>()

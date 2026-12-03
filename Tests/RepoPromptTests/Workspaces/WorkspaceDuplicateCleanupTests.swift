@@ -1,8 +1,10 @@
 @testable import RepoPromptApp
 @testable import RepoPromptDomainRuntime
+import RepoPromptMCPServer
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 import RepoPromptShared
+import RepoPromptVCS
 import XCTest
 
 #if DEBUG
@@ -109,6 +111,61 @@ import XCTest
             let payloadURL = try await AgentSessionDataService.shared.saveAgentSession(AgentSession(workspaceID: original.id), for: relocated)
             XCTAssertEqual(payloadURL.deletingLastPathComponent().deletingLastPathComponent().path, destination.path)
             XCTAssertFalse(FileManager.default.fileExists(atPath: oldDocument.deletingLastPathComponent().path))
+        }
+
+        func testMCPGitArtifactPublicationDoesNotRecreateRelocatedWorkspaceDirectory() async throws {
+            let git = try ReviewGitRepositoryFixture(parentDirectory: storageRoot)
+            defer { git.cleanup() }
+            let repo = git.sandbox
+            _ = try git.runGit(["init", "-b", "main"], at: repo)
+            try git.write("initial\n", to: "README.md", at: repo)
+            _ = try git.runGit(["add", "README.md"], at: repo)
+            try git.commit("initial", at: repo)
+            try git.write("changed\n", to: "README.md", at: repo)
+
+            let workspace = WorkspaceModel(name: "Git relocation", repoPaths: [repo.path])
+            try writeWorkspace(workspace)
+            try writeLegacyIndex([workspace])
+            let composition = WindowStateCompositionFactory.make(
+                windowID: -788, deferredInitialAgentSystemWorkspaceRefresh: true,
+                sharedMCPService: MCPService(),
+                keyManager: KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend())),
+                loadStoredAPISettingsDataOnInit: false, automaticProviderModelDiscoveryEnabled: false
+            )
+            let manager = composition.workspaceManager
+            managers.append(manager)
+            await manager.awaitInitialized()
+            let loaded = try XCTUnwrap(manager.workspace(withID: workspace.id))
+            _ = await manager.switchWorkspace(to: loaded, saveState: false, reason: "Git relocation test")
+            let reconciliation = try XCTUnwrap(manager.requestRootReconciliation(workspaceID: loaded.id))
+            _ = try await manager.awaitRootReconciliationCompletion(ticket: reconciliation)
+            let tools = await composition.mcpServer.windowMCPTools
+            let gitTool = try XCTUnwrap(tools.first { $0.name == "git" })
+            let oldDirectory = try XCTUnwrap(manager.qualifiedSidecarDirectory(for: loaded))
+            let selectedRoot = storageRoot.appendingPathComponent("git-relocated", isDirectory: true)
+            let invocation = ToolInvocationContext.trustedLocal(
+                toolName: gitTool.name, metadata: .init(connectionID: nil, clientName: nil, windowID: -788)
+            )
+
+            // Move after asynchronous admission but before any snapshot bytes are committed.
+            do {
+                _ = try await GitDiffSnapshotPublisher.$test_beforeSnapshotCommit.withValue({ @MainActor in
+                    try manager.updateGlobalStoragePath(selectedRoot)
+                    XCTAssertFalse(FileManager.default.fileExists(atPath: oldDirectory.path))
+                }) {
+                    try await MCPInvocationContextBridge.withInvocation(invocation) {
+                        try await gitTool(["op": .string("diff"), "artifacts": .bool(true), "repo_root": .string(repo.path)])
+                    }
+                }
+                XCTFail("A stale artifact publication must be refused")
+            } catch {
+                XCTAssertTrue(error.localizedDescription.contains("Workspace storage changed during the Git operation"), "\(error)")
+            }
+            let relocated = try XCTUnwrap(manager.workspace(withID: workspace.id))
+            let newDirectory = try XCTUnwrap(manager.qualifiedSidecarDirectory(for: relocated))
+            XCTAssertNotEqual(newDirectory, oldDirectory, "The move must have happened while publishing")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: oldDirectory.path))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: newDirectory.appendingPathComponent("workspace.json").path))
         }
 
         func testAuthoritativeRetirementSurvivesReloadPreservesSidecarsAndUnhideRestoresDetection() async throws {

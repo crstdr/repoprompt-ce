@@ -242,7 +242,9 @@ enum DebugStateBootstrap {
                 guard let id = entry["id"] as? String, let name = entry["name"] as? String,
                       let uuid = UUID(uuidString: id) else { throw DebugStateSnapshot.Failure.unsafeFile }
                 let custom = (entry["customStoragePath"] as? String).flatMap(URL.init(string:))
-                let directory = custom ?? workspaceRoot.appendingPathComponent(DomainWorkspaceStoragePath.directoryName(name: name, id: uuid))
+                let directory = custom ?? workspaceRoot.appendingPathComponent(
+                    DomainWorkspaceStoragePath.indexedDirectoryName(entry["storageDirectoryName"] as? String, name: name, id: uuid)
+                )
                 files[id] = directory.appendingPathComponent("workspace.json")
             }
             let runtime = source.applicationSupportRoot.appendingPathComponent(runtimePath)

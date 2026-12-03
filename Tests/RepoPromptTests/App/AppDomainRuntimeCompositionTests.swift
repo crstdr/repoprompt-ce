@@ -263,6 +263,31 @@ final class DebugStateBootstrapTests: XCTestCase {
         XCTAssertEqual(try f.object(sessionURL)["providerSessionID"] as? String, "production-remote")
     }
 
+    func testSeedFindsRenamedLegacyWorkspaceInIndexedDirectoryWithoutCatalog() throws {
+        let f = Fixture()
+        defer { f.cleanup() }
+        let id = UUID()
+        let oldDirectory = "Workspace-Before-" + id.uuidString
+        let source = f.release.workspaceRoot.appendingPathComponent(oldDirectory)
+        let document = source.appendingPathComponent("workspace.json")
+        let attachment = "AgentSessions/attachments/kept.bin"
+        let bytes = Data([1, 2, 3])
+        try f.writeJSON(["id": id.uuidString, "name": "After"], document)
+        try f.write(bytes, source.appendingPathComponent(attachment))
+        try f.writeJSON([[
+            "id": id.uuidString, "name": "After", "storageDirectoryName": oldDirectory
+        ]], f.release.workspaceRoot.appendingPathComponent("workspacesIndex.json"))
+
+        _ = try DebugStateBootstrap.seed(locations: f.debug, cleanSlate: false, releasePreferences: [:])
+
+        let destination = f.debug.workspaceRoot.appendingPathComponent("Workspace-After-" + id.uuidString)
+        XCTAssertEqual(try f.object(destination.appendingPathComponent("workspace.json"))["name"] as? String, "After")
+        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent(attachment)), bytes)
+        XCTAssertEqual(try Data(contentsOf: source.appendingPathComponent(attachment)), bytes)
+        let unavailable = f.debug.applicationSupportRoot.appendingPathComponent("debugSeedUnavailableWorkspaces.json")
+        XCTAssertEqual(try JSONDecoder().decode([String].self, from: Data(contentsOf: unavailable)), [])
+    }
+
     func testDeletedWorkspaceStaysDeletedAndJournalOnlyWorkspaceIsRecoverable() throws {
         let f = Fixture()
         defer { f.cleanup() }
