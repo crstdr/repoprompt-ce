@@ -187,7 +187,10 @@ extension AgentSessionLinkExecutionRuntime {
         case let .success(preparation): switchPreparation = preparation
         case .failure:
             releaseComposerSubmitClaim(claim)
-            cancelAgentSessionLinkAutoWake(for: endpoint, reason: .requiredClaimUnavailable)
+            // A pause can replace the reservation while provider preparation is suspended.
+            if session.oversight.pendingAutoWake?.wakeID == attempt.wakeID {
+                cancelAgentSessionLinkAutoWake(for: endpoint, reason: .requiredClaimUnavailable)
+            }
             return
         }
         guard command.isCurrent, var current = session.oversight.pendingAutoWake,

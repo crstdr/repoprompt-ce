@@ -1771,6 +1771,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
     /// tests exercising dispatch; none delegates through a window, workspace VM or agent VM.
     private func fixture(
         isAvailable: @escaping @MainActor () -> Bool = { true },
+        initialThreadInput: @escaping @MainActor (AgentTabSession) async throws -> AgentSessionProviderInputRuntime.InitialThreadInput? = { _ in nil },
         onEndpointRead: @escaping @MainActor () -> Void = {},
         workspace: WorkspaceModel? = nil,
         suppliedScope: AgentSessionRuntimeStore.Scope? = nil, tabID: UUID = UUID(), routeID: Int = 401, sessionID: UUID = UUID(),
@@ -1797,7 +1798,8 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             modelAvailability: { .init() },
             workspaceID: { _ in workspaceID },
             input: scope.providerInput(skillCatalog: AgentSkillCatalog(), perfRecorder: NoopAgentModePerfRecorder()),
-            workspacePaths: { [] }, inputWorkspace: { _, _ in nil }, initialThreadInput: { _, _ in nil },
+            workspacePaths: { [] }, inputWorkspace: { _, _ in nil },
+            initialThreadInput: { session, _ in try await initialThreadInput(session) },
             modelDisplayName: { $0.selectedModelRaw },
             start: { command, text, _, outcome, _ in
                 XCTAssertTrue(command.isCurrent)
@@ -1823,6 +1825,36 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             )
         }
         return Fixture(scope: scope, session: session, runtime: runtime, endpoint: endpoint)
+    }
+
+    func testPausedPeriodicPreparationCannotCancelSuccessorOnLateRefusal() async throws {
+        let settings = GlobalSettingsStore.shared
+        let previous = settings.scalarPreferences.agentMode?.automaticWakesPaused
+        settings.setAutomaticWakesPaused(false, commit: false)
+        defer { settings.updateAgentModeScalar(commit: false) { $0.automaticWakesPaused = previous } }
+        let successorID = UUID()
+        let f = try fixture(initialThreadInput: { session in
+            let original = try XCTUnwrap(session.oversight.pendingAutoWake)
+            settings.setAutomaticWakesPaused(true, commit: false)
+            XCTAssertNil(session.oversight.pendingAutoWake)
+            settings.setAutomaticWakesPaused(false, commit: false)
+            session.oversight.pendingAutoWake = .init(
+                wakeID: successorID, observerEndpoint: original.observerEndpoint,
+                queueEpoch: nil, queueRevision: 0, wakeFingerprint: nil, admissionBasis: .manual,
+                attemptedFingerprint: nil, physicalOutcome: .notAttempted, phase: .preparingDispatch, task: nil
+            )
+            return nil
+        })
+        f.session.pendingHandoff = .init(payload: "carrier", createdAt: Date(), providerSwitchDelivery: .ready)
+        let original = AgentSessionLinkAutoWakeAttempt(
+            wakeID: UUID(), observerEndpoint: f.endpoint, queueEpoch: nil, queueRevision: 0,
+            wakeFingerprint: nil, admissionBasis: .periodic, attemptedFingerprint: nil,
+            physicalOutcome: .notAttempted, phase: .scheduled, task: nil
+        )
+        f.session.oversight.pendingAutoWake = original
+        await f.runtime.agentSessionLinkRunPeriodicAttempt(original, session: f.session)
+        XCTAssertEqual(f.session.oversight.pendingAutoWake?.wakeID, successorID)
+        XCTAssertEqual(f.session.oversight.pendingAutoWake?.phase, .preparingDispatch)
     }
 
     private func candidate(_ f: Fixture) -> AgentSessionLinkEndpointCandidate {
