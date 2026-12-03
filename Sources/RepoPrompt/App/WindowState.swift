@@ -696,7 +696,9 @@ class WindowState: ObservableObject {
             keyManager: KeyManager,
             codexModelPollingService: CodexModelPollingService,
             loadStoredAPISettingsDataOnInit: Bool,
-            automaticProviderModelDiscoveryEnabled: Bool = true
+            automaticProviderModelDiscoveryEnabled: Bool = true,
+            openRequestID: UUID? = nil,
+            windowStatesManager: WindowStatesManager? = nil
         ) {
             self.init(
                 contextBuilderProviderFactory: Optional(contextBuilderProviderFactory),
@@ -704,7 +706,9 @@ class WindowState: ObservableObject {
                 codexModelPollingService: codexModelPollingService,
                 automaticProviderModelDiscoveryEnabled: automaticProviderModelDiscoveryEnabled,
                 domainRuntimeOverride: domainRuntime,
-                keyManager: keyManager
+                keyManager: keyManager,
+                openRequestID: openRequestID,
+                windowStatesManager: windowStatesManager
             )
         }
 
@@ -851,7 +855,8 @@ class WindowState: ObservableObject {
         sessionRuntimeWorkspace: WorkspaceModel? = nil,
         borrowedAPISettingsViewModel: APISettingsViewModel? = nil,
         managedSettingsLease: APISettingsRuntimeLease? = nil,
-        openRequestID: UUID? = nil
+        openRequestID: UUID? = nil,
+        windowStatesManager: WindowStatesManager? = nil
     ) {
         self.openRequestID = openRequestID
         self.managedSettingsLease = managedSettingsLease
@@ -859,7 +864,7 @@ class WindowState: ObservableObject {
         compositionDomainRuntime = domainRuntimeOverride
         // Assign a unique window ID
         windowID = WindowState.allocateWindowID()
-        let manager = WindowStatesManager.shared
+        let manager = windowStatesManager ?? WindowStatesManager.shared
 
         let claimedInitialRefreshDeferral = sessionRuntimeWorkspace == nil
             ? manager.claimInitialRefreshDeferralForNewWindow(requestID: openRequestID) : nil
@@ -868,7 +873,7 @@ class WindowState: ObservableObject {
         claimedInitialRefreshDeferralWaiterID = claimedInitialRefreshDeferral?.waiterID
 
         // ️⃣ Connect to the global WindowStatesManager singleton
-        windowStatesManager = manager
+        self.windowStatesManager = manager
 
         let compositionSpan = StartupPhaseLog.begin(.windowComposition, window: windowID)
         let composition = WindowStateCompositionFactory.make(

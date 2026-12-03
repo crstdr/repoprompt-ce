@@ -7464,6 +7464,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         if workspaceLink, preparedSessionRuntimes?.hasPreparedRuntime(sessionID) == true {
             return .blockedByActiveDifferentSession
         }
+        // Rebinding can be a no-op for an already-bound but unhydrated tab. End the
+        // preparation transition before publishing hydration readiness in either case.
+        session.finishPersistentBindingTransition(generation: transitionGeneration)
         prepareSessionForRouteActivation(session)
         guard let binding = session.persistentSessionBindingIdentity else {
             return .sessionNotFound

@@ -480,12 +480,11 @@ final class AppDeepLinkRouter {
         let window: WindowState
         if let existing = ordered.first(where: showing) {
             window = existing
-        } else if !route.opensWorkspace {
-            guard let existing = ordered.first(where: { eligible($0) && $0.workspaceManager.workspace(withID: id) != nil }) else { return }
-            window = existing
         } else {
+            // A catalog match is not permission to replace the workspace in an existing scene.
             guard let opened = try? await windowStatesManager.openNewMainWindow(
-                deferringInitialAgentSystemWorkspaceRefresh: true, matchingRestoreWorkspaceID: id
+                deferringInitialAgentSystemWorkspaceRefresh: true, correlatedRequestID: UUID(),
+                admitCorrelatedDispatch: available
             ) else { return }
             await opened.workspaceManager.awaitInitialized()
             await windowStatesManager.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: id, openedWindowID: opened.windowID)
