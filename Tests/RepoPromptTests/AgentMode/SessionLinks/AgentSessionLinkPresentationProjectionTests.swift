@@ -944,6 +944,47 @@ final class AgentSessionLinkStatusPillSyncScopeTests: XCTestCase {
         withExtendedLifetime(cancellable) {}
     }
 
+    func testKeepAliveReadsAddNoWriterResolutionToStatusPillsOrUnrelatedUpdates() throws {
+        let extraScopes = (0 ..< 34).map { _ in AgentSessionRuntimeStore.shared.makeScope() }
+        defer { withExtendedLifetime(extraScopes) {} }
+        let fixture = try makeFixture()
+        let viewModel = fixture.viewModel
+        let store = AgentSessionRuntimeStore.shared
+        var resolutions = 0
+        var scopeVisits = 0
+        store.test_onWriterResolution = { resolutions += 1 }
+        store.test_onWriterScopeVisit = { scopeVisits += 1 }
+        defer {
+            store.test_onWriterResolution = nil
+            store.test_onWriterScopeVisit = nil
+        }
+
+        // Existing oversight work: the endpoint, pending updates, and overseer bootstrap state.
+        XCTAssertEqual(viewModel.currentMonitorPillProps().endpoint, fixture.endpoint)
+        XCTAssertEqual(resolutions, 3)
+        let scopesPerWalk = scopeVisits / resolutions
+        XCTAssertGreaterThanOrEqual(scopesPerWalk, 35)
+
+        resolutions = 0
+        scopeVisits = 0
+        let snapshot = viewModel.makeStatusPillsSnapshot()
+        XCTAssertEqual(snapshot.keepAlive?.endpoint, fixture.endpoint)
+        XCTAssertEqual(resolutions, 3, "The snapshot must share oversight's existing endpoint lookup")
+        XCTAssertEqual(scopeVisits, 3 * scopesPerWalk)
+        viewModel.ui.statusPills.update(snapshot)
+        viewModel.test_statusPillsSnapshotBuildCount = 0
+
+        resolutions = 0
+        scopeVisits = 0
+        let other = nonCurrentEndpoint(fixture)
+        viewModel.agentSessionLinkPublishProjection(props(endpoint: other), to: other)
+        XCTAssertEqual(viewModel.test_statusPillsSnapshotBuildCount, 0)
+        XCTAssertEqual(viewModel.ui.statusPills.snapshot, snapshot)
+        // The existing notification also refreshes composer props (two endpoint lookups).
+        XCTAssertEqual(resolutions, 5, "An unrelated update must not resolve the Keep-alive writer")
+        XCTAssertEqual(scopeVisits, 5 * scopesPerWalk)
+    }
+
     func testCurrentEndpointChangeRebuildsOnceBeforeItsNotification() throws {
         let fixture = try makeFixture()
         let viewModel = fixture.viewModel

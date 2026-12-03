@@ -243,9 +243,20 @@ final class AgentSessionRuntimeStore {
         resolveWriter(sessionID: sessionID, expectedWorkspaceID: workspaceID)
     }
 
+    #if DEBUG
+        var test_onWriterResolution: (() -> Void)?
+        var test_onWriterScopeVisit: (() -> Void)?
+    #endif
+
     func resolveWriter(sessionID: UUID, expectedWorkspaceID: UUID? = nil) -> WriterResolution {
+        #if DEBUG
+            test_onWriterResolution?()
+        #endif
         var match: (Scope, AgentTabSession)?
         for reference in scopes.values {
+            #if DEBUG
+                test_onWriterScopeVisit?()
+            #endif
             guard let scope = reference.value else { continue }
             for tabID in scope.liveSessionTabIDs(for: sessionID) {
                 guard let session = scope.sessions[tabID], session.activeAgentSessionID == sessionID else { continue }

@@ -1,10 +1,12 @@
 import Foundation
+import RepoPromptDomainRuntime
 
 extension AgentModeViewModel {
     func makeStatusPillsSnapshot(subject: AgentComposerSubject = .currentTab) -> AgentStatusPillsSnapshot {
         let currentTabID: UUID? = if case let .tab(id) = subject { id } else { self.currentTabID }
         let session = currentTabID.flatMap { sessions[$0] }
         let current = subject.isCurrent
+        let monitor = currentMonitorPillProps(tabID: currentTabID)
         #if DEBUG
             test_statusPillsSnapshotBuildCount += 1
         #endif
@@ -22,16 +24,21 @@ extension AgentModeViewModel {
             executionLocation: executionLocationProps(tabID: currentTabID),
             activeAgentSessionID: session?.activeAgentSessionID,
             activeRunID: session?.runID,
-            monitor: currentMonitorPillProps(tabID: currentTabID),
-            keepAlive: keepAlivePillProps(tabID: currentTabID),
+            monitor: monitor,
+            keepAlive: keepAlivePillProps(session: session, endpoint: monitor.endpoint),
             reprompt: current ? repromptPillProps() : .init(unavailableReason: "Open this session in its workspace to configure reprompt.")
         )
     }
 
-    func keepAlivePillProps(tabID: UUID?) -> AgentKeepAlivePillProps? {
-        guard let tabID, let session = sessions[tabID],
-              let endpoint = linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID),
-              linkExecutionRuntime.admit(endpoint: endpoint)?.writer.session === session
+    private func keepAlivePillProps(
+        session: AgentTabSession?,
+        endpoint: DomainAgentSessionLinkEndpointIdentity?
+    ) -> AgentKeepAlivePillProps? {
+        // The monitor already resolved the exact endpoint for this snapshot. Read local readiness
+        // and preferences only; the checkbox and picker re-admit the writer on mutation.
+        guard let session, let endpoint, session.permitsBoundOperationAndSave,
+              !runtimeSessionStore.isRetiring,
+              !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: endpoint.sessionID)
         else { return nil }
         return .init(
             endpoint: endpoint,
@@ -45,9 +52,13 @@ extension AgentModeViewModel {
     /// pills untouched.
     func syncStatusPillsUIStateIfMonitorStale() {
         let published = ui.statusPills.snapshot
-        if published.currentTabID != currentTabID || published.monitor != currentMonitorPillProps()
-            || published.keepAlive != keepAlivePillProps(tabID: currentTabID)
-        {
+        guard published.currentTabID == currentTabID else {
+            ui.statusPills.update(makeStatusPillsSnapshot())
+            return
+        }
+        let monitor = currentMonitorPillProps()
+        let session = currentTabID.flatMap { sessions[$0] }
+        if published.monitor != monitor || published.keepAlive != keepAlivePillProps(session: session, endpoint: monitor.endpoint) {
             ui.statusPills.update(makeStatusPillsSnapshot())
         }
     }

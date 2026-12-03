@@ -8075,7 +8075,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
                 liveSessions.append(session)
                 total += 1
                 let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(viewModel, tabID: session.tabID)
-                XCTAssertNotNil(viewModel.keepAlivePillProps(tabID: session.tabID))
+                XCTAssertEqual(viewModel.makeStatusPillsSnapshot(subject: .tab(session.tabID)).keepAlive?.endpoint, endpoint)
                 XCTAssertNil(session.oversight.periodicDeadlineTask, "Projection is not an arming event")
                 runtime.agentSessionLinkReconcilePeriodicWake(for: endpoint)
                 let token = session.oversight.periodicDeadlineToken
@@ -8088,7 +8088,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
                     XCTAssertNil(session.oversight.periodicDeadlineTask)
                 }
                 for _ in 0 ..< 3 {
-                    _ = viewModel.keepAlivePillProps(tabID: session.tabID)
+                    _ = viewModel.makeStatusPillsSnapshot(subject: .tab(session.tabID))
                 }
                 XCTAssertEqual(session.oversight.periodicDeadlineToken, token)
                 XCTAssertNil(session.oversight.pendingAutoWake)
