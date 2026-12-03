@@ -3712,7 +3712,12 @@ class WorkspaceManagerViewModel: ObservableObject {
     /// Uses index-based lookup for O(1) performance without duplication.
     func workspace(withID id: UUID?) -> WorkspaceModel? {
         guard let id, let idx = workspaceIndexMap[id], workspaces.indices.contains(idx) else { return nil }
-        return workspaces[idx]
+        return workspaceWithRegisteredLocation(workspaces[idx])
+    }
+
+    func workspaceWithRegisteredLocation(_ workspace: WorkspaceModel) -> WorkspaceModel {
+        guard domainWorkspaceAuthorityClient != nil else { return workspace }
+        return workspace.withRegisteredDocumentURL(domainWorkspaceFileURLsByID[workspace.id])
     }
 
     /// Returns one canonical routing snapshot. Production callers read the runtime authority;
@@ -4824,8 +4829,14 @@ class WorkspaceManagerViewModel: ObservableObject {
         DomainWorkspaceStoragePath.directoryName(name: workspace.name, id: workspace.id)
     }
 
-    func workspaceDirectory(for workspace: WorkspaceModel) -> URL {
-        workspaceDirectory(for: workspace, baseRoot: currentBaseRoot)
+    func qualifiedSidecarDirectory(for workspace: WorkspaceModel) -> URL? {
+        let current = if domainWorkspaceAuthorityClient != nil {
+            self.workspace(withID: workspace.id)
+        } else {
+            Optional(workspace)
+        }
+        guard let current, current.hasQualifiedSidecarLocation else { return nil }
+        return workspaceDirectory(for: current, baseRoot: currentBaseRoot).standardizedFileURL
     }
 
     nonisolated func workspaceDirectory(for workspace: WorkspaceModel, baseRoot: URL) -> URL {
@@ -4853,22 +4864,8 @@ class WorkspaceManagerViewModel: ObservableObject {
             .appendingPathComponent("Chats", isDirectory: true)
     }
 
-    func gitDataDirectory(for workspace: WorkspaceModel) -> URL {
-        gitDataDirectory(for: workspace, baseRoot: currentBaseRoot)
-    }
-
-    nonisolated func gitDataDirectory(for workspace: WorkspaceModel, baseRoot: URL) -> URL {
-        workspaceDirectory(for: workspace, baseRoot: baseRoot)
-            .appendingPathComponent("_git_data", isDirectory: true)
-    }
-
-    func gitDataTabDirectory(for workspace: WorkspaceModel, tabID: UUID) -> URL {
-        gitDataTabDirectory(for: workspace, tabID: tabID, baseRoot: currentBaseRoot)
-    }
-
-    nonisolated func gitDataTabDirectory(for workspace: WorkspaceModel, tabID: UUID, baseRoot: URL) -> URL {
-        gitDataDirectory(for: workspace, baseRoot: baseRoot)
-            .appendingPathComponent(tabID.uuidString, isDirectory: true)
+    func gitDataDirectory(for workspace: WorkspaceModel) -> URL? {
+        qualifiedSidecarDirectory(for: workspace)?.appendingPathComponent("_git_data", isDirectory: true)
     }
 
     private nonisolated func ensureBaseRootExists(at baseRoot: URL) throws {
@@ -5929,7 +5926,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                     #if DEBUG
                         try await persistentWorkspaceCreationWillExecuteHandlerForTesting?(newWorkspace.id, operationID)
                     #endif
-                    _ = try ensureWorkspaceDirectoryExists(for: newWorkspace)
+                    _ = try ensureWorkspaceDirectoryExists(for: newWorkspace.withRegisteredDocumentURL(fileURL))
                     let result = try await persistWorkspaceThroughDomainAuthority(
                         newWorkspace,
                         targetURL: fileURL,
@@ -8042,7 +8039,7 @@ class WorkspaceManagerViewModel: ObservableObject {
     /// Runs git data maintenance when a workspace is opened.
     /// This handles version upgrades, legacy purge, and retention enforcement (max 25 snapshots, 7 day expiry).
     private func runGitDataMaintenanceOnWorkspaceOpen(_ workspace: WorkspaceModel) {
-        let workspaceDir = workspaceDirectory(for: workspace)
+        guard let workspaceDir = qualifiedSidecarDirectory(for: workspace) else { return }
         let workspaceName = workspace.name
         Task.detached(priority: .utility) {
             let result = await GitDiffDataMaintenance.shared.runOnWorkspaceOpen(workspaceDirectory: workspaceDir)
@@ -10144,7 +10141,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             decodedWorkspaceIDs: decodedWorkspaceIDs,
             projectedDigestsByWorkspaceID: digestsByWorkspaceID
         )
-        let reconciledWorkspaces = recoveryOverlay.workspaces
+        let reconciledWorkspaces = recoveryOverlay.workspaces.map(workspaceWithRegisteredLocation)
         for projected in reconciledWorkspaces
             where decodedWorkspaceIDs.contains(projected.id) && !staleWorkspaceIDs.contains(projected.id)
             && !recoveryOverlay.heldWorkspaceIDs.contains(projected.id)
@@ -14719,18 +14716,19 @@ class WorkspaceManagerViewModel: ObservableObject {
             }
             guard !commitDuplicates.isEmpty else { continue }
 
-            let canonicalBeforeMerge = workspaces[canonicalIndex]
+            let canonicalBeforeMerge = workspaceWithRegisteredLocation(workspaces[canonicalIndex])
             var sidecarReadyDuplicates: [WorkspaceModel] = []
             for duplicate in commitDuplicates {
                 let agentBatch: WorkspaceSessionSidecarPreparedBatch?
                 let chatBatch: WorkspaceSessionSidecarPreparedBatch?
                 do {
+                    let source = workspaceWithRegisteredLocation(duplicate)
                     agentBatch = try await AgentSessionDataService.shared.prepareWorkspaceSessionRehome(
-                        from: duplicate,
+                        from: source,
                         to: canonicalBeforeMerge
                     )
                     chatBatch = try await ChatDataService.prepareWorkspaceSessionRehome(
-                        from: duplicate,
+                        from: source,
                         to: canonicalBeforeMerge
                     )
                 } catch {
@@ -15529,7 +15527,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                     result.skippedReasonsByWorkspaceID[workspaceID] = blockReason
                     continue
                 }
-                let workspaceDirectory = workspaceDirectory(for: localWorkspace)
+                let workspaceDirectory = WorkspaceEphemeralStorage.directory(for: localWorkspace.id)
                 await finalizeWorkspaceDeletion(
                     localWorkspace,
                     workspaceDirectory: workspaceDirectory,
@@ -15662,7 +15660,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                 }
                 await finalizeWorkspaceDeletion(
                     workspace,
-                    workspaceDirectory: workspaceDirectory(for: workspace),
+                    workspaceDirectory: WorkspaceEphemeralStorage.directory(for: workspace.id),
                     saveLegacyIndex: false,
                     cleanupLocalArtifacts: true
                 )
@@ -15688,9 +15686,10 @@ class WorkspaceManagerViewModel: ObservableObject {
             )
             return true
         }
+        guard let directory = qualifiedSidecarDirectory(for: workspace) else { return false }
         await finalizeWorkspaceDeletion(
             workspace,
-            workspaceDirectory: workspaceDirectory(for: workspace),
+            workspaceDirectory: directory,
             saveLegacyIndex: true
         )
         return true
@@ -18358,7 +18357,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                 droppedComposeTabCount: workspace.composeTabsDroppedDuringDecode
             )
         }
-        return workspace
+        return workspace.withRegisteredDocumentURL(fileURL)
     }
 
     nonisolated static func loadWorkspaceFromFileResult(
@@ -18412,7 +18411,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
 
         return WorkspaceFileLoadResult(
-            workspace: cachedResult.workspace,
+            workspace: cachedResult.workspace.withRegisteredDocumentURL(fileURL),
             cacheHit: cachedResult.cacheHit,
             composeTabsNormalized: cachedResult.composeTabsNormalized,
             normalizationSaveTask: normalizationSaveTask
@@ -18476,6 +18475,7 @@ class WorkspaceManagerViewModel: ObservableObject {
     }
 
     nonisolated func ensureWorkspaceDirectoryExists(for workspace: WorkspaceModel, baseRoot: URL) throws -> URL {
+        guard workspace.hasQualifiedSidecarLocation else { throw CocoaError(.fileReadNoSuchFile) }
         let dir = workspaceDirectory(for: workspace, baseRoot: baseRoot)
         try AppProfileLocations.current.validateMetadataFile(dir)
         let chats = chatsFolder(for: workspace, baseRoot: baseRoot)
@@ -18510,6 +18510,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             return
         }
 
+        try requireLegacyGlobalStorageRelocation()
         try AppProfileLocations.current.validateMetadataFile(currentGlobal)
         try AppProfileLocations.current.validateMetadataFile(defaultWorkspaceRoot())
         for ws in workspaces {
@@ -18568,7 +18569,18 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
     }
 
+    private func requireLegacyGlobalStorageRelocation() throws {
+        guard domainWorkspaceAuthorityClient == nil
+            || (hasAcceptedDomainCatalogForRestoration && domainWorkspaceFileURLsByID.isEmpty && !workspaces.contains(where: { !$0.isEphemeral }))
+        else {
+            throw CocoaError(.featureUnsupported, userInfo: [
+                NSLocalizedDescriptionKey: "Moving registered workspaces to a different storage directory is not supported."
+            ])
+        }
+    }
+
     func updateGlobalStoragePath(_ selectedURL: URL) throws {
+        try requireLegacyGlobalStorageRelocation()
         let locations = AppProfileLocations.current
         let newURL = locations.identity.buildFlavor == .debug
             ? try locations.customWorkspaceRoot(selectedDirectory: selectedURL) : selectedURL
@@ -19894,8 +19906,13 @@ class WorkspaceManagerViewModel: ObservableObject {
         let localWorkspaceIndexFileURL = workspaceIndexFileURL
         let localWorkspaces = Array(workspaces)
 
-        let localWorkspaceDirs: [(wsId: UUID, workspaceDir: URL)] = localWorkspaces.map { ws in
-            (ws.id, self.workspaceDirectory(for: ws))
+        let localWorkspaceDirs: [(wsId: UUID, workspaceDir: URL)] = try localWorkspaces.map { workspace in
+            guard let directory = qualifiedSidecarDirectory(for: workspace) else {
+                throw CocoaError(.fileReadNoSuchFile, userInfo: [
+                    NSLocalizedDescriptionKey: "Workspace storage is unavailable for export."
+                ])
+            }
+            return (workspace.id, directory)
         }
 
         try await Task.detached(priority: .utility) {

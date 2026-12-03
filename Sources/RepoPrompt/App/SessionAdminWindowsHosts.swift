@@ -87,7 +87,8 @@ struct SavedOversightSessionLocation {
 
     var isCurrent: Bool {
         guard let window,
-              let current = window.workspaceManager.workspace(withID: workspace.id) else { return false }
+              let current = window.workspaceManager.workspace(withID: workspace.id),
+              AgentSavedSessionTargetLoader.sameStorage(current, workspace) else { return false }
         if window.workspaceManager.activeWorkspaceID == workspace.id,
            let latest = window.agentModeViewModel.ownerValidatedSessionIndex[entry.id],
            latest.tabID != entry.tabID || latest.parentSessionID != entry.parentSessionID
@@ -102,7 +103,8 @@ struct SavedOversightSessionLocation {
     }
 
     func agreesOnCarrierAndProvenance(with other: Self) -> Bool {
-        workspace.id == other.workspace.id && tab.id == other.tab.id
+        tab.id == other.tab.id
+            && AgentSavedSessionTargetLoader.sameStorage(workspace, other.workspace)
             && entry.parentSessionID == other.entry.parentSessionID
             && entry.createdByOverseerSessionID == other.entry.createdByOverseerSessionID
             && entry.organizationalParentID == other.entry.organizationalParentID

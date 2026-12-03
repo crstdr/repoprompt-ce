@@ -1462,7 +1462,7 @@ import XCTest
                     let targets = try [Fixture.requestedID, Fixture.aardvarkID].prefix(loadCount).map {
                         try XCTUnwrap(manager.workspace(withID: $0))
                     }
-                    let paths = targets.map { manager.gitDataDirectory(for: $0).path }
+                    let paths = try targets.map { try XCTUnwrap(manager.gitDataDirectory(for: $0)).path }
                     let entered = paths.map { Signal("store published git-data root before UI handoff: \($0)") }
                     let gate = f.makeGate()
                     await store.setRootLoadWillReturnHandlerForTesting { path, _ in
@@ -4792,8 +4792,7 @@ import XCTest
                 // Hold only that root's UI handoff; fixture shutdown closes/cancels the windows,
                 // releases its gates, and joins the tracked loads before removing storage.
                 let gitDataGate = f.makeGate()
-                let canonicalGitDataPath = canonicalManager.workspaceDirectory(for: canonical)
-                    .appendingPathComponent("_git_data", isDirectory: true).standardizedFileURL.path
+                let canonicalGitDataPath = try XCTUnwrap(canonicalManager.gitDataDirectory(for: canonical)).standardizedFileURL.path
                 for window in [canonicalWindow, duplicateWindow] {
                     await window.workspaceFileContextStore.setRootLoadWillReturnHandlerForTesting { path, _ in
                         guard path == canonicalGitDataPath else { return }

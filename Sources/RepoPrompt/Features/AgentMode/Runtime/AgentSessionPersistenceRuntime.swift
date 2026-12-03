@@ -69,7 +69,7 @@ final class AgentSessionPersistenceRuntime {
                 guard id == workspaceID, let snapshot = await contexts.workspaceSnapshot(id), snapshot.health != .removed,
                       let workspace = try? JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes),
                       workspace.id == id else { return nil }
-                return workspace
+                return workspace.withRegisteredDocumentURL(snapshot.document.fileURL)
             }
         }
     }

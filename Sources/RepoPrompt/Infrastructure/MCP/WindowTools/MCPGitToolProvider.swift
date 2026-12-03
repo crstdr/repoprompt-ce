@@ -505,14 +505,24 @@ final class MCPGitToolProvider {
         // non-domain path may fall back to the window's active workspace.
         let capturedWorkspaceID = appContext?.resolvedTabContext.snapshot.workspaceID
         let routedWorkspace: WorkspaceModel? = if let capturedWorkspaceID {
-            workspaceManager.workspaces.first { $0.id == capturedWorkspaceID }
+            workspaceManager.workspace(withID: capturedWorkspaceID)
         } else {
             workspaceManager.activeWorkspace
         }
         guard let workspace = routedWorkspace else {
             throw MCPError.invalidParams("No active workspace in this window. Use manage_workspaces action='list' to see available workspaces, then action='switch' to load one.")
         }
-        let workspaceDirectory = workspaceManager.workspaceDirectory(for: workspace)
+        guard let workspaceDirectory = workspaceManager.qualifiedSidecarDirectory(for: workspace) else {
+            throw MCPError.invalidParams("Workspace storage is unavailable for the Git tool.")
+        }
+        @MainActor func requireCurrentWorkspaceDirectory(artifactsWritten: Bool = false) throws {
+            guard workspaceManager.qualifiedSidecarDirectory(for: workspace) == workspaceDirectory else {
+                let detail = artifactsWritten
+                    ? "Git artifacts were written to the original storage, but the workspace location changed before they could be advertised."
+                    : "Workspace storage changed during the Git operation."
+                throw MCPError.invalidParams(detail)
+            }
+        }
         let store = GitDiffSnapshotStore()
         let vcsService = VCSService.shared
 
@@ -746,7 +756,9 @@ final class MCPGitToolProvider {
             var warningParts: [String: [String]] = [:]
             let root: WorkspaceRootRef
             do {
+                try requireCurrentWorkspaceDirectory()
                 root = try await dependencies.context.ensureGitDataRootLoaded(workspace, workspaceManager)
+                try requireCurrentWorkspaceDirectory()
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
@@ -1320,6 +1332,7 @@ final class MCPGitToolProvider {
                                 )
                             }
 
+                            try await requireCurrentWorkspaceDirectory()
                             let manifest = try await publisher.publish(
                                 workspaceDirectory: workspaceDirectory,
                                 repo: repo,
@@ -1335,6 +1348,7 @@ final class MCPGitToolProvider {
                                 snapshotIDOverride: snapshotIDOverride,
                                 tabID: tabID
                             )
+                            try await requireCurrentWorkspaceDirectory(artifactsWritten: true)
                             let snapshotID = manifest.snapshotID
                             let snapshotDirURL = store.snapshotDir(
                                 workspaceDirectory: workspaceDirectory,
@@ -1432,6 +1446,7 @@ final class MCPGitToolProvider {
                 let artifactDiffWarning = normalizedResult.warning
 
                 let tabID = dependencies.context.boundTabID(connectionID)
+                try requireCurrentWorkspaceDirectory()
                 let manifest = try await publisher.publish(
                     workspaceDirectory: workspaceDirectory,
                     repo: primaryRepo,
@@ -1447,6 +1462,7 @@ final class MCPGitToolProvider {
                     snapshotIDOverride: snapshotIDOverride,
                     tabID: tabID
                 )
+                try requireCurrentWorkspaceDirectory(artifactsWritten: true)
 
                 let snapshotID = manifest.snapshotID
                 let snapshotDirURL = store.snapshotDir(workspaceDirectory: workspaceDirectory, repoKey: primaryRepo.repoKey, snapshotID: snapshotID)

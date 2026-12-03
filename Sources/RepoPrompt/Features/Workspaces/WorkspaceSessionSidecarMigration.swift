@@ -91,6 +91,9 @@ enum WorkspaceSessionSidecarMigration {
         if let customStoragePath = workspace.customStoragePath {
             return customStoragePath.standardizedFileURL
         }
+        if let documentURL = workspace.registeredDocumentURL {
+            return documentURL.deletingLastPathComponent()
+        }
         return root.standardizedFileURL.appendingPathComponent(
             WorkspaceDirectoryName.directoryName(name: workspace.name, id: workspace.id),
             isDirectory: true

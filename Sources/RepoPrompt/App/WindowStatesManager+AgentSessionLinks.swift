@@ -239,7 +239,15 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         }
         var owners: [UUID: (WindowState, WorkspaceModel)] = [:]
         for window in windows {
-            for workspace in window.workspaceManager.workspaces {
+            guard window.workspaceManager.hasAcceptedDomainCatalogForRestoration else { return .failure(.changed) }
+            for model in window.workspaceManager.workspaces {
+                let workspace = window.workspaceManager.workspaceWithRegisteredLocation(model)
+                if let (previous, previousWorkspace) = owners[workspace.id],
+                   previous.workspaceManager.qualifiedSidecarDirectory(for: previousWorkspace)
+                   != window.workspaceManager.qualifiedSidecarDirectory(for: workspace)
+                {
+                    return .failure(.ambiguous)
+                }
                 if owners[workspace.id] == nil || window.workspaceManager.activeWorkspaceID == workspace.id {
                     owners[workspace.id] = (window, workspace)
                 }

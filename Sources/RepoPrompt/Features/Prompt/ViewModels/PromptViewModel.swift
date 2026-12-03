@@ -12,6 +12,7 @@ import SwiftUI
 /// Errors that can occur when publishing git diff artifacts
 enum GitArtifactPublishError: LocalizedError {
     case noActiveWorkspace
+    case workspaceStorageUnavailable
     case noGitRepository
     case noDiffModeSelected
     case noFilesSelected
@@ -19,6 +20,7 @@ enum GitArtifactPublishError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .noActiveWorkspace: "No active workspace"
+        case .workspaceStorageUnavailable: "Workspace storage is unavailable"
         case .noGitRepository: "No git repository found"
         case .noDiffModeSelected: "No diff mode selected"
         case .noFilesSelected: "No changed files selected"
@@ -1336,7 +1338,9 @@ class PromptViewModel: ObservableObject {
         guard let workspaceManager else {
             throw GitArtifactPublishError.noActiveWorkspace
         }
-        let workspaceDirectory = workspaceManager.workspaceDirectory(for: workspace)
+        guard let workspaceDirectory = workspaceManager.qualifiedSidecarDirectory(for: workspace) else {
+            throw GitArtifactPublishError.workspaceStorageUnavailable
+        }
         let compareDisplay = compareSpec.displayString
 
         // Publish the artifacts
@@ -1358,7 +1362,8 @@ class PromptViewModel: ObservableObject {
         // Ensure _git_data is visible and refreshed
         _ = try await fileManager.ensureGitDataRootLoaded(
             workspace: workspace,
-            workspaceManager: workspaceManager
+            workspaceManager: workspaceManager,
+            expectedWorkspaceDirectory: workspaceDirectory
         )
         await fileManager.flushPendingDeltas(aggressive: true)
 
@@ -4765,7 +4770,7 @@ class PromptViewModel: ObservableObject {
               let manager = workspaceManager,
               let workspace = manager.activeWorkspace else { return }
 
-        let workspaceDir = manager.workspaceDirectory(for: workspace)
+        guard let workspaceDir = manager.qualifiedSidecarDirectory(for: workspace) else { return }
 
         // Run cleanup in background with a single batch scan
         Task(priority: .utility) {
@@ -7593,7 +7598,8 @@ extension PromptViewModel {
             workspaces: manager.workspaces,
             activeWorkspace: manager.activeWorkspace
         ),
-            let creatorTabID = tabID ?? activeComposeTabID
+            let creatorTabID = tabID ?? activeComposeTabID,
+            let workspaceDirectory = manager.qualifiedSidecarDirectory(for: workspace)
         else {
             return .automaticOnly(
                 base: effectiveBase,
@@ -7602,7 +7608,7 @@ extension PromptViewModel {
         }
         return await FrozenPromptGitReviewContext.make(
             workspaceID: workspace.id,
-            workspaceDirectoryPath: manager.workspaceDirectory(for: workspace).path,
+            workspaceDirectoryPath: workspaceDirectory.path,
             workspaceRootPaths: workspace.repoPaths,
             tabID: creatorTabID,
             sessionID: sessionID,

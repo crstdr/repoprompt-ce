@@ -203,8 +203,8 @@ actor ChatDataService {
         from sourceWorkspace: WorkspaceModel,
         to destinationWorkspace: WorkspaceModel
     ) async throws -> WorkspaceSessionSidecarPreparedBatch? {
-        let sourceWorkspaceDirectory = resolvedWorkspaceFolderURL(for: sourceWorkspace)
-        let destinationWorkspaceDirectory = resolvedWorkspaceFolderURL(for: destinationWorkspace)
+        let sourceWorkspaceDirectory = try resolvedWorkspaceFolderURL(for: sourceWorkspace)
+        let destinationWorkspaceDirectory = try resolvedWorkspaceFolderURL(for: destinationWorkspace)
         let canonicalWorkspaceID = destinationWorkspace.id
         return try await withCheckedThrowingContinuation {
             (continuation: CheckedContinuation<WorkspaceSessionSidecarPreparedBatch?, Error>) in
@@ -480,7 +480,7 @@ actor ChatDataService {
 
     /// Returns a list of "ChatSession-xxx.json" files in the workspace’s Chats folder, sorted by mod date desc.
     func listChatSessions(for workspace: WorkspaceModel) async throws -> [URL] {
-        let chatsFolder = Self.resolvedWorkspaceFolderURL(for: workspace).appendingPathComponent("Chats")
+        let chatsFolder = try Self.resolvedWorkspaceFolderURL(for: workspace).appendingPathComponent("Chats")
         try AppProfileLocations.current.validateMetadataFile(chatsFolder)
         guard FileManager.default.fileExists(atPath: chatsFolder.path) else { return [] }
         let sortedFiles = try await Self.listChatSessionURLs(in: chatsFolder)
@@ -685,8 +685,9 @@ actor ChatDataService {
         return chatsFolder
     }
 
-    private nonisolated static func resolvedWorkspaceFolderURL(for workspace: WorkspaceModel) -> URL {
-        WorkspaceSessionSidecarMigration.workspaceDirectory(
+    private nonisolated static func resolvedWorkspaceFolderURL(for workspace: WorkspaceModel) throws -> URL {
+        guard workspace.hasQualifiedSidecarLocation else { throw CocoaError(.fileReadNoSuchFile) }
+        return WorkspaceSessionSidecarMigration.workspaceDirectory(
             for: workspace,
             root: workspaceRootURL()
         )
@@ -694,7 +695,7 @@ actor ChatDataService {
 
     /// Return the main folder for the workspace.
     private func workspaceFolderURL(for workspace: WorkspaceModel) throws -> URL {
-        let workspaceDir = Self.resolvedWorkspaceFolderURL(for: workspace)
+        let workspaceDir = try Self.resolvedWorkspaceFolderURL(for: workspace)
         try AppProfileLocations.current.validateMetadataFile(workspaceDir)
         if !FileManager.default.fileExists(atPath: workspaceDir.path) {
             try FileManager.default.createDirectory(at: workspaceDir, withIntermediateDirectories: true)

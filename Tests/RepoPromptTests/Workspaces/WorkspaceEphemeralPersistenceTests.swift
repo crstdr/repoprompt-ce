@@ -650,7 +650,7 @@ import XCTest
             let workspace = fixtureStorage.isolate(window.workspaceManager.createEphemeralWorkspace(
                 name: "Ephemeral storage regression", repoPaths: []
             ), in: window.workspaceManager)
-            let scratch = window.workspaceManager.workspaceDirectory(for: workspace)
+            let scratch = WorkspaceEphemeralStorage.directory(for: workspace.id)
             let result = await window.workspaceManager.switchWorkspace(to: workspace, saveState: false)
             XCTAssertTrue(result.didSwitch)
             let agentRows = try await AgentSessionDataService.shared.sidebarStreamMetadataRecords(for: workspace)
@@ -811,7 +811,7 @@ import XCTest
             func materializeLocalArtifacts(for workspace: WorkspaceModel) throws -> URL {
                 // Git data is a sidecar, not a legacy workspace document. Keep this fixture
                 // on the production sidecar path even for an ephemeral document identity.
-                let directory = manager.workspaceDirectory(for: workspace)
+                let directory = try XCTUnwrap(manager.qualifiedSidecarDirectory(for: workspace))
                 let gitData = directory.appendingPathComponent("_git_data", isDirectory: true)
                 try FileManager.default.createDirectory(at: gitData, withIntermediateDirectories: true)
                 try Data("artifact".utf8).write(to: gitData.appendingPathComponent("marker"))

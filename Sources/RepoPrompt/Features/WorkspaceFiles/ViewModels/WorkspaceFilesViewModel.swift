@@ -617,12 +617,15 @@ class WorkspaceFilesViewModel: ObservableObject {
 
     enum GitDataRootLoadError: LocalizedError, Equatable {
         case systemWorkspace(workspaceID: UUID)
+        case workspaceStorageUnavailable
         case exactRootUnavailable(path: String)
 
         var errorDescription: String? {
             switch self {
             case let .systemWorkspace(workspaceID):
                 "Git-data roots are unavailable for system workspace \(workspaceID.uuidString)."
+            case .workspaceStorageUnavailable:
+                "Workspace storage is unavailable or changed during the Git operation."
             case let .exactRootUnavailable(path):
                 "The loaded Git-data root does not have the expected workspace Git-data identity: \(path)"
             }
@@ -3437,13 +3440,16 @@ class WorkspaceFilesViewModel: ObservableObject {
     func ensureGitDataRootLoaded(
         workspace: WorkspaceModel,
         workspaceManager: WorkspaceManagerViewModel,
-        refreshRootFolderStateAfterLoad: Bool = true
+        refreshRootFolderStateAfterLoad: Bool = true,
+        expectedWorkspaceDirectory: URL? = nil
     ) async throws -> WorkspaceRootRef {
         guard workspace.isSystemWorkspace == false else {
             throw GitDataRootLoadError.systemWorkspace(workspaceID: workspace.id)
         }
 
-        let gitDataURL = workspaceManager.gitDataDirectory(for: workspace)
+        guard let gitDataURL = workspaceManager.gitDataDirectory(for: workspace),
+              expectedWorkspaceDirectory.map({ $0.standardizedFileURL.path == gitDataURL.deletingLastPathComponent().standardizedFileURL.path }) ?? true
+        else { throw GitDataRootLoadError.workspaceStorageUnavailable }
         if !isFolderAlreadyLoaded(gitDataURL) {
             try await loadSupplementalRoot(
                 at: gitDataURL,
@@ -3457,6 +3463,9 @@ class WorkspaceFilesViewModel: ObservableObject {
             kind: .workspaceGitData
         ) else {
             throw GitDataRootLoadError.exactRootUnavailable(path: gitDataURL.path)
+        }
+        guard workspaceManager.gitDataDirectory(for: workspace) == gitDataURL else {
+            throw GitDataRootLoadError.workspaceStorageUnavailable
         }
         return exactRoot
     }

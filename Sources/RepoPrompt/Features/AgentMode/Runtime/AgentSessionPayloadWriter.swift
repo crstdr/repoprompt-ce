@@ -70,6 +70,7 @@ enum AgentSessionPayloadWriter {
               payload.composeTabID == writer.binding.tabID,
               writer.binding.workspaceID == workspace.id,
               token.workspaceID == workspace.id,
+              workspace.hasQualifiedSidecarLocation,
               token.workspaceDirectoryPath == WorkspaceSessionSidecarMigration.workspaceDirectory(
                   for: workspace, root: AgentSessionDataService.defaultWorkspaceRootURL()
               ).standardizedFileURL.path,

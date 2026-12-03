@@ -1472,8 +1472,8 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
                 )
                 // `snapshot_dir` is relative to the workspace's Git-data root.
                 let workspace = try XCTUnwrap(driver.manager.workspace(withID: driver.fixture.workspace.id), file: file, line: line)
-                let manifestURL = GitDiffSnapshotStore()
-                    .gitDataRoot(workspaceDirectory: driver.manager.workspaceDirectory(for: workspace))
+                let manifestURL = try GitDiffSnapshotStore()
+                    .gitDataRoot(workspaceDirectory: XCTUnwrap(driver.manager.qualifiedSidecarDirectory(for: workspace), file: file, line: line))
                     .appendingPathComponent(snapshotDir, isDirectory: true)
                     .appendingPathComponent("manifest.json")
                 let decoder = JSONDecoder()

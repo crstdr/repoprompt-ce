@@ -24,10 +24,8 @@ import XCTest
                 .appendingPathComponent("WorkspaceDuplicateCleanupTests-\(UUID().uuidString)", isDirectory: true)
             storageRoot = AppProfileLocations.current.customWorkspaceDirectory(selectedDirectory: storageRoot)
             try FileManager.default.createDirectory(at: storageRoot, withIntermediateDirectories: true)
-            agentWorkspaceRoot = storageRoot.appendingPathComponent("AgentWorkspaces", isDirectory: true)
-            chatWorkspaceRoot = storageRoot.appendingPathComponent("ChatWorkspaces", isDirectory: true)
-            try FileManager.default.createDirectory(at: agentWorkspaceRoot, withIntermediateDirectories: true)
-            try FileManager.default.createDirectory(at: chatWorkspaceRoot, withIntermediateDirectories: true)
+            agentWorkspaceRoot = storageRoot
+            chatWorkspaceRoot = storageRoot
             await AgentSessionDataService.shared.test_setWorkspaceRootOverride(agentWorkspaceRoot)
             await ChatDataService.test_setWorkspaceRootOverride(chatWorkspaceRoot)
             UserDefaults.standard.set(storageRoot.path, forKey: "GlobalCustomStorageURL")
@@ -1496,6 +1494,128 @@ import XCTest
             let pending = waiters
             waiters.removeAll()
             pending.forEach { $0.resume() }
+        }
+    }
+#endif
+
+#if DEBUG
+    final class WorkspaceRegisteredSidecarTests: XCTestCase {
+        func testUnavailableRegistrationDoesNotFallBackToNameBasedPath() async throws {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let workspace = WorkspaceModel(name: "Unavailable", repoPaths: []).withRegisteredDocumentURL(nil)
+            let agent = AgentSessionDataService()
+            await agent.test_setWorkspaceRootOverride(root)
+            do {
+                _ = try await agent.saveAgentSession(AgentSession(workspaceID: workspace.id), for: workspace)
+                XCTFail("An unavailable registration cannot qualify a save")
+            } catch let error as CocoaError {
+                XCTAssertEqual(error.code, .fileReadNoSuchFile)
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
+        }
+
+        func testMismatchedCustomStorageDoesNotWriteToEitherDirectory() async throws {
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            defer { try? fm.removeItem(at: root) }
+            let registered = root.appendingPathComponent("Registered", isDirectory: true)
+            var workspace = WorkspaceModel(name: "Conflicting custom path", repoPaths: [])
+            workspace.customStoragePath = root.appendingPathComponent("Custom", isDirectory: true)
+            workspace = workspace.withRegisteredDocumentURL(registered.appendingPathComponent("workspace.json"))
+            let agent = AgentSessionDataService()
+            await agent.test_setWorkspaceRootOverride(root)
+            do {
+                _ = try await agent.saveAgentSession(AgentSession(workspaceID: workspace.id), for: workspace)
+                XCTFail("Mismatched registration cannot qualify an Agent save")
+            } catch let error as CocoaError {
+                XCTAssertEqual(error.code, .fileReadNoSuchFile)
+            }
+            do {
+                _ = try await ChatDataService().saveChatSession(ChatSession(name: "Must not be saved"), for: workspace)
+                XCTFail("Mismatched registration cannot qualify a Chat save")
+            } catch let error as CocoaError {
+                XCTAssertEqual(error.code, .fileReadNoSuchFile)
+            }
+            XCTAssertFalse(fm.fileExists(atPath: root.path))
+        }
+
+        func testDecodedWorkspaceWithoutDocumentLocationCannotWriteSidecars() async throws {
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            defer { try? fm.removeItem(at: root) }
+            let document = root.appendingPathComponent("Before/workspace.json")
+            let workspace = WorkspaceModel(name: "After", repoPaths: []).withRegisteredDocumentURL(document)
+            let decoded = try JSONDecoder().decode(WorkspaceModel.self, from: JSONEncoder().encode(workspace))
+            let agent = AgentSessionDataService()
+            await agent.test_setWorkspaceRootOverride(root)
+            do {
+                _ = try await agent.saveAgentSession(AgentSession(workspaceID: decoded.id), for: decoded)
+                XCTFail("Decoding without a location must not authorize Agent placement")
+            } catch let error as CocoaError {
+                XCTAssertEqual(error.code, .fileReadNoSuchFile)
+            }
+            do {
+                _ = try await ChatDataService().saveChatSession(ChatSession(name: "Unqualified"), for: decoded)
+                XCTFail("Decoding without a location must not authorize Chat placement")
+            } catch let error as CocoaError {
+                XCTAssertEqual(error.code, .fileReadNoSuchFile)
+            }
+            XCTAssertFalse(fm.fileExists(atPath: root.path))
+        }
+
+        func testRenamedWorkspaceReadsAndWritesSidecarsAtRegisteredDocument() async throws {
+            let fm = FileManager.default
+            let scratch = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            let root = AppProfileLocations.current.customWorkspaceDirectory(selectedDirectory: scratch)
+            defer { try? fm.removeItem(at: scratch) }
+
+            var workspace = WorkspaceModel(name: "Before", repoPaths: [])
+            let original = WorkspaceSessionSidecarMigration.workspaceDirectory(for: workspace, root: root)
+            let document = original.appendingPathComponent("workspace.json")
+            let first = AgentSessionDataService()
+            await first.test_setWorkspaceRootOverride(root)
+            let oldOnly = AgentSession(workspaceID: workspace.id, name: "Registered copy")
+            let payloadURL = try await first.saveAgentSession(oldOnly, for: workspace)
+
+            workspace.name = "After"
+            let peer = WorkspaceSessionSidecarMigration.workspaceDirectory(for: workspace, root: root)
+            let trapFolder = peer.appendingPathComponent("AgentSessions", isDirectory: true)
+            try fm.createDirectory(at: trapFolder, withIntermediateDirectories: true)
+            let trap = trapFolder.appendingPathComponent(payloadURL.lastPathComponent)
+            var divergent = oldOnly
+            divergent.name = "Wrong copy in renamed peer"
+            let trapBytes = try JSONEncoder().encode(divergent)
+            try trapBytes.write(to: trap)
+            let bytes = try JSONEncoder().encode(workspace)
+            try bytes.write(to: document)
+            let reopened = try WorkspaceManagerViewModel.loadWorkspaceFromFile(at: document, scheduleNormalizationWriteback: false)
+            XCTAssertEqual(reopened.registeredDocumentURL, document.standardizedFileURL)
+            let encoded = try JSONEncoder().encode(reopened)
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+            XCTAssertNil(json["registeredDocumentURL"])
+            XCTAssertNil(json["requiresRegisteredDocument"])
+
+            let fresh = AgentSessionDataService()
+            let unrelatedBase = scratch.appendingPathComponent("LegacyDefaultRoot", isDirectory: true)
+            await fresh.test_setWorkspaceRootOverride(unrelatedBase)
+            let loaded = try await fresh.loadAgentSession(id: oldOnly.id, for: reopened)
+            XCTAssertEqual(loaded?.name, "Registered copy")
+            let index = try await fresh.indexedAgentSessionMetadataRecords(for: reopened)
+            XCTAssertEqual(index.map(\.id), [oldOnly.id])
+            var updated = oldOnly
+            updated.name = "Saved after rename"
+            let savedURL = try await fresh.saveAgentSession(updated, for: reopened)
+            XCTAssertEqual(savedURL, payloadURL)
+
+            let chats = ChatDataService()
+            let chatURL = try await chats.saveChatSession(ChatSession(name: "Registered chat"), for: reopened)
+            XCTAssertEqual(chatURL.deletingLastPathComponent().deletingLastPathComponent(), original)
+            let chatURLs = try await ChatDataService().listChatSessions(for: reopened)
+            XCTAssertEqual(chatURLs.map { $0.resolvingSymlinksInPath() }, [chatURL.resolvingSymlinksInPath()])
+            XCTAssertEqual(try fm.contentsOfDirectory(atPath: trapFolder.path), [trap.lastPathComponent])
+            XCTAssertEqual(try Data(contentsOf: trap), trapBytes)
+            XCTAssertFalse(fm.fileExists(atPath: unrelatedBase.path))
         }
     }
 #endif
