@@ -1342,11 +1342,17 @@ class PromptViewModel: ObservableObject {
             throw GitArtifactPublishError.workspaceStorageUnavailable
         }
         let compareDisplay = compareSpec.displayString
+        let workspaceID = workspace.id
+        let requireCurrentStorage: @MainActor @Sendable () throws -> WorkspaceModel = {
+            guard let current = workspaceManager.workspace(withID: workspaceID),
+                  workspaceManager.qualifiedSidecarDirectory(for: current) == workspaceDirectory
+            else { throw GitArtifactPublishError.workspaceStorageUnavailable }
+            return current
+        }
 
-        // Publish the artifacts
         let result = try await GitDiffSnapshotPublisher.shared.publish(
             workspaceDirectory: workspaceDirectory,
-            repoURL: repoURL,
+            repo: GitRepoDescriptor(rootURL: repoURL),
             mode: publishMode,
             compareSpec: compareSpec,
             compareDisplay: compareDisplay,
@@ -1356,16 +1362,19 @@ class PromptViewModel: ObservableObject {
             contextLines: contextLines,
             detectRenames: detectRenames,
             snapshotIDOverride: nil,
-            tabID: activeComposeTabID
+            tabID: activeComposeTabID,
+            beforeWrite: { try await MainActor.run { _ = try requireCurrentStorage() } },
+            commitFence: workspaceManager.captureStorageCommitFence(for: workspace)
         )
 
         // Ensure _git_data is visible and refreshed
         _ = try await fileManager.ensureGitDataRootLoaded(
-            workspace: workspace,
+            workspace: requireCurrentStorage(),
             workspaceManager: workspaceManager,
             expectedWorkspaceDirectory: workspaceDirectory
         )
         await fileManager.flushPendingDeltas(aggressive: true)
+        _ = try requireCurrentStorage()
 
         return result
     }

@@ -5414,19 +5414,19 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
     }
 
-    private func saveWorkspaceIndex(_ entries: [WorkspaceIndexEntry]) throws {
-        guard domainWorkspaceAuthorityClient == nil else { return }
-        try ensureBaseRootExists(at: currentBaseRoot)
-        let data = try JSONEncoder().encode(entries)
-        try data.write(to: workspaceIndexFileURL, options: .atomic)
-    }
-
-    private func saveWorkspaceIndexAsync(_ entries: [WorkspaceIndexEntry], at baseRoot: URL? = nil, awaitDurability: Bool = false) async throws {
+    private func saveWorkspaceIndex(_ entries: [WorkspaceIndexEntry], at baseRoot: URL? = nil) throws {
         guard domainWorkspaceAuthorityClient == nil else { return }
         let root = baseRoot ?? currentBaseRoot
         try ensureBaseRootExists(at: root)
         let data = try JSONEncoder().encode(entries)
-        let url = workspaceIndexFileURL(at: root)
+        try data.write(to: workspaceIndexFileURL(at: root), options: .atomic)
+    }
+
+    private func saveWorkspaceIndexAsync(_ entries: [WorkspaceIndexEntry], awaitDurability: Bool = false) async throws {
+        guard domainWorkspaceAuthorityClient == nil else { return }
+        try ensureBaseRootExists(at: currentBaseRoot)
+        let data = try JSONEncoder().encode(entries)
+        let url = workspaceIndexFileURL
         if awaitDurability {
             let outcome = await workspaceDiskWriter.enqueueWorkspaceAwaitingReceipt(data: data, url: url, metadata: nil)
             if case let .failed(failure) = outcome {
@@ -18205,12 +18205,17 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
 
         var workspaceToSave = workspace
+        if let current = self.workspace(withID: workspace.id), workspaceFileURL(for: current) != targetURL {
+            // The save was suspended across a move. Preserve the edited payload but use the current carrier.
+            workspaceToSave = workspace.withRegisteredDocumentURL(current.registeredDocumentURL)
+        }
+        let currentTargetURL = workspaceFileURL(for: workspaceToSave)
         if preserveDiskRepoPathsIfUnchangedSinceBaseline,
-           FileManager.default.fileExists(atPath: targetURL.path)
+           FileManager.default.fileExists(atPath: currentTargetURL.path)
         {
-            let diskWorkspace = try? Self.loadWorkspaceFromFile(at: targetURL, scheduleNormalizationWriteback: false)
+            let diskWorkspace = try? Self.loadWorkspaceFromFile(at: currentTargetURL, scheduleNormalizationWriteback: false)
             let mergeResult = Self.workspaceForSavePreservingDiskRepoPaths(
-                current: workspace,
+                current: workspaceToSave,
                 diskWorkspace: diskWorkspace,
                 lastSyncedRepoPaths: lastSyncedRepoPathsByWorkspaceID[workspace.id],
                 modificationDate: workspace.dateModified
@@ -18278,7 +18283,7 @@ class WorkspaceManagerViewModel: ObservableObject {
 
         // Encode JSON only after the authority check so a denied writer has no side effects.
         let encoded = try JSONEncoder().encode(workspace)
-        _ = try ensureWorkspaceDirectoryExists(for: workspace, baseRoot: baseRoot)
+        try prepareLegacyWorkspaceSaveDirectory(for: workspace, at: finalURL, baseRoot: baseRoot)
 
         // Enqueue write to shared disk writer for serialization; the receipt carries a refusal to
         // discard an unreadable original without a recovery backup back to this caller (#335).
@@ -18305,6 +18310,16 @@ class WorkspaceManagerViewModel: ObservableObject {
         return finalURL
     }
 
+    private func prepareLegacyWorkspaceSaveDirectory(for workspace: WorkspaceModel, at fileURL: URL, baseRoot: URL) throws {
+        if workspace.registeredDocumentURL != nil {
+            // An existing registration never authorizes recreating a moved-away directory.
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: fileURL.deletingLastPathComponent().path, isDirectory: &isDirectory),
+                  isDirectory.boolValue else { throw CocoaError(.fileNoSuchFile) }
+        }
+        _ = try ensureWorkspaceDirectoryExists(for: workspace, baseRoot: baseRoot)
+    }
+
     /// Synchronous workspace write used by focused tests and direct save paths.
     func saveWorkspaceToFile(_ workspace: WorkspaceModel, source: WorkspaceSaveSource = .directUnknown) throws -> URL {
         let finalURL = workspaceFileURL(for: workspace)
@@ -18319,7 +18334,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
         // Encode JSON and prepare file path
         let encoded = try JSONEncoder().encode(workspace)
-        _ = try ensureWorkspaceDirectoryExists(for: workspace)
+        try prepareLegacyWorkspaceSaveDirectory(for: workspace, at: finalURL, baseRoot: currentBaseRoot)
         let metadata = workspaceSaveMetadata(for: workspace, source: source)
 
         // Write synchronously for direct save paths. The replacement refuses to discard an
@@ -18584,7 +18599,11 @@ class WorkspaceManagerViewModel: ObservableObject {
 
     private func relocateGlobalStorage(to customRoot: URL?) async throws {
         try requireLegacyGlobalStorageRelocation()
-        guard !Self.globalStorageRelocationInProgress else { throw CocoaError(.fileWriteUnknown) }
+        guard !Self.globalStorageRelocationInProgress, workspaceCreationTasksByID.isEmpty else {
+            throw CocoaError(.fileWriteUnknown, userInfo: [
+                NSLocalizedDescriptionKey: "Wait for the current workspace creation or storage move to finish before moving storage."
+            ])
+        }
         Self.globalStorageRelocationInProgress = true
         defer { Self.globalStorageRelocationInProgress = false }
 
@@ -18598,9 +18617,11 @@ class WorkspaceManagerViewModel: ObservableObject {
             throw error
         }
         do {
-            try await saveWorkspaceIndexAsync(
-                legacyWorkspaceIndexEntries(relativeTo: destination), at: destination, awaitDurability: true
-            )
+            // Keep membership stable from movement through index publication and the preference flip.
+            // The destination is not the active index: ordinary saves still use the previous root.
+            if destination.path != previousRoot.path {
+                try saveWorkspaceIndex(legacyWorkspaceIndexEntries(relativeTo: destination), at: destination)
+            }
         } catch {
             // The preference still points to the old index. Record the new physical locations there.
             if destination.path != previousRoot.path {
@@ -18649,7 +18670,9 @@ class WorkspaceManagerViewModel: ObservableObject {
                 #if DEBUG
                     try Self.test_beforeGlobalStorageMove?(move.source)
                 #endif
-                try fm.moveItem(at: move.source, to: move.destination)
+                try WorkspaceUnreadableDocumentBackup.withDocumentLock(at: move.source.appendingPathComponent("workspace.json")) {
+                    try fm.moveItem(at: move.source, to: move.destination)
+                }
             } catch {
                 return (completedCount > 0, error)
             }
@@ -20114,6 +20137,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             let finalWorkspaceFile = localWsDir.appendingPathComponent("workspace.json")
             let finalData = try Data(contentsOf: finalWorkspaceFile)
             let finalWorkspace = try JSONDecoder().decode(WorkspaceModel.self, from: finalData)
+                .withRegisteredDocumentURL(finalWorkspaceFile)
 
             newlyLoadedWorkspaces.append(finalWorkspace)
         }

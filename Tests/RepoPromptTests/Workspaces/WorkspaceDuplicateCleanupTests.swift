@@ -183,6 +183,32 @@ import XCTest
             XCTAssertEqual(finalEntry.storageDirectoryName, movedDirectory.lastPathComponent)
         }
 
+        func testLegacyDocumentSaveRebindsMovedCarrierAndRefusesStaleManager() async throws {
+            let original = WorkspaceModel(name: "Save after move", repoPaths: [])
+            try writeWorkspace(original)
+            try writeLegacyIndex([original])
+            let mover = makeManager(windowID: -795)
+            let staleManager = makeManager(windowID: -796)
+            await mover.awaitInitialized()
+            await staleManager.awaitInitialized()
+            var captured = try XCTUnwrap(mover.workspace(withID: original.id))
+            let oldDocument = try XCTUnwrap(captured.registeredDocumentURL)
+            try await mover.updateGlobalStoragePath(storageRoot.appendingPathComponent("saved-move", isDirectory: true))
+            let relocated = try XCTUnwrap(mover.workspace(withID: original.id)?.registeredDocumentURL)
+            captured.name = "Edited after move"
+            let saved = try await mover.saveWorkspaceToFileAsync(captured)
+            XCTAssertEqual(saved.path, relocated.path)
+            XCTAssertEqual(try JSONDecoder().decode(WorkspaceModel.self, from: Data(contentsOf: saved)).name, captured.name)
+
+            do {
+                _ = try await staleManager.saveWorkspaceToFileAsync(captured)
+                XCTFail("A stale manager must not recreate a registered directory")
+            } catch let error as CocoaError {
+                XCTAssertEqual(error.code, .fileNoSuchFile)
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: oldDocument.deletingLastPathComponent().path))
+        }
+
         func testDestinationIndexFailureKeepsMovedWorkspaceDiscoverableAtPreviousRoot() async throws {
             let workspace = WorkspaceModel(name: "Index failure", repoPaths: [])
             try writeWorkspace(workspace)
@@ -219,14 +245,22 @@ import XCTest
         }
 
         func testMCPGitArtifactPublicationDoesNotRecreateRelocatedWorkspaceDirectory() async throws {
-            try await assertMCPGitArtifactRefusesRelocatedWorkspace(moveBeforeRequest: false)
+            try await assertGitArtifactRefusesRelocatedWorkspace(moveBeforeRequest: false)
         }
 
         func testMCPGitArtifactPublicationRefusesStaleSecondLegacyManagerAfterRelocation() async throws {
-            try await assertMCPGitArtifactRefusesRelocatedWorkspace(moveBeforeRequest: true)
+            try await assertGitArtifactRefusesRelocatedWorkspace(moveBeforeRequest: true)
         }
 
-        private func assertMCPGitArtifactRefusesRelocatedWorkspace(moveBeforeRequest: Bool) async throws {
+        func testPromptGitPublicationDoesNotRecreateRelocatedWorkspaceDirectory() async throws {
+            try await assertGitArtifactRefusesRelocatedWorkspace(moveBeforeRequest: false, viaPrompt: true)
+        }
+
+        func testPromptGitPublicationRefusesStaleSecondLegacyManagerAfterRelocation() async throws {
+            try await assertGitArtifactRefusesRelocatedWorkspace(moveBeforeRequest: true, viaPrompt: true)
+        }
+
+        private func assertGitArtifactRefusesRelocatedWorkspace(moveBeforeRequest: Bool, viaPrompt: Bool = false) async throws {
             let git = try ReviewGitRepositoryFixture(parentDirectory: storageRoot)
             defer { git.cleanup() }
             let repo = git.sandbox
@@ -252,6 +286,12 @@ import XCTest
             _ = await manager.switchWorkspace(to: loaded, saveState: false, reason: "Git relocation test")
             let reconciliation = try XCTUnwrap(manager.requestRootReconciliation(workspaceID: loaded.id))
             _ = try await manager.awaitRootReconciliationCompletion(ticket: reconciliation)
+            if viaPrompt {
+                await composition.promptManager.gitViewModel.refresh()
+                try await AsyncTestWait.waitUntil("Prompt Git repository is available") {
+                    composition.promptManager.gitViewModel.gitRootPath != nil
+                }
+            }
             let tools = await composition.mcpServer.windowMCPTools
             let gitTool = try XCTUnwrap(tools.first { $0.name == "git" })
             let oldDirectory = try XCTUnwrap(manager.qualifiedSidecarDirectory(for: loaded))
@@ -272,14 +312,18 @@ import XCTest
                 mover = manager
             }
             do {
-                _ = try await GitDiffSnapshotPublisher.$test_beforeSnapshotCommit.withValue({ @MainActor in
+                try await GitDiffSnapshotPublisher.$test_beforeSnapshotCommit.withValue({ @MainActor in
                     if !moveBeforeRequest {
                         try await mover.updateGlobalStoragePath(selectedRoot)
                         XCTAssertFalse(FileManager.default.fileExists(atPath: oldDirectory.path))
                     }
                 }) {
-                    try await MCPInvocationContextBridge.withInvocation(invocation) {
-                        try await gitTool(["op": .string("diff"), "artifacts": .bool(true), "repo_root": .string(repo.path)])
+                    if viaPrompt {
+                        _ = try await composition.promptManager.publishGitDiffArtifacts(inclusionMode: .all, vsBranch: "HEAD")
+                    } else {
+                        _ = try await MCPInvocationContextBridge.withInvocation(invocation) {
+                            try await gitTool(["op": .string("diff"), "artifacts": .bool(true), "repo_root": .string(repo.path)])
+                        }
                     }
                 }
                 XCTFail("A stale artifact publication must be refused")
