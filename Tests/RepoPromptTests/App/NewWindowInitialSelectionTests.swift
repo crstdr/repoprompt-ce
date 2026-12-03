@@ -587,12 +587,19 @@ import XCTest
             try await assertTablessSessionRefusesAmbiguousStashes(secondWindowArrivesDuringHydration: true)
         }
 
-        private func assertTablessSessionRefusesAmbiguousStashes(secondWindowArrivesDuringHydration: Bool) async throws {
+        func testTablessSessionRefusesAStashRebindWhenASecondCarrierArrivesDuringHydration() async throws {
+            try await assertTablessSessionRefusesAmbiguousStashes(secondWindowArrivesDuringHydration: true, requiresRebind: true)
+        }
+
+        private func assertTablessSessionRefusesAmbiguousStashes(
+            secondWindowArrivesDuringHydration: Bool, requiresRebind: Bool = false
+        ) async throws {
             let original = Fixture.model(id: Fixture.defaultID, name: "Default", isSystem: true)
             var workspace = Fixture.model(id: Fixture.requestedID, name: "Saved workspace")
             let selected = ComposeTabState(name: "Selected")
             let sessionID = UUID()
-            let tab = ComposeTabState(name: "Stashed", activeAgentSessionID: sessionID)
+            let originalSessionID = requiresRebind ? UUID() : sessionID
+            let tab = ComposeTabState(name: "Stashed", activeAgentSessionID: originalSessionID)
             let stash = StashedTab(tab: tab)
             workspace.composeTabs = [selected]
             workspace.activeComposeTabID = selected.id
@@ -624,6 +631,13 @@ import XCTest
                 let router = AppDeepLinkRouter(windowStatesManager: registry, workspaceStore: f.runtime.workspaceStore)
                 let url = try XCTUnwrap(URL(string: "repoprompt-ce://agent/session?workspace_id=\(workspace.id)&session_id=\(sessionID)&window_id=\(first.windowID)"))
 
+                for window in [first, second] {
+                    await window.workspaceManager.awaitOwnSavesForWindowClose()
+                    window.workspaceManager.resetWorkspaceSaveDiagnosticsForTesting()
+                }
+                let before = await f.runtime.workspaceStore.canonicalWorkspaceSnapshot(active.id)
+                XCTAssertNotNil(before)
+                XCTAssertNil(before?.revisions.dirtyRevision)
                 if secondWindowArrivesDuringHydration {
                     await AgentSessionDataService.shared.test_setAfterHydrationPrepareHook { id in
                         if id == sessionID { await MainActor.run { registry.registerWindowState(second) } }
@@ -639,8 +653,10 @@ import XCTest
                 for window in [first, second] {
                     XCTAssertEqual(window.promptManager.activeComposeTabID, selected.id)
                     XCTAssertEqual(window.workspaceManager.activeWorkspace?.stashedTabs.map(\.id), [stash.id])
+                    XCTAssertEqual(window.workspaceManager.activeWorkspace?.stashedTabs.first?.tab.activeAgentSessionID, originalSessionID)
                     XCTAssertFalse(window.workspaceManager.activeWorkspace?.composeTabs.contains { $0.id == tab.id } ?? true)
                     await window.workspaceManager.awaitOwnSavesForWindowClose()
+                    XCTAssertEqual(window.workspaceManager.workspaceSaveDiagnosticsForTesting(workspaceID: active.id).attemptCount, 0)
                 }
                 let snapshot = await f.runtime.workspaceStore.canonicalWorkspaceSnapshot(active.id)
                 let document = try XCTUnwrap(snapshot?.document)
@@ -648,6 +664,9 @@ import XCTest
                     documentBytes: document.documentBytes, fileURL: document.fileURL, preserveUnreadableDocument: false
                 )
                 XCTAssertEqual(persisted.stashedTabs.map(\.id), [stash.id])
+                XCTAssertEqual(persisted.stashedTabs.first?.tab.activeAgentSessionID, originalSessionID)
+                XCTAssertNil(snapshot?.revisions.dirtyRevision)
+                XCTAssertEqual(snapshot?.revisions.workingRevision, before?.revisions.workingRevision)
                 XCTAssertFalse(persisted.composeTabs.contains { $0.id == tab.id })
             }
         }

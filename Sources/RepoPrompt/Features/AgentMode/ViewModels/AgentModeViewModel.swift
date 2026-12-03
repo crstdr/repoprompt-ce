@@ -5978,7 +5978,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         expectedTransition: PersistentBindingTransitionToken? = nil,
         requiresHydration: Bool = false,
         workspaceLink: Bool = false,
-        visitIntent: UUID? = nil
+        visitIntent: UUID? = nil,
+        bindingCommitIsCurrent: (@MainActor () -> Bool)? = nil
     ) async throws -> AgentPersistentSessionBindingIdentity {
         let owners = preparedSessionRuntimes
         let intent = visitIntent
@@ -6150,6 +6151,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
         func validateRebindCommit() throws {
             guard !Task.isCancelled, !hasPreparedForWindowClose, preparationIsCurrent(),
+                  bindingCommitIsCurrent?() != false,
                   workspaceManager?.activeWorkspaceID == sourceWorkspaceID,
                   !workspaceLink || workspaceManager?.isSwitchingWorkspace == false,
                   persistentBindingTransitionIsCurrent(targetToken),
@@ -7271,7 +7273,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         sessionID: UUID?,
         workspace: WorkspaceModel,
         workspaceLink: Bool = false,
-        visitIntent: UUID? = nil
+        visitIntent: UUID? = nil,
+        bindingCommitIsCurrent: (@MainActor () -> Bool)? = nil
     ) async -> AgentRouteSessionActivationResult {
         let owners = preparedSessionRuntimes
         let qualifiesForVisit = !workspaceLink && workspaceManager?.isSessionRuntimeProjection != true
@@ -7452,7 +7455,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 expectedTransition: transitionToken,
                 requiresHydration: true,
                 workspaceLink: workspaceLink,
-                visitIntent: intent
+                visitIntent: intent,
+                bindingCommitIsCurrent: bindingCommitIsCurrent
             )
         } catch PersistentBindingMutationError.blockedByOwnership {
             return .blockedByActiveDifferentSession

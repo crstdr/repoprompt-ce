@@ -2460,7 +2460,7 @@ class WindowState: ObservableObject {
 
     func navigateAgentDeepLinkTab(
         _ tabID: UUID, sessionID: UUID?, workspaceID: UUID, workspaceLink: Bool = false,
-        lookupIsCurrent: (() -> Bool)? = nil
+        lookupIsCurrent: (@MainActor () -> Bool)? = nil
     ) async -> AgentSessionRouteResult {
         guard lookupIsCurrent?() != false else { return .workspaceUnavailable }
         guard let activeWorkspace = workspaceManager.activeWorkspace,
@@ -2489,7 +2489,8 @@ class WindowState: ObservableObject {
                 sessionID: sessionID,
                 workspace: activeWorkspace,
                 workspaceLink: workspaceLink,
-                visitIntent: visitIntent
+                visitIntent: visitIntent,
+                bindingCommitIsCurrent: lookupIsCurrent
             )
             guard activationResult == .ready else {
                 return agentSessionRouteResult(for: activationResult)
