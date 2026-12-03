@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import RepoPromptAIContracts
 @testable import RepoPromptApp
@@ -6,6 +7,58 @@ import XCTest
 
 @MainActor
 final class GlobalSettingsPersistenceSafetyTests: XCTestCase {
+    func testComputerUseMasterVetoPreservesLegacyAndInertHelperPreferences() throws {
+        let root = try makeTemporaryRoot()
+        let suite = "ComputerUseSettings.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let fileURL = root.appendingPathComponent("globalSettings.json")
+        let fileStore = GlobalSettingsFileStore(fileURL: fileURL)
+        defaults.set(true, forKey: "enableCodexComputerUse")
+        try fileStore.save(.init(scalarPreferences: .init(agentMode: .init(codexComputerUseEnabled: true))))
+        let settings = GlobalSettingsStore(defaults: defaults, fileStore: fileStore)
+        XCTAssertTrue(settings.computerUseMasterEnabled)
+        XCTAssertTrue(settings.codexComputerUseEnabled())
+        XCTAssertNil(settings.scalarPreferences.agentMode?.computerUseSubagentEnabled)
+        XCTAssertNil(settings.scalarPreferences.agentMode?.computerUseModel)
+
+        var masterChanges: [Bool] = []
+        let observation = settings.computerUseMasterChanges.sink { masterChanges.append($0) }
+        defer { observation.cancel() }
+        var installed = try fileStore.load()
+        installed.scalarPreferences?.agentMode?.computerUseMasterEnabled = false
+        installed.scalarPreferences?.agentMode?.computerUseSubagentEnabled = true
+        installed.scalarPreferences?.agentMode?.computerUseModel = "unavailable-future-model"
+        try fileStore.save(installed)
+        XCTAssertTrue(settings.reloadFromDisk())
+        XCTAssertEqual(masterChanges, [false], "Installing settings must revoke live authority synchronously")
+        XCTAssertFalse(settings.codexComputerUseEnabled())
+        let reloaded = GlobalSettingsStore(defaults: defaults, fileStore: fileStore)
+        XCTAssertFalse(reloaded.codexComputerUseEnabled())
+        XCTAssertEqual(reloaded.scalarPreferences.agentMode?.codexComputerUseEnabled, true)
+        XCTAssertEqual(reloaded.scalarPreferences.agentMode?.computerUseSubagentEnabled, true)
+        XCTAssertEqual(reloaded.scalarPreferences.agentMode?.computerUseModel, "unavailable-future-model")
+        XCTAssertTrue(defaults.bool(forKey: "enableCodexComputerUse"))
+        reloaded.setComputerUseMasterEnabled(true)
+        XCTAssertTrue(reloaded.codexComputerUseEnabled())
+    }
+
+    func testComputerUseMasterVetoOutranksLegacyEnvironmentAndDebugOverrides() {
+        let environment = ["RP_CODEX_COMPUTER_USE": "true"]
+        XCTAssertTrue(CodexComputerUseWorkflow.isEnabled(persistedValue: false, environment: environment))
+        XCTAssertFalse(CodexComputerUseWorkflow.isEnabled(persistedValue: false, masterEnabled: false, environment: environment))
+        XCTAssertFalse(CodexComputerUseWorkflow.isEnabled(persistedValue: nil, environment: [:]))
+        #if DEBUG
+            CodexComputerUseWorkflow.setEnabledForTesting(true)
+            defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
+            XCTAssertTrue(CodexComputerUseWorkflow.isEnabled(persistedValue: false, masterEnabled: true, environment: [:]))
+            XCTAssertFalse(CodexComputerUseWorkflow.isEnabled(persistedValue: true, masterEnabled: false, environment: environment))
+        #endif
+    }
+
     func testContextBuilderContentGetsV5FenceAndV130CodecRejectsIt() throws {
         let root = try makeTemporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }

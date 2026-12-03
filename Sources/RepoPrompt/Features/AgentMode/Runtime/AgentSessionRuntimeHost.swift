@@ -190,6 +190,7 @@ final class AgentSessionRuntimeHost {
                     reasoningSummariesEnabledProvider: { CodexReasoningSummaries.isEnabled },
                     memoriesEnabledProvider: { CodexMemories.isEnabled },
                     computerUseEnabledProvider: { computerUseEnabled },
+                    computerUseMasterEnabledProvider: { CodexComputerUseWorkflow.masterEnabled },
                     contextWindowSelection: contextWindowSelection
                 )
                 return CodexNativeSessionController(

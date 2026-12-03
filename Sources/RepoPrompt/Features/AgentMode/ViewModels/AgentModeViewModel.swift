@@ -3627,6 +3627,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     ) async -> String? {
         guard sessions[session.tabID] === session, currentTabID == session.tabID,
               computerUseComposerProps(session: session).isVisible else { return CodexComputerUseWorkflow.ineligibleMessage }
+        guard CodexComputerUseWorkflow.masterEnabled else { return CodexComputerUseWorkflow.masterDisabledMessage }
         if session.isCodexComputerUseArmed {
             return nil
         }
@@ -3647,6 +3648,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         func stillCurrent() -> Bool {
             !Task.isCancelled && sessions[session.tabID] === session && currentTabID == session.tabID
                 && session.codexComputerUseArmingRequestID == requestID
+                && CodexComputerUseWorkflow.masterEnabled
                 && session.persistentSessionBindingIdentity == binding && session.bindingTransitionGeneration == generation
                 && computerUseComposerProps(session: session).isVisible
         }
@@ -3711,9 +3713,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 syncComposerUIState()
             }
             .store(in: &cancellables)
-        // This notification is emitted synchronously by the MainActor settings setters. Take
-        // admission holds now, so a rapid off/on cannot re-arm while teardown is suspended.
+        // Observe master-off at installation as well as local edits. Take holds synchronously
+        // so a rapid off/on cannot re-arm while teardown is suspended.
+        let masterOff = GlobalSettingsStore.shared.computerUseMasterChanges.filter { !$0 }.map { _ in () }
         NotificationCenter.default.publisher(for: .codexComputerUseDidChange)
+            .map { _ in () }
+            .merge(with: masterOff)
             .sink { [weak self] _ in
                 guard let self, !CodexComputerUseWorkflow.isEnabled else { return }
                 for session in sessions.values where session.isCodexComputerUseArmed || session.codexComputerUseArmingRequestID != nil

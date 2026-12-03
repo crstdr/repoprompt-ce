@@ -71,11 +71,25 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         automaticWakePauseSubject.eraseToAnyPublisher()
     }
 
+    package var computerUseMasterEnabled: Bool {
+        scalarPreferences.agentMode?.computerUseMasterEnabled ?? true
+    }
+
+    private let computerUseMasterSubject = PassthroughSubject<Bool, Never>()
+    package var computerUseMasterChanges: AnyPublisher<Bool, Never> {
+        computerUseMasterSubject.eraseToAnyPublisher()
+    }
+
     package var scalarPreferences = GlobalScalarPreferences() {
         didSet {
             let paused = automaticWakesPaused()
             if paused != (oldValue.agentMode?.automaticWakesPaused ?? false) {
                 automaticWakePauseSubject.send(paused)
+            }
+            // Settings installation and UI updates both revoke live authority on master-off.
+            let masterEnabled = computerUseMasterEnabled
+            if masterEnabled != (oldValue.agentMode?.computerUseMasterEnabled ?? true) {
+                computerUseMasterSubject.send(masterEnabled)
             }
         }
     }
