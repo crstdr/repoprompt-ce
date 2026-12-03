@@ -243,7 +243,9 @@ class WindowState: ObservableObject {
     // MARK: - Shared Services
 
     /// Single shared MCP service instance across all windows
-    static let sharedMCPService = MCPService()
+    static let sharedMCPService = MCPService(onPendingApproval: {
+        Task { @MainActor in WindowStatesManager.shared.scheduleMCPApprovalHostUpdate() }
+    })
 
     // MARK: - Window identification
 

@@ -782,15 +782,17 @@ final actor ServerController: ObservableObject {
         pendingConnectionID = nil
         activeApprovalDialogs.remove(clientID)
         rememberDecision(for: request, allow: false)
-        request.deny()
+        var timedOutRequests = [request]
         // With no process identity, preserve the old denial-only duplicate drain.
         // This never grants trust to a name and avoids a backlog of timeout dialogs.
         if request.principal == nil {
             while let index = pendingApprovals.firstIndex(where: { $0.principal == nil && $0.clientID == clientID }) {
-                pendingApprovals.remove(at: index).deny()
+                timedOutRequests.append(pendingApprovals.remove(at: index))
             }
         }
+        // Revoke the pending presentation before sending the timeout denials.
         await mcpService?.clearPendingApproval(generation: expectedGeneration)
+        for timedOutRequest in timedOutRequests { timedOutRequest.deny() }
         onApprovalResolved?(false)
 
         if let service = mcpService {

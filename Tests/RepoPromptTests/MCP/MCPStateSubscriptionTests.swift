@@ -1886,6 +1886,54 @@ private final class ExecutionCounter: @unchecked Sendable {
         }
 
         @MainActor
+        func testApprovalAttentionRetriesWhenAppResignsActive() async {
+            let manager = makeApprovalAttentionManager()
+            let service = MCPService(controller: ServerController(installNetworkCallbacks: false))
+            await service.setPendingApprovalForTesting("external-test-client", generation: 1)
+            var requests = 0
+
+            // No eligible host, but AppKit will ignore attention until the app resigns active.
+            manager.updateMCPApprovalAttention(service: service, isAppActive: true) { requests += 1 }
+            XCTAssertEqual(requests, 0)
+            manager.updateMCPApprovalAttention(service: service, isAppActive: false) { requests += 1 }
+            manager.updateMCPApprovalAttention(service: service, isAppActive: false) { requests += 1 }
+            XCTAssertEqual(requests, 1)
+
+            await service.setPendingApprovalForTesting("external-test-client", generation: 2)
+            manager.updateMCPApprovalAttention(service: service, isAppActive: false) { requests += 1 }
+            XCTAssertEqual(requests, 2)
+        }
+
+        @MainActor
+        func testApprovalAttentionDoesNotDependOnWindowRegistration() async {
+            let manager = makeApprovalAttentionManager()
+            let service = MCPService(controller: ServerController(installNetworkCallbacks: false))
+            await service.setPendingApprovalForTesting("external-test-client", generation: 1)
+            XCTAssertTrue(manager.allWindows.isEmpty)
+
+            var requests = 0
+            manager.updateMCPApprovalAttention(service: service, isAppActive: false) { requests += 1 }
+            XCTAssertEqual(requests, 1)
+        }
+
+        @MainActor
+        func testDeferredApprovalAttentionDoesNotFireAfterApprovalClears() async {
+            let manager = makeApprovalAttentionManager()
+            let service = MCPService(controller: ServerController(installNetworkCallbacks: false))
+            await service.setPendingApprovalForTesting("external-test-client", generation: 1)
+            manager.updateMCPApprovalAttention(service: service, isAppActive: true) { XCTFail("App is active") }
+            await service.clearPendingApproval(generation: 1)
+            manager.updateMCPApprovalAttention(service: service, isAppActive: false) { XCTFail("Approval already cleared") }
+        }
+
+        @MainActor
+        private func makeApprovalAttentionManager() -> WindowStatesManager {
+            WindowStatesManager.makeForTesting(
+                windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            )
+        }
+
+        @MainActor
         func testApprovalPersistenceChoiceIsScopedToItsGeneration() {
             let manager = WindowStatesManager.makeForTesting(
                 windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

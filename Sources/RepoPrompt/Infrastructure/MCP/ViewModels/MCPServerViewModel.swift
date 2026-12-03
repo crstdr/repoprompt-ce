@@ -3012,9 +3012,6 @@ final class MCPServerViewModel: ObservableObject {
 
         // Show the approval overlay when a client is waiting
         isApprovalOverlayVisible = (snap.pendingClientID != nil)
-        if snap.pendingClientID != nil, let generation = snap.pendingApprovalGeneration {
-            WindowStatesManager.shared.announceMCPApprovalIfNeeded(generation: generation, windowID: windowID)
-        }
 
         if shouldObserveDashboardUpdates {
             let latestDashboard = await service.dashboardSnapshot()

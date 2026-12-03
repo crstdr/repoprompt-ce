@@ -593,7 +593,8 @@ class WindowStatesManager: ObservableObject {
                 .store(in: &focusCancellables)
         }
         for name in WindowPresentationVisibility.windowNotifications + WindowPresentationVisibility.applicationNotifications + [
-            NSApplication.didBecomeActiveNotification, NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
+            NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification,
+            NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
             NSWindow.didBecomeMainNotification, NSWindow.didResignMainNotification
         ] {
             NotificationCenter.default.publisher(for: name)
@@ -635,13 +636,17 @@ class WindowStatesManager: ObservableObject {
         }
     }
 
-    func announceMCPApprovalIfNeeded(generation: UInt64, windowID: Int) {
-        guard !isTerminating, generation > lastAnnouncedMCPApprovalGeneration,
-              allWindows.contains(where: { $0.windowID == windowID && !$0.isClosing }),
-              let app = NSApp else { return }
-        lastAnnouncedMCPApprovalGeneration = generation
-        if !app.isActive || currentMCPApprovalHostWindowID() == nil {
-            app.requestUserAttention(.criticalRequest)
+    func updateMCPApprovalAttention(
+        service: MCPService,
+        isAppActive: Bool,
+        requestAttention: () -> Void
+    ) {
+        // AppKit ignores attention requests while active, even if every window is minimized.
+        guard !isTerminating, !isAppActive else { return }
+        service.withPendingApprovalForAttention { generation in
+            guard generation > lastAnnouncedMCPApprovalGeneration else { return }
+            requestAttention()
+            lastAnnouncedMCPApprovalGeneration = generation
         }
     }
 
@@ -656,6 +661,12 @@ class WindowStatesManager: ObservableObject {
             if mcpApprovalHostWindowID != host {
                 mcpApprovalHostWindowID = host
             }
+            guard let app = NSApp, !app.isActive else { return }
+            updateMCPApprovalAttention(
+                service: WindowState.sharedMCPService,
+                isAppActive: app.isActive,
+                requestAttention: { app.requestUserAttention(.criticalRequest) }
+            )
         }
     }
 
