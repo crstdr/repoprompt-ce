@@ -11,6 +11,8 @@ actor AgentSessionDiskWriter {
     private struct Write {
         let sequence: UInt64
         let data: Data
+        let registeredDocument: URL?
+        let createFolder: Bool
     }
 
     private struct PendingWrite {
@@ -28,10 +30,12 @@ actor AgentSessionDiskWriter {
     #endif
 
     /// Only the last actually committed submission receives publication authority; coalesced callers get nil.
-    func enqueueAndWait(data: Data, url: URL) async throws -> Receipt? {
+    func enqueueAndWait(
+        data: Data, url: URL, registeredDocument: URL? = nil, createFolder: Bool = false
+    ) async throws -> Receipt? {
         let url = url.standardizedFileURL
         sequence += 1
-        let write = Write(sequence: sequence, data: data)
+        let write = Write(sequence: sequence, data: data, registeredDocument: registeredDocument, createFolder: createFolder)
         return try await withCheckedThrowingContinuation { continuation in
             var pending = pendingByURL[url] ?? PendingWrite(
                 pendingWrite: nil,
@@ -159,8 +163,9 @@ actor AgentSessionDiskWriter {
 
             let writeResult: Result<Receipt, Error> = await Task.detached(priority: .utility) {
                 do {
-                    try AppProfileLocations.current.validateMetadataFile(url)
-                    try write.data.write(to: url, options: .atomic)
+                    try WorkspaceManagerViewModel.writeSessionSidecar(
+                        write.data, to: url, registeredDocument: write.registeredDocument, createFolder: write.createFolder
+                    )
                     return .success(Self.receipt(sequence: write.sequence, data: write.data, url: url))
                 } catch {
                     return .failure(error)

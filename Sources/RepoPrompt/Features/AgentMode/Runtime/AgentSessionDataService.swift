@@ -437,10 +437,6 @@ actor AgentSessionDataService {
         )
     }
 
-    private func writeDataAtomically(_ data: Data, to fileURL: URL) async throws -> AgentSessionDiskWriter.Receipt? {
-        try await diskWriter.enqueueAndWait(data: data, url: fileURL.standardizedFileURL)
-    }
-
     private func finishMetadataPublication(for fileURL: URL) {
         guard var publication = metadataPublicationsByURL[fileURL] else { return }
         publication.activeCount -= 1
@@ -500,6 +496,7 @@ actor AgentSessionDataService {
         fileURL: URL,
         folder: URL,
         isLoadRepair: Bool,
+        registeredDocument: URL? = nil,
         durability: SaveDurability = .allowCoalescing
     ) async throws {
         let fileURL = fileURL.standardizedFileURL
@@ -512,7 +509,9 @@ actor AgentSessionDataService {
             }
         #endif
         try ensureSessionWriteAllowed(session.id, fileURL: fileURL)
-        let receipt = try await writeDataAtomically(encodedData, to: fileURL)
+        let receipt = try await diskWriter.enqueueAndWait(
+            data: encodedData, url: fileURL, registeredDocument: registeredDocument, createFolder: !isLoadRepair
+        )
         #if DEBUG
             if let testAfterSessionWriteHook {
                 await testAfterSessionWriteHook(fileURL)
@@ -1372,8 +1371,10 @@ actor AgentSessionDataService {
         trustedCanonicalItemCount: Int? = nil,
         durability: SaveDurability = .allowCoalescing
     ) async throws -> URL {
-        if durability == .requireOwnCommit { try Task.checkCancellation() }
-        let agentSessionsFolder = try ensureAgentSessionsFolder(for: workspace)
+        if durability == .requireOwnCommit {
+            try Task.checkCancellation()
+        }
+        let agentSessionsFolder = try resolvedWorkspaceFolderURL(for: workspace).appendingPathComponent("AgentSessions")
 
         let filename = "AgentSession-\(session.id.uuidString).json"
         let fileURL = agentSessionsFolder.appendingPathComponent(filename).standardizedFileURL
@@ -1396,6 +1397,7 @@ actor AgentSessionDataService {
             fileURL: fileURL,
             folder: agentSessionsFolder,
             isLoadRepair: false,
+            registeredDocument: workspace.isEphemeral ? nil : workspace.registeredDocumentURL,
             durability: durability
         )
         if durability == .requireOwnCommit { try Task.checkCancellation() }
@@ -2156,18 +2158,6 @@ actor AgentSessionDataService {
         return FileManager.default.fileExists(atPath: folder.path) ? folder : nil
     }
 
-    /// Creates (if needed) and returns the "AgentSessions" subfolder for an actual save.
-    private func ensureAgentSessionsFolder(for workspace: WorkspaceModel) throws -> URL {
-        let baseFolder = try workspaceFolderURL(for: workspace)
-        let agentSessionsFolder = baseFolder.appendingPathComponent("AgentSessions")
-        try AppProfileLocations.current.validateMetadataFile(agentSessionsFolder)
-
-        if !FileManager.default.fileExists(atPath: agentSessionsFolder.path) {
-            try FileManager.default.createDirectory(at: agentSessionsFolder, withIntermediateDirectories: true)
-        }
-        return agentSessionsFolder
-    }
-
     private func workspaceRootURL() -> URL {
         #if DEBUG
             if let workspaceRootOverrideForTesting {
@@ -2183,15 +2173,5 @@ actor AgentSessionDataService {
             for: workspace,
             root: workspaceRootURL()
         )
-    }
-
-    /// Return the main folder for the workspace.
-    private func workspaceFolderURL(for workspace: WorkspaceModel) throws -> URL {
-        let workspaceDir = try resolvedWorkspaceFolderURL(for: workspace)
-        try AppProfileLocations.current.validateMetadataFile(workspaceDir)
-        if !FileManager.default.fileExists(atPath: workspaceDir.path) {
-            try FileManager.default.createDirectory(at: workspaceDir, withIntermediateDirectories: true)
-        }
-        return workspaceDir
     }
 }

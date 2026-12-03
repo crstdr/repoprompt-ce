@@ -209,6 +209,92 @@ import XCTest
             XCTAssertFalse(FileManager.default.fileExists(atPath: oldDocument.deletingLastPathComponent().path))
         }
 
+        private func moveWorkspaceWithStaleSecondManager() async throws -> (staleManager: WorkspaceManagerViewModel, staleWorkspace: WorkspaceModel, movedDocument: URL) {
+            let workspace = WorkspaceModel(name: "Workspace shared by two windows", repoPaths: [])
+            try writeWorkspace(workspace)
+            try writeLegacyIndex([workspace])
+            let mover = makeManager(windowID: -810)
+            let staleManager = makeManager(windowID: -811)
+            await mover.awaitInitialized()
+            await staleManager.awaitInitialized()
+            let staleWorkspace = try XCTUnwrap(staleManager.workspace(withID: workspace.id))
+            let oldDocument = try XCTUnwrap(staleWorkspace.registeredDocumentURL)
+            try await mover.updateGlobalStoragePath(storageRoot.appendingPathComponent("moved", isDirectory: true))
+            let movedDocument = try XCTUnwrap(mover.workspace(withID: workspace.id)?.registeredDocumentURL)
+            XCTAssertEqual(staleManager.workspace(withID: workspace.id)?.registeredDocumentURL?.path, oldDocument.path)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: oldDocument.deletingLastPathComponent().path))
+            return (staleManager, staleWorkspace, movedDocument)
+        }
+
+        func testStaleLegacyManagerCannotRelocateGlobalStorageAgain() async throws {
+            let fixture = try await moveWorkspaceWithStaleSecondManager()
+            let activePath = UserDefaults.standard.string(forKey: WorkspaceStoragePreference.key)
+            let rejectedRoot = storageRoot.appendingPathComponent("stale-destination", isDirectory: true)
+            do {
+                try await fixture.staleManager.updateGlobalStoragePath(rejectedRoot)
+                XCTFail("A stale manager must not publish the next storage root")
+            } catch let error as CocoaError {
+                XCTAssertEqual(error.code, .fileWriteUnknown)
+            }
+            do {
+                try await fixture.staleManager.resetGlobalStorageToDefault()
+                XCTFail("A stale manager must not reset the active storage root")
+            } catch let error as CocoaError {
+                XCTAssertEqual(error.code, .fileWriteUnknown)
+            }
+            XCTAssertEqual(UserDefaults.standard.string(forKey: WorkspaceStoragePreference.key), activePath)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: rejectedRoot.path))
+            let restarted = makeManager(windowID: -812)
+            await restarted.awaitInitialized()
+            XCTAssertEqual(restarted.workspace(withID: fixture.staleWorkspace.id)?.registeredDocumentURL?.path, fixture.movedDocument.path)
+        }
+
+        func testLegacyStorageMoveRefusesMissingRegisteredDocument() async throws {
+            let workspace = WorkspaceModel(name: "Missing document", repoPaths: [])
+            try writeWorkspace(workspace)
+            try writeLegacyIndex([workspace])
+            let manager = makeManager(windowID: -813)
+            await manager.awaitInitialized()
+            let document = try XCTUnwrap(manager.workspace(withID: workspace.id)?.registeredDocumentURL)
+            try FileManager.default.removeItem(at: document)
+            let target = storageRoot.appendingPathComponent("missing-source", isDirectory: true)
+            do {
+                try await manager.updateGlobalStoragePath(target)
+                XCTFail("A workspace directory without its document must not be moved")
+            } catch let error as CocoaError {
+                XCTAssertEqual(error.code, .fileNoSuchFile)
+            }
+            XCTAssertEqual(UserDefaults.standard.string(forKey: WorkspaceStoragePreference.key), storageRoot.path)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: document.deletingLastPathComponent().path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
+        }
+
+        func testStaleLegacyManagerCannotRecreateWorkspaceWhenSavingChat() async throws {
+            let fixture = try await moveWorkspaceWithStaleSecondManager()
+            let oldDocument = try XCTUnwrap(fixture.staleWorkspace.registeredDocumentURL)
+            do {
+                _ = try await ChatDataService().saveChatSession(ChatSession(name: "Stale chat"), for: fixture.staleWorkspace)
+                XCTFail("A stale chat save must not recreate the old workspace directory")
+            } catch let error as CocoaError {
+                XCTAssertEqual(error.code, .fileNoSuchFile)
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: oldDocument.deletingLastPathComponent().path))
+        }
+
+        func testStaleLegacyManagerCannotRecreateWorkspaceWhenSavingAgentSession() async throws {
+            let fixture = try await moveWorkspaceWithStaleSecondManager()
+            let oldDocument = try XCTUnwrap(fixture.staleWorkspace.registeredDocumentURL)
+            do {
+                _ = try await AgentSessionDataService.shared.saveAgentSession(
+                    AgentSession(workspaceID: fixture.staleWorkspace.id), for: fixture.staleWorkspace
+                )
+                XCTFail("A stale agent save must not recreate the old workspace directory")
+            } catch let error as CocoaError {
+                XCTAssertEqual(error.code, .fileNoSuchFile)
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: oldDocument.deletingLastPathComponent().path))
+        }
+
         func testReturningToPreviousStorageDrainsItsOlderIndexWrite() async throws {
             let first = WorkspaceModel(name: "Original workspace", repoPaths: [])
             try writeWorkspace(first)

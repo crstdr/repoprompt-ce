@@ -3861,9 +3861,9 @@ class WorkspaceManagerViewModel: ObservableObject {
     @Published var globalCustomStorageURL: URL? {
         didSet {
             if let url = globalCustomStorageURL {
-                UserDefaults.standard.set(url.path, forKey: "GlobalCustomStorageURL")
+                UserDefaults.standard.set(url.path, forKey: WorkspaceStoragePreference.key)
             } else {
-                UserDefaults.standard.removeObject(forKey: "GlobalCustomStorageURL")
+                UserDefaults.standard.removeObject(forKey: WorkspaceStoragePreference.key)
             }
         }
     }
@@ -4925,8 +4925,8 @@ class WorkspaceManagerViewModel: ObservableObject {
         self.promptViewModel.attachWorkspaceManager(self)
         self.fileManager.setWorkspaceManager(self)
 
-        if let path = WorkspaceStoragePreference.customStoragePath() {
-            globalCustomStorageURL = AppProfileLocations.current.customWorkspaceDirectory(selectedDirectory: URL(fileURLWithPath: path))
+        if let sharedStorageURL = Self.sharedCustomStorageURL() {
+            globalCustomStorageURL = sharedStorageURL
         }
 
         if let sessionRuntimeWorkspace {
@@ -18549,7 +18549,7 @@ class WorkspaceManagerViewModel: ObservableObject {
     // MARK: - Reset to Default
 
     func resetGlobalStorageToDefault() async throws {
-        guard globalCustomStorageURL != nil else { return }
+        guard globalCustomStorageURL != nil || Self.sharedCustomStorageURL() != nil else { return }
         try await relocateGlobalStorage(to: nil)
     }
 
@@ -18573,19 +18573,53 @@ class WorkspaceManagerViewModel: ObservableObject {
         let fence = Self.storageCommitFence
         // Legacy managers do not share projections. Check the physical carrier under the same
         // barrier as disk commit, even if the request captured a fresh fence after a move.
-        let legacyDocumentPath = domainWorkspaceAuthorityClient == nil ? workspace.registeredDocumentURL?.path : nil
+        let legacyDocument = domainWorkspaceAuthorityClient == nil ? workspace.registeredDocumentURL : nil
         return { commit in
             try fence.withLockUnchecked { isCurrent in
-                var isDirectory: ObjCBool = false
-                guard isCurrent, legacyDocumentPath.map({
-                    FileManager.default.fileExists(atPath: $0, isDirectory: &isDirectory) && !isDirectory.boolValue
-                }) ?? true else {
+                guard isCurrent, legacyDocument.map(Self.workspaceDocumentExists(at:)) ?? true else {
                     throw CocoaError(.fileNoSuchFile, userInfo: [
                         NSLocalizedDescriptionKey: "Workspace storage changed during the Git operation."
                     ])
                 }
                 return try commit()
             }
+        }
+    }
+
+    private nonisolated static func workspaceDocumentExists(at document: URL) -> Bool {
+        var isDirectory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: document.path, isDirectory: &isDirectory) && !isDirectory.boolValue
+    }
+
+    nonisolated static func writeSessionSidecar(
+        _ data: Data, to file: URL, registeredDocument: URL?, createFolder: Bool
+    ) throws {
+        func write() throws {
+            let locations = AppProfileLocations.current
+            try locations.validateMetadataFile(file)
+            if createFolder {
+                let folder = file.deletingLastPathComponent()
+                try locations.validateMetadataFile(folder.deletingLastPathComponent())
+                try locations.validateMetadataFile(folder)
+                if !FileManager.default.fileExists(atPath: folder.path) {
+                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: registeredDocument == nil)
+                }
+            }
+            try data.write(to: file, options: .atomic)
+        }
+        guard let registeredDocument else { return try write() }
+        // Relocation takes this same lock before moving the document's containing directory.
+        try WorkspaceUnreadableDocumentBackup.withDocumentLock(at: registeredDocument) {
+            guard workspaceDocumentExists(at: registeredDocument) else {
+                throw CocoaError(.fileNoSuchFile, userInfo: [NSURLErrorKey: registeredDocument])
+            }
+            try write()
+        }
+    }
+
+    private static func sharedCustomStorageURL() -> URL? {
+        WorkspaceStoragePreference.customStoragePath().map {
+            AppProfileLocations.current.customWorkspaceDirectory(selectedDirectory: URL(fileURLWithPath: $0))
         }
     }
 
@@ -18627,7 +18661,11 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
         try Task.checkCancellation()
         try requireLegacyGlobalStorageRelocation()
-        guard currentBaseRoot.standardizedFileURL.path == previousRoot.path, workspaceCreationTasksByID.isEmpty else {
+        let sharedRoot = (Self.sharedCustomStorageURL() ?? defaultWorkspaceRoot()).standardizedFileURL
+        guard currentBaseRoot.standardizedFileURL.path == previousRoot.path,
+              sharedRoot.path == previousRoot.path,
+              workspaceCreationTasksByID.isEmpty
+        else {
             throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: "Workspace storage changed while preparing the move. Retry once it settles."])
         }
         let result = try moveGlobalStorage(from: previousRoot, to: destination)
@@ -18665,8 +18703,16 @@ class WorkspaceManagerViewModel: ObservableObject {
         let fm = FileManager.default
         var moves: [(index: Int, source: URL, destination: URL)] = []
         var sources = Set<String>(), destinations = Set<String>()
-        // A global root change does not move independently configured per-workspace stores.
-        for (index, ws) in workspaces.enumerated() where !ws.isEphemeral && ws.customStoragePath == nil {
+        for (index, ws) in workspaces.enumerated() where !ws.isEphemeral {
+            if ws.requiresRegisteredDocument {
+                guard let document = ws.registeredDocumentURL, Self.workspaceDocumentExists(at: document) else {
+                    throw CocoaError(.fileNoSuchFile, userInfo: [
+                        NSLocalizedDescriptionKey: "Workspace storage is missing. Reload the workspace list before moving storage."
+                    ])
+                }
+            }
+            // A global root change does not move independently configured per-workspace stores.
+            guard ws.customStoragePath == nil else { continue }
             guard let oldFolder = qualifiedSidecarDirectory(for: ws) else {
                 throw CocoaError(.fileReadNoSuchFile)
             }
