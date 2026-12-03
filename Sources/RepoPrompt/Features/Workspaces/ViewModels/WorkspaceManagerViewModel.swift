@@ -380,6 +380,7 @@ struct WorkspaceIndexEntry: Codable {
     let id: UUID
     var name: String
     var customStoragePath: URL?
+    var storageDirectoryName: String? = nil
     var isSystemWorkspace: Bool
     var isHiddenInMenus: Bool
 }
@@ -4844,15 +4845,14 @@ class WorkspaceManagerViewModel: ObservableObject {
     }
 
     func workspaceFileURL(for workspace: WorkspaceModel) -> URL {
-        if domainWorkspaceAuthorityClient != nil,
-           let authoritativeURL = domainWorkspaceFileURLsByID[workspace.id]
-        {
+        if let authoritativeURL = domainWorkspaceFileURLsByID[workspace.id] {
             return authoritativeURL
         }
         return workspaceFileURL(for: workspace, baseRoot: currentBaseRoot)
     }
 
     nonisolated func workspaceFileURL(for workspace: WorkspaceModel, baseRoot: URL) -> URL {
+        if let registeredDocumentURL = workspace.registeredDocumentURL { return registeredDocumentURL }
         // Keep document identity separate from transient sidecars, including read-only lookup
         // of legacy ephemeral documents. Save admission still rejects ephemeral workspaces.
         let directory = workspace.customStoragePath ?? baseRoot.appendingPathComponent(directoryName(for: workspace))
@@ -5026,7 +5026,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                     wURL = customURL.appendingPathComponent("workspace.json")
                 } else {
                     let folder = base.appendingPathComponent(
-                        DomainWorkspaceStoragePath.directoryName(name: entry.name, id: entry.id)
+                        DomainWorkspaceStoragePath.indexedDirectoryName(entry.storageDirectoryName, name: entry.name, id: entry.id)
                     )
                     wURL = folder.appendingPathComponent("workspace.json")
                 }
@@ -5477,7 +5477,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                     wURL = customURL.appendingPathComponent("workspace.json")
                 } else {
                     let folder = base.appendingPathComponent(
-                        DomainWorkspaceStoragePath.directoryName(name: entry.name, id: entry.id)
+                        DomainWorkspaceStoragePath.indexedDirectoryName(entry.storageDirectoryName, name: entry.name, id: entry.id)
                     )
                     wURL = folder.appendingPathComponent("workspace.json")
                 }
@@ -5640,7 +5640,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                     wURL = customURL.appendingPathComponent("workspace.json")
                 } else {
                     let folder = base.appendingPathComponent(
-                        DomainWorkspaceStoragePath.directoryName(name: entry.name, id: entry.id)
+                        DomainWorkspaceStoragePath.indexedDirectoryName(entry.storageDirectoryName, name: entry.name, id: entry.id)
                     )
                     wURL = folder.appendingPathComponent("workspace.json")
                 }
@@ -5690,7 +5690,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                     wURL = customURL.appendingPathComponent("workspace.json")
                 } else {
                     let folder = base.appendingPathComponent(
-                        DomainWorkspaceStoragePath.directoryName(name: entry.name, id: entry.id)
+                        DomainWorkspaceStoragePath.indexedDirectoryName(entry.storageDirectoryName, name: entry.name, id: entry.id)
                     )
                     wURL = folder.appendingPathComponent("workspace.json")
                 }
@@ -5749,6 +5749,15 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
     }
 
+    private func legacyIndexedDirectoryName(for workspace: WorkspaceModel) -> String? {
+        guard workspace.customStoragePath == nil,
+              let directory = workspace.registeredDocumentURL?.deletingLastPathComponent(),
+              directory.deletingLastPathComponent().standardizedFileURL.path == currentBaseRoot.standardizedFileURL.path,
+              directory.lastPathComponent != directoryName(for: workspace)
+        else { return nil }
+        return directory.lastPathComponent
+    }
+
     /// Legacy synchronous version - only used during initialization
     private func rebuildAndSaveIndex() {
         // Exclude ephemeral workspaces from the index
@@ -5759,6 +5768,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                     id: $0.id,
                     name: $0.name,
                     customStoragePath: $0.customStoragePath,
+                    storageDirectoryName: legacyIndexedDirectoryName(for: $0),
                     isSystemWorkspace: $0.isSystemWorkspace,
                     isHiddenInMenus: $0.isHiddenInMenus
                 )
@@ -5779,6 +5789,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                     id: $0.id,
                     name: $0.name,
                     customStoragePath: $0.customStoragePath,
+                    storageDirectoryName: legacyIndexedDirectoryName(for: $0),
                     isSystemWorkspace: $0.isSystemWorkspace,
                     isHiddenInMenus: $0.isHiddenInMenus
                 )
@@ -15745,6 +15756,12 @@ class WorkspaceManagerViewModel: ObservableObject {
         guard !finalName.isEmpty else { return }
 
         let previousName = workspaces[index].name
+        if domainWorkspaceAuthorityClient == nil, !workspaces[index].isEphemeral,
+           workspaces[index].registeredDocumentURL == nil
+        {
+            let document = workspaceFileURL(for: workspaces[index])
+            workspaces[index] = workspaces[index].withRegisteredDocumentURL(document)
+        }
         workspaces[index].name = finalName
         workspaces[index].dateModified = Date()
         // Fired from the canonical in-memory assignment, not from the save below: presentation

@@ -58,11 +58,27 @@ import XCTest
             await manager.awaitInitialized()
             XCTAssertTrue(manager.supportsGlobalStorageRelocation)
             let oldDocument = workspaceFileURL(for: original)
-            let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == original.id })
-            var renamed = manager.workspaces[index].withRegisteredDocumentURL(oldDocument)
-            renamed.name = "After relocation"
-            try JSONEncoder().encode(renamed).write(to: oldDocument)
-            manager.workspaces[index] = renamed
+            let loaded = try XCTUnwrap(manager.workspace(withID: original.id))
+            let newName = "After relocation"
+            let indexURL = storageRoot.appendingPathComponent("workspacesIndex.json")
+            manager.renameWorkspace(loaded, newName: newName)
+            try await AsyncTestWait.waitUntil("legacy rename writes the original document and preserves its index location") {
+                guard let bytes = try? Data(contentsOf: oldDocument),
+                      let saved = try? JSONDecoder().decode(WorkspaceModel.self, from: bytes),
+                      let indexBytes = try? Data(contentsOf: indexURL),
+                      let rows = try? JSONDecoder().decode([WorkspaceIndexEntry].self, from: indexBytes)
+                else { return false }
+                return saved.name == newName && rows.contains {
+                    $0.id == original.id && $0.name == newName
+                        && $0.storageDirectoryName == oldDocument.deletingLastPathComponent().lastPathComponent
+                }
+            }
+            let reloadedManager = makeManager(windowID: -787)
+            await reloadedManager.awaitInitialized()
+            let reloaded = try XCTUnwrap(reloadedManager.workspace(withID: original.id))
+            XCTAssertEqual(reloaded.name, newName)
+            XCTAssertEqual(reloaded.registeredDocumentURL?.path, oldDocument.path)
+            let renamed = try XCTUnwrap(manager.workspace(withID: original.id))
             manager.activeWorkspace = renamed
 
             let selectedRoot = storageRoot.appendingPathComponent("relocated", isDirectory: true)
@@ -75,7 +91,14 @@ import XCTest
             let movedIndex = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == alreadyMoved.id })
             manager.workspaces[movedIndex] = alreadyMoved.withRegisteredDocumentURL(priorDocument)
 
+            let capturedGitDirectory = try XCTUnwrap(manager.qualifiedSidecarDirectory(for: renamed))
+            XCTAssertTrue(MCPGitToolProvider.artifactStorageIsCurrent(
+                workspaceID: renamed.id, directory: capturedGitDirectory, manager: manager
+            ))
             try manager.updateGlobalStoragePath(selectedRoot)
+            XCTAssertFalse(MCPGitToolProvider.artifactStorageIsCurrent(
+                workspaceID: renamed.id, directory: capturedGitDirectory, manager: manager
+            ), "An artifact operation admitted before the move must not write to the captured directory")
             let newRoot = try XCTUnwrap(manager.globalCustomStorageURL)
             XCTAssertEqual(manager.workspace(withID: alreadyMoved.id)?.registeredDocumentURL?.path, priorDocument.path)
             XCTAssertTrue(FileManager.default.fileExists(atPath: priorDocument.path))

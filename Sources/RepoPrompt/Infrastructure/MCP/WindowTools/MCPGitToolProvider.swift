@@ -216,6 +216,13 @@ private struct MCPGitDiffRepoOutcome {
 
 @MainActor
 final class MCPGitToolProvider {
+    static func artifactStorageIsCurrent(
+        workspaceID: UUID, directory: URL, manager: WorkspaceManagerViewModel
+    ) -> Bool {
+        guard let current = manager.workspace(withID: workspaceID) else { return false }
+        return manager.qualifiedSidecarDirectory(for: current) == directory
+    }
+
     private typealias Dependencies = (
         context: MCPAppPhysicalCapabilityAdapters.Context,
         selection: MCPAppPhysicalCapabilityAdapters.Selection
@@ -521,7 +528,7 @@ final class MCPGitToolProvider {
         }
         @MainActor func requireCurrentWorkspaceDirectory(artifactsWritten: Bool = false) throws {
             let workspaceDirectory = try requireSidecarDirectory()
-            guard workspaceManager.qualifiedSidecarDirectory(for: workspace) == workspaceDirectory else {
+            guard Self.artifactStorageIsCurrent(workspaceID: workspace.id, directory: workspaceDirectory, manager: workspaceManager) else {
                 let detail = artifactsWritten
                     ? "Git artifacts were written to the original storage, but the workspace location changed before they could be advertised."
                     : "Workspace storage changed during the Git operation."
