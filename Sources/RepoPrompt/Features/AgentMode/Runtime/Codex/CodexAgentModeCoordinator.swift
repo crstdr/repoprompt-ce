@@ -2007,6 +2007,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     }
 
     private func computerUseAdmissionMessage(session: AgentTabSession, checkRuntime: Bool = true) -> String? {
+        guard CodexComputerUseWorkflow.masterEnabled else { return CodexComputerUseWorkflow.masterDisabledMessage }
         guard CodexComputerUseWorkflow.isEnabled else { return CodexComputerUseWorkflow.disabledMessage }
         guard session.selectedAgent == .codexExec, session.parentSessionID == nil,
               presentationOwner?.sessions[session.tabID] === session,

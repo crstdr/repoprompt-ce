@@ -404,7 +404,8 @@ struct CLIProvidersSettingsView: View {
                         },
                         onApplyClaudeToolSettingMutation: {
                             providerPermissionsVM.applyClaudeToolSettingMutation($0)
-                        }
+                        },
+                        onOpenComputerUse: onNavigate.map { navigate in { navigate(.computerUse) } }
                     )
                 }
             }

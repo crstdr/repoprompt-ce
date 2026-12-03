@@ -1150,6 +1150,9 @@ package struct GlobalScalarPreferences: Codable, Equatable {
         package var showBuiltInWorkflowCleanupGuidance: Bool?
         package var codexGoalSupportEnabled: Bool?
         package var codexComputerUseEnabled: Bool?
+        package var computerUseMasterEnabled: Bool?
+        package var computerUseSubagentEnabled: Bool?
+        package var computerUseModel: String?
         package var codexReasoningSummariesEnabled: Bool?
         package var autoWorkflowEnabled: Bool?
         package var autoEffortEnabled: Bool?
@@ -1199,6 +1202,9 @@ package struct GlobalScalarPreferences: Codable, Equatable {
             showBuiltInWorkflowCleanupGuidance: Bool? = nil,
             codexGoalSupportEnabled: Bool? = nil,
             codexComputerUseEnabled: Bool? = nil,
+            computerUseMasterEnabled: Bool? = nil,
+            computerUseSubagentEnabled: Bool? = nil,
+            computerUseModel: String? = nil,
             codexReasoningSummariesEnabled: Bool? = nil,
             autoWorkflowEnabled: Bool? = nil,
             autoEffortEnabled: Bool? = nil,
@@ -1235,6 +1241,9 @@ package struct GlobalScalarPreferences: Codable, Equatable {
             self.showBuiltInWorkflowCleanupGuidance = showBuiltInWorkflowCleanupGuidance
             self.codexGoalSupportEnabled = codexGoalSupportEnabled
             self.codexComputerUseEnabled = codexComputerUseEnabled
+            self.computerUseMasterEnabled = computerUseMasterEnabled
+            self.computerUseSubagentEnabled = computerUseSubagentEnabled
+            self.computerUseModel = computerUseModel
             self.codexReasoningSummariesEnabled = codexReasoningSummariesEnabled
             self.autoWorkflowEnabled = autoWorkflowEnabled
             self.autoEffortEnabled = autoEffortEnabled

@@ -768,6 +768,7 @@ final class CodexNativeSessionController {
         var reasoningSummariesEnabledProvider: @MainActor () -> Bool = { false }
         var memoriesEnabledProvider: (@MainActor () -> Bool)?
         var computerUseEnabledProvider: @MainActor () -> Bool = { false }
+        var computerUseMasterEnabledProvider: @MainActor () -> Bool = { true }
         var computerUseClientPathProvider: () -> String? = { CodexNativeSessionController.computerUseClientPath() }
         var mcpServerEntriesProvider: () -> [MCPIntegrationHelper.CodexServerEntry] = { MCPIntegrationHelper.codexMCPServerEntries() }
         var skillExtraRootsProvider: () -> [URL] = { [] }
@@ -802,6 +803,7 @@ final class CodexNativeSessionController {
             reasoningSummariesEnabledProvider: @escaping @MainActor () -> Bool = { false },
             memoriesEnabledProvider: @escaping @MainActor () -> Bool = { false },
             computerUseEnabledProvider: @escaping @MainActor () -> Bool = { false },
+            computerUseMasterEnabledProvider: @escaping @MainActor () -> Bool = { true },
             computerUseClientPathProvider: @escaping () -> String? = { CodexNativeSessionController.computerUseClientPath() },
             mcpServerEntriesProvider: @escaping () -> [MCPIntegrationHelper.CodexServerEntry] = { MCPIntegrationHelper.codexMCPServerEntries() },
             contextWindowSelection: CodexContextWindowPreferences.Selection = .codexDefault
@@ -841,6 +843,7 @@ final class CodexNativeSessionController {
                 reasoningSummariesEnabledProvider: reasoningSummariesEnabledProvider,
                 memoriesEnabledProvider: memoriesEnabledProvider,
                 computerUseEnabledProvider: computerUseEnabledProvider,
+                computerUseMasterEnabledProvider: computerUseMasterEnabledProvider,
                 computerUseClientPathProvider: computerUseClientPathProvider,
                 mcpServerEntriesProvider: mcpServerEntriesProvider,
                 skillExtraRootsProvider: {
@@ -2444,6 +2447,7 @@ final class CodexNativeSessionController {
         reasoningEffort: String?,
         serviceTier: String?
     ) async throws -> CodexTurnStartReceipt {
+        try await requireComputerUseMasterEnabledForArmedScope()
         guard let threadID else { throw CodexAppServerClient.ClientError.invalidResponse }
         let input = try Self.turnInput(text: text, attachments: attachments)
 
@@ -2518,6 +2522,7 @@ final class CodexNativeSessionController {
         attachments: [AgentFileAttachment],
         expectedTurnID: String
     ) async throws -> CodexTurnSteerReceipt {
+        try await requireComputerUseMasterEnabledForArmedScope()
         guard let threadID else { throw CodexAppServerClient.ClientError.invalidResponse }
         guard let expectedTurnID = Self.nonEmptyString(expectedTurnID) else {
             throw CodexAppServerClient.ClientError.invalidResponse
@@ -3286,7 +3291,13 @@ final class CodexNativeSessionController {
         if !computerUseScopePrepared {
             // Admission is immutable for this controller. Readiness must never downgrade its
             // approval policy to a permissive ordinary-turn preference.
-            computerUseRequiresUserReview = await MainActor.run { options.computerUseEnabledProvider() }
+            computerUseRequiresUserReview = try await MainActor.run {
+                let armed = options.computerUseEnabledProvider()
+                if armed, !options.computerUseMasterEnabledProvider() {
+                    throw CodexAppServerClient.ClientError.executableUnavailable(CodexComputerUseWorkflow.masterDisabledMessage)
+                }
+                return armed
+            }
             if computerUseRequiresUserReview {
                 guard !Self.hasReservedComputerUseEntry(options.mcpServerEntriesProvider()) else {
                     throw CodexAppServerClient.ClientError.executableUnavailable(CodexComputerUseWorkflow.collisionMessage)
@@ -3298,6 +3309,7 @@ final class CodexNativeSessionController {
             }
             computerUseScopePrepared = true
         }
+        try await requireComputerUseMasterEnabledForArmedScope()
         let featurePolicy = await currentFeaturePolicy()
         await client.updateProcessLaunchPolicy(
             featurePolicy: featurePolicy,
@@ -3322,11 +3334,19 @@ final class CodexNativeSessionController {
         if let executionDirectory = workspacePaths.executionDirectory { params["cwd"] = executionDirectory }
         let config = try await performRequest(method: "config/read", params: params, timeout: options.requestTimeout)
         effectiveComputerUseServerNames = try Self.reservedComputerUseServerNames(config)
-        if computerUseRequiresUserReview { try Self.validateComputerUseConfiguration(config) }
+        try Self.validateComputerUseConfiguration(config)
+    }
+
+    private func requireComputerUseMasterEnabledForArmedScope() async throws {
+        guard computerUseRequiresUserReview else { return }
+        guard await MainActor.run(body: { options.computerUseMasterEnabledProvider() }) else {
+            throw CodexAppServerClient.ClientError.executableUnavailable(CodexComputerUseWorkflow.masterDisabledMessage)
+        }
     }
 
     private func runtimeConfigOverrides() async throws -> [String: Any] {
         let overrides = await options.configOverridesProvider()
+        try await requireComputerUseMasterEnabledForArmedScope()
         return try Self.computerUseRuntimeConfigOverrides(
             overrides,
             computerUseEnabled: computerUseRequiresUserReview,

@@ -1217,6 +1217,67 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         XCTAssertFalse(session.items.contains { $0.kind == .error })
     }
 
+    func testComputerUseMasterOffDoesNotOfferOptInOrChangeDirectPreference() async {
+        let settings = GlobalSettingsStore.shared
+        let originalMaster = settings.scalarPreferences.agentMode?.computerUseMasterEnabled
+        let originalDirect = settings.scalarPreferences.agentMode?.codexComputerUseEnabled
+        defer {
+            settings.updateAgentModeScalar(commit: false) {
+                $0.computerUseMasterEnabled = originalMaster
+                $0.codexComputerUseEnabled = originalDirect
+            }
+        }
+        settings.setCodexComputerUseEnabled(false, commit: false)
+        settings.setComputerUseMasterEnabled(false, commit: false)
+        let fixture = makeFixture([])
+        fixture.session.runState = .idle
+        let result = await fixture.viewModel.armComputerUseForLocalUser(session: fixture.session) {
+            XCTFail("Master-off must not offer the direct opt-in")
+            return true
+        }
+        XCTAssertEqual(result, CodexComputerUseWorkflow.masterDisabledMessage)
+        XCTAssertEqual(settings.scalarPreferences.agentMode?.codexComputerUseEnabled, false)
+        XCTAssertNil(fixture.session.codexComputerUseArmingRequestID)
+        XCTAssertNil(fixture.session.pendingCodexComputerUseActivation)
+    }
+
+    private func installComputerUseMasterValue(_ enabled: Bool, in settings: GlobalSettingsStore) {
+        var installed = settings.scalarPreferences
+        var agentMode = installed.agentMode ?? .init()
+        agentMode.computerUseMasterEnabled = enabled
+        installed.agentMode = agentMode
+        settings.scalarPreferences = installed
+    }
+
+    func testComputerUseMasterOffInvalidatesAnInFlightOptInAcrossReenablement() async {
+        CodexComputerUseWorkflow.setEnabledForTesting(false)
+        let settings = GlobalSettingsStore.shared
+        let originalMaster = settings.scalarPreferences.agentMode?.computerUseMasterEnabled
+        let originalDirect = settings.scalarPreferences.agentMode?.codexComputerUseEnabled
+        defer {
+            CodexComputerUseWorkflow.setEnabledForTesting(nil)
+            settings.updateAgentModeScalar(commit: false) {
+                $0.computerUseMasterEnabled = originalMaster
+                $0.codexComputerUseEnabled = originalDirect
+            }
+        }
+        settings.setComputerUseMasterEnabled(true, commit: false)
+        settings.setCodexComputerUseEnabled(false, commit: false)
+        let fixture = makeFixture([])
+        fixture.session.runState = .idle
+        var offered = false
+        let result = await fixture.viewModel.armComputerUseForLocalUser(session: fixture.session) {
+            offered = true
+            self.installComputerUseMasterValue(false, in: settings)
+            self.installComputerUseMasterValue(true, in: settings)
+            return true
+        }
+        XCTAssertTrue(offered)
+        XCTAssertEqual(result, CodexComputerUseWorkflow.ineligibleMessage)
+        XCTAssertEqual(settings.scalarPreferences.agentMode?.codexComputerUseEnabled, false)
+        XCTAssertNil(fixture.session.pendingCodexComputerUseActivation)
+    }
+
     func testComputerUseIconOptInCancelArmAndDisarm() async {
         CodexComputerUseWorkflow.setEnabledForTesting(nil)
         let settings = GlobalSettingsStore.shared
@@ -1370,7 +1431,10 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     func testComputerUseOffAndSettingsOffRevokeBeforeRetirementCompletes() async throws {
         CodexComputerUseWorkflow.setEnabledForTesting(true)
         defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
-        for trigger in ["command", "setting"] {
+        let settings = GlobalSettingsStore.shared
+        let originalMaster = settings.scalarPreferences.agentMode?.computerUseMasterEnabled
+        defer { settings.updateAgentModeScalar(commit: false) { $0.computerUseMasterEnabled = originalMaster } }
+        for trigger in ["command", "setting", "master", "installed master"] {
             CodexComputerUseWorkflow.setEnabledForTesting(true)
             let fixture = makeFixture([])
             let session = fixture.session
@@ -1390,11 +1454,19 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
                 guard case .blocked = rejected else { return XCTFail("Non-local input cannot toggle Computer Use") }
                 XCTAssertTrue(session.isCodexComputerUseArmed)
                 XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "/computer-use off", tabID: session.tabID), .submitted)
-            } else {
+            } else if trigger == "setting" {
                 CodexComputerUseWorkflow.setEnabledForTesting(false)
                 CodexComputerUseWorkflow.postDidChangeIfNeeded(previousValue: true, currentValue: false)
                 // Re-enabling globally must not undo this chat's revocation or admission fence.
                 CodexComputerUseWorkflow.setEnabledForTesting(true)
+            } else {
+                if trigger == "installed master" {
+                    installComputerUseMasterValue(false, in: settings)
+                } else {
+                    settings.setComputerUseMasterEnabled(false, commit: false)
+                }
+                XCTAssertFalse(settings.codexComputerUseEnabled(), "The debug override must not bypass master-off")
+                settings.setComputerUseMasterEnabled(true, commit: false)
             }
             XCTAssertFalse(session.codexComputerUseOwnershipTransitionHolds.isEmpty)
             let entered = await gate.waitUntilEntered(timeout: 4)
@@ -1405,7 +1477,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             XCTAssertEqual(controller.interruptedTurnIDs, ["armed-turn"])
             XCTAssertEqual(controller.startedTurnCount, 0, "Off must not dispatch a model turn")
             XCTAssertTrue(fixture.factory.controllers.isEmpty, "Off must not start or reconnect Codex")
-            if trigger == "setting" {
+            if trigger != "command" {
                 try await AsyncTestWait.waitUntil("Global off disarms every chat", timeout: 4) {
                     !otherChat.isCodexComputerUseArmed
                 }

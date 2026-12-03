@@ -709,11 +709,85 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
         await controller.shutdown()
     }
 
+    func testMasterOffRefusesArmedControllerBeforeConfigRead() async {
+        var options = CodexNativeSessionController.Options.agentModeDefault(computerUseEnabledProvider: { true })
+        options.computerUseMasterEnabledProvider = { false }
+        let requests = OffStartupRequestRecorder()
+        let controller = makeController(options: options, requestExecutor: { method, _, _ in
+            requests.record(method)
+            throw CodexAppServerClient.ClientError.invalidResponse
+        })
+        do {
+            _ = try await controller.test_computerUseStartupConfig()
+            XCTFail("Master-off must refuse the armed controller")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, CodexComputerUseWorkflow.masterDisabledMessage)
+        }
+        XCTAssertEqual(requests.methods, [])
+        await controller.shutdown()
+    }
+
+    func testMasterOffRefusesTurnAndSteerOnPreparedArmedController() async throws {
+        let master = OSAllocatedUnfairLock(initialState: true)
+        let requests = OffStartupRequestRecorder()
+        let options = CodexNativeSessionController.Options.agentModeDefault(
+            computerUseEnabledProvider: { true },
+            computerUseMasterEnabledProvider: { master.withLock { $0 } },
+            computerUseClientPathProvider: { "/test/SkyComputerUseClient" },
+            mcpServerEntriesProvider: { [] }
+        )
+        let controller = makeController(options: options, requestExecutor: { method, _, _ in
+            requests.record(method)
+            return ["config": [:] as [String: Any]]
+        })
+        let config = try await controller.test_computerUseStartupConfig()
+        XCTAssertEqual(config["features.computer_use"] as? Bool, true)
+        master.withLock { $0 = false }
+        do {
+            _ = try await controller.startUserTurn(text: "test", attachments: [], model: nil, reasoningEffort: nil, serviceTier: nil)
+            XCTFail("Master-off must refuse a new armed turn")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, CodexComputerUseWorkflow.masterDisabledMessage)
+        }
+        do {
+            _ = try await controller.steerUserTurn(text: "test", attachments: [], expectedTurnID: "test-turn")
+            XCTFail("Master-off must refuse armed steering")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, CodexComputerUseWorkflow.masterDisabledMessage)
+        }
+        XCTAssertEqual(requests.methods, ["config/read"])
+        await controller.shutdown()
+    }
+
+    func testMasterOffDuringArmedConfigPreparationRefusesTheOverlay() async {
+        let master = OSAllocatedUnfairLock(initialState: true)
+        var options = CodexNativeSessionController.Options.agentModeDefault(
+            computerUseEnabledProvider: { true },
+            computerUseMasterEnabledProvider: { master.withLock { $0 } },
+            computerUseClientPathProvider: { "/test/SkyComputerUseClient" },
+            mcpServerEntriesProvider: { [] }
+        )
+        options.configOverridesProvider = {
+            master.withLock { $0 = false }
+            return [:]
+        }
+        let controller = makeController(options: options, requestExecutor: { _, _, _ in
+            ["config": [:] as [String: Any]]
+        })
+        do {
+            _ = try await controller.test_computerUseStartupConfig()
+            XCTFail("A prepared overlay cannot outlive master-off")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, CodexComputerUseWorkflow.masterDisabledMessage)
+        }
+        await controller.shutdown()
+    }
+
     func testOrdinaryStartupDoesNotRequestComputerUseConfiguration() async throws {
         for optedIn in [false, true] {
             CodexComputerUseWorkflow.setEnabledForTesting(optedIn)
             let requests = OffStartupRequestRecorder()
-            let controller = makeController(options: .agentModeDefault(computerUseEnabledProvider: { false }, mcpServerEntriesProvider: { [] }), requestExecutor: { method, _, _ in
+            let controller = makeController(options: .agentModeDefault(computerUseEnabledProvider: { false }, computerUseMasterEnabledProvider: { optedIn }, mcpServerEntriesProvider: { [] }), requestExecutor: { method, _, _ in
                 requests.record(method)
                 throw CodexAppServerClient.ClientError.invalidResponse
             })
