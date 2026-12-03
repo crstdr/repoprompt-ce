@@ -2453,7 +2453,11 @@ class WindowState: ObservableObject {
         return .routed
     }
 
-    func navigateAgentDeepLinkTab(_ tabID: UUID, sessionID: UUID?, workspaceID: UUID, workspaceLink: Bool = false) async -> AgentSessionRouteResult {
+    func navigateAgentDeepLinkTab(
+        _ tabID: UUID, sessionID: UUID?, workspaceID: UUID, workspaceLink: Bool = false,
+        lookupIsCurrent: (() -> Bool)? = nil
+    ) async -> AgentSessionRouteResult {
+        guard lookupIsCurrent?() != false else { return .workspaceUnavailable }
         guard let activeWorkspace = workspaceManager.activeWorkspace,
               activeWorkspace.id == workspaceID
         else {
@@ -2491,6 +2495,15 @@ class WindowState: ObservableObject {
             return .workspaceUnavailable
         }
         guard visitIsCurrent() else { return .blockedByActiveDifferentSession }
+        let lookupRuntime = lookupIsCurrent == nil ? nil : agentModeViewModel.sessions[tabID]
+        let lookupBinding = lookupRuntime?.currentRestorationBindingToken
+        if let lookupIsCurrent {
+            guard lookupIsCurrent(), let lookupRuntime, lookupRuntime.activeAgentSessionID == sessionID,
+                  let current = workspaceManager.activeWorkspace,
+                  current.composeTabs.contains(where: { $0.id == tabID }) == tabIsActive,
+                  current.stashedTabs.first(where: { $0.tab.id == tabID })?.id == activeWorkspace.stashedTabs.first(where: { $0.tab.id == tabID })?.id
+            else { return .sessionUnavailable }
+        }
         if tabIsStashed {
             guard await promptManager.restoreStashedComposeTab(containingTabID: tabID) != nil else {
                 return .tabUnavailable
@@ -2506,6 +2519,10 @@ class WindowState: ObservableObject {
               finalWorkspace.id == workspaceID
         else {
             return .workspaceUnavailable
+        }
+        if let lookupIsCurrent {
+            guard lookupIsCurrent(), let lookupRuntime, lookupRuntime === agentModeViewModel.sessions[tabID],
+                  lookupRuntime.currentRestorationBindingToken == lookupBinding else { return .sessionUnavailable }
         }
         if workspaceLink { return .routed }
         guard visitIsCurrent() else { return .blockedByActiveDifferentSession }

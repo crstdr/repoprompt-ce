@@ -433,6 +433,52 @@ import XCTest
             }
         }
 
+        func testTablessSessionLinksNavigateSavedThenLiveSessionAndIgnoreUnknownTargets() async throws {
+            let tabs = [ComposeTabState(name: "Selected"), ComposeTabState(name: "Destination")]
+            var workspace = Fixture.model(id: Fixture.requestedID, name: "Saved workspace")
+            workspace.composeTabs = tabs
+            workspace.activeComposeTabID = tabs[0].id
+            let sessionID = UUID()
+            let defaultWorkspace = Fixture.model(id: Fixture.defaultID, name: "Default", isSystem: true)
+            try await Fixture.run(seeds: [defaultWorkspace, workspace]) { f in
+                let window = f.makeWindow()
+                let manager = window.workspaceManager
+                await manager.awaitInitialized()
+                await manager.awaitInitialWorkspaceActivationCompletion()
+                _ = try await f.awaitCaughtUpWithCatalogBaseline(window)
+                let windowStates = WindowStatesManager.makeForTesting(
+                    windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent("session-link-\(UUID()).json")
+                )
+                window.windowStatesManager = windowStates
+                windowStates.registerWindowState(window)
+                defer { windowStates.unregisterWindowState(window) }
+                windowStates.loadWindowRestoreSessionIfNeeded()
+                let router = AppDeepLinkRouter(windowStatesManager: windowStates, workspaceStore: f.runtime.workspaceStore)
+                let switched = await manager.requestWorkspaceSwitch(to: workspace, silent: true)
+                XCTAssertTrue(switched.didSwitch)
+                let active = try XCTUnwrap(manager.activeWorkspace)
+                let payload = AgentSession(id: sessionID, workspaceID: active.id, composeTabID: tabs[1].id, name: "Saved", agentKind: AgentProviderKind.claudeCode.rawValue)
+                _ = try await AgentSessionDataService.shared.saveAgentSession(payload, for: active)
+                func url(_ endpoint: String, workspaceID: UUID, sessionID: UUID) throws -> URL {
+                    try XCTUnwrap(URL(string: "repoprompt-ce://\(endpoint)?workspace_id=\(workspaceID)&session_id=\(sessionID)"))
+                }
+                try await router.route(url: url("agent/session", workspaceID: active.id, sessionID: UUID()))
+                try await router.route(url: url("agent/session", workspaceID: defaultWorkspace.id, sessionID: sessionID))
+                XCTAssertEqual(manager.activeWorkspaceID, active.id)
+                XCTAssertEqual(window.promptManager.activeComposeTabID, tabs[0].id)
+                XCTAssertFalse(manager.hasPendingSwitchConfirmation)
+                XCTAssertNil(manager.pendingWorkspaceSwitchBlockedNotice)
+
+                try await router.route(url: url("agent/session", workspaceID: active.id, sessionID: sessionID))
+                XCTAssertEqual(window.promptManager.activeComposeTabID, tabs[1].id)
+                XCTAssertEqual(manager.activeAgentSessionID(forTabID: tabs[1].id), sessionID)
+
+                await window.promptManager.switchComposeTab(tabs[0].id)
+                try await router.route(url: url("workspace/open", workspaceID: active.id, sessionID: sessionID))
+                XCTAssertEqual(window.promptManager.activeComposeTabID, tabs[1].id)
+            }
+        }
+
         func testWorkspaceLinkRefusesPreparedOwnerAppearingDuringHydration() async throws {
             final class Registry: PreparedAgentSessionRuntimeRegistry {
                 var preparedID: UUID?
