@@ -861,6 +861,17 @@ package actor DomainAgentSessionLinkAuthority {
         }
     }
 
+    /// Samples only this exact endpoint's outbound records. The sample cannot confer any link
+    /// capability or recognize a replacement grant; mutation must use the original record fence.
+    package func outboundGrantCommit(
+        observerEndpoint: DomainAgentSessionLinkEndpointIdentity
+    ) -> DomainAgentSessionLinkOutboundCommit {
+        let records = (outboundLinksByEndpoint[observerEndpoint] ?? []).compactMap { links[$0] }
+            .filter { $0.grant.observer == observerEndpoint && hasSourceConsent($0.grant) }
+            .map { ($0.grant, $0.revocationFence) }
+        return .init(records: records, scopeConsent: scopeConsent, now: now)
+    }
+
     /// Captured at actual catalog ingress only. Consent expiry can change advertisement without
     /// changing membership revisions; visit only this exact endpoint's existing link indexes.
     package func catalogConsentExpiresAt(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Date? {
