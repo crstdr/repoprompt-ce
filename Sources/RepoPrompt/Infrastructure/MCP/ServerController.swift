@@ -792,7 +792,9 @@ final actor ServerController: ObservableObject {
         }
         // Revoke the pending presentation before sending the timeout denials.
         await mcpService?.clearPendingApproval(generation: expectedGeneration)
-        for timedOutRequest in timedOutRequests { timedOutRequest.deny() }
+        for timedOutRequest in timedOutRequests {
+            timedOutRequest.deny()
+        }
         onApprovalResolved?(false)
 
         if let service = mcpService {
