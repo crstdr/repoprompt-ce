@@ -1301,7 +1301,7 @@ final class MCPGitToolProvider {
                 }
 
                 let publisher = GitDiffSnapshotPublisher.shared
-                let commitFence = WorkspaceManagerViewModel.captureStorageCommitFence()
+                let commitFence = workspaceManager.captureStorageCommitFence(for: workspace)
                 let beforeWrite: @Sendable () async throws -> Void = { try await requireCurrentWorkspaceDirectory(false) }
 
                 // Multi-root artifact diff

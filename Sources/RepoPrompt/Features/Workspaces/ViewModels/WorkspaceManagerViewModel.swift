@@ -4325,7 +4325,11 @@ class WorkspaceManagerViewModel: ObservableObject {
     // MARK: - Files/Directories
 
     private var workspaceIndexFileURL: URL {
-        currentBaseRoot.appendingPathComponent("workspacesIndex.json")
+        workspaceIndexFileURL(at: currentBaseRoot)
+    }
+
+    private func workspaceIndexFileURL(at root: URL) -> URL {
+        root.appendingPathComponent("workspacesIndex.json")
     }
 
     private func shouldShowWorkspaceSwitchOverlay(for workspace: WorkspaceModel) -> Bool {
@@ -5417,11 +5421,12 @@ class WorkspaceManagerViewModel: ObservableObject {
         try data.write(to: workspaceIndexFileURL, options: .atomic)
     }
 
-    private func saveWorkspaceIndexAsync(_ entries: [WorkspaceIndexEntry], awaitDurability: Bool = false) async throws {
+    private func saveWorkspaceIndexAsync(_ entries: [WorkspaceIndexEntry], at baseRoot: URL? = nil, awaitDurability: Bool = false) async throws {
         guard domainWorkspaceAuthorityClient == nil else { return }
-        try ensureBaseRootExists(at: currentBaseRoot)
+        let root = baseRoot ?? currentBaseRoot
+        try ensureBaseRootExists(at: root)
         let data = try JSONEncoder().encode(entries)
-        let url = workspaceIndexFileURL
+        let url = workspaceIndexFileURL(at: root)
         if awaitDurability {
             let outcome = await workspaceDiskWriter.enqueueWorkspaceAwaitingReceipt(data: data, url: url, metadata: nil)
             if case let .failed(failure) = outcome {
@@ -5757,8 +5762,8 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
     }
 
-    private func legacyWorkspaceIndexEntries() -> [WorkspaceIndexEntry] {
-        let basePath = currentBaseRoot.standardizedFileURL.path
+    private func legacyWorkspaceIndexEntries(relativeTo baseRoot: URL? = nil) -> [WorkspaceIndexEntry] {
+        let basePath = (baseRoot ?? currentBaseRoot).standardizedFileURL.path
         return workspaces.compactMap { workspace in
             guard !workspace.isEphemeral else { return nil }
             let directory = workspace.registeredDocumentURL?.deletingLastPathComponent().standardizedFileURL
@@ -18531,16 +18536,23 @@ class WorkspaceManagerViewModel: ObservableObject {
 
     /// The MainActor owns fence replacement; publishers only hold the captured fence during disk commit.
     private static var storageCommitFence = OSAllocatedUnfairLock(initialState: true)
+    private static var globalStorageRelocationInProgress = false
 
     #if DEBUG
         @TaskLocal static var test_beforeGlobalStorageMove: (@MainActor @Sendable (URL) throws -> Void)?
     #endif
 
-    static func captureStorageCommitFence() -> GitDiffSnapshotPublisher.CommitFence {
-        let fence = storageCommitFence
+    func captureStorageCommitFence(for workspace: WorkspaceModel) -> GitDiffSnapshotPublisher.CommitFence {
+        let fence = Self.storageCommitFence
+        // Legacy managers do not share projections. Check the physical carrier under the same
+        // barrier as disk commit, even if the request captured a fresh fence after a move.
+        let legacyDocumentPath = domainWorkspaceAuthorityClient == nil ? workspace.registeredDocumentURL?.path : nil
         return { commit in
             try fence.withLockUnchecked { isCurrent in
-                guard isCurrent else {
+                var isDirectory: ObjCBool = false
+                guard isCurrent, legacyDocumentPath.map({
+                    FileManager.default.fileExists(atPath: $0, isDirectory: &isDirectory) && !isDirectory.boolValue
+                }) ?? true else {
                     throw CocoaError(.fileNoSuchFile, userInfo: [
                         NSLocalizedDescriptionKey: "Workspace storage changed during the Git operation."
                     ])
@@ -18571,20 +18583,36 @@ class WorkspaceManagerViewModel: ObservableObject {
     }
 
     private func relocateGlobalStorage(to customRoot: URL?) async throws {
-        let result = try moveGlobalStorage(to: customRoot)
-        if result.changed {
-            try await saveWorkspaceIndexAsync(legacyWorkspaceIndexEntries(), awaitDurability: true)
-        }
+        try requireLegacyGlobalStorageRelocation()
+        guard !Self.globalStorageRelocationInProgress else { throw CocoaError(.fileWriteUnknown) }
+        Self.globalStorageRelocationInProgress = true
+        defer { Self.globalStorageRelocationInProgress = false }
+
+        let previousRoot = currentBaseRoot.standardizedFileURL
+        let destination = (customRoot ?? defaultWorkspaceRoot()).standardizedFileURL
+        let result = try moveGlobalStorage(from: previousRoot, to: destination)
         if let error = result.failure {
+            if result.changed {
+                try await saveWorkspaceIndexAsync(legacyWorkspaceIndexEntries(), awaitDurability: true)
+            }
             throw error
         }
+        do {
+            try await saveWorkspaceIndexAsync(
+                legacyWorkspaceIndexEntries(relativeTo: destination), at: destination, awaitDurability: true
+            )
+        } catch {
+            // The preference still points to the old index. Record the new physical locations there.
+            if destination.path != previousRoot.path {
+                try await saveWorkspaceIndexAsync(legacyWorkspaceIndexEntries(), awaitDurability: true)
+            }
+            throw error
+        }
+        globalCustomStorageURL = customRoot
     }
 
-    private func moveGlobalStorage(to customRoot: URL?) throws -> (changed: Bool, failure: (any Error)?) {
-        try requireLegacyGlobalStorageRelocation()
+    private func moveGlobalStorage(from oldBase: URL, to newURL: URL) throws -> (changed: Bool, failure: (any Error)?) {
         let locations = AppProfileLocations.current
-        let oldBase = currentBaseRoot.standardizedFileURL
-        let newURL = (customRoot ?? defaultWorkspaceRoot()).standardizedFileURL
         try locations.validateMetadataFile(oldBase)
         try locations.validateMetadataFile(newURL)
         try domainWorkspaceAuthorityClient?.admitStorageRoot(newURL)
@@ -18630,7 +18658,6 @@ class WorkspaceManagerViewModel: ObservableObject {
                 move.destination.appendingPathComponent("workspace.json")
             )
         }
-        globalCustomStorageURL = customRoot
         return (true, nil)
     }
 
