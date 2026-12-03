@@ -17,6 +17,7 @@ struct AgentProviderSwitchPresentation<Content: View>: View {
         VStack(spacing: 0) {
             if let viewModel {
                 AgentProviderSwitchChrome(viewModel: viewModel, tabID: tabID)
+                    .fixedSize(horizontal: false, vertical: true)
                     .background(GeometryReader { geometry in
                         Color.clear.onAppear { bannerHeight = geometry.size.height }
                             .onChange(of: geometry.size.height) { _, height in bannerHeight = height }
@@ -33,7 +34,8 @@ struct AgentProviderSwitchPresentation<Content: View>: View {
             }
             content.zIndex(1)
         }
-        .onChange(of: tabID) { _, _ in bannerHeight = 0 }
+        // The reader stays mounted on tab changes. Equal-height banners do not
+        // publish a size change, so retain that height until the reader reports another.
         .onChange(of: viewModel == nil) { _, isDraft in if isDraft { bannerHeight = 0 } }
     }
 }
@@ -123,13 +125,9 @@ private struct AgentProviderSwitchBanner: View {
     private static let confirmationSaveFailedText = AgentProviderSwitchPreview.confirmationSaveFailedText
 
     var body: some View {
-        if viewModel.providerSwitchIsCompletingInBackground(session) {
-            HStack {
-                ProgressView().controlSize(.small)
-                Text("Finishing change…")
-            }
-            .providerSwitchBannerStyle()
-        }
+        let accepted = session.pendingHandoff.providerSwitchAcceptedID != nil
+        let confirmationFailed = accepted && session.providerSwitchConfirmationSaveFailed
+        let finishing = accepted || viewModel.providerSwitchIsCompletingInBackground(session)
         if let outcome = viewModel.providerSwitchBackgroundOutcome,
            outcome.session === session, outcome.binding == session.currentRestorationBindingToken
         {
@@ -139,22 +137,21 @@ private struct AgentProviderSwitchBanner: View {
             }
             .providerSwitchBannerStyle()
         }
-        if session.pendingHandoff.providerSwitchAcceptedID != nil {
+        if confirmationFailed {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Switch not confirmed").font(.headline)
                 Text("\(session.selectedAgent.displayName) may already have the handover.")
-                if session.providerSwitchConfirmationSaveFailed {
-                    Text(Self.confirmationSaveFailedText)
-                    Button("Discard handover") {
-                        viewModel.requestProviderSwitchBannerAction(for: session, discard: true)
-                    }
-                    .disabled(viewModel.providerSwitchMutation != nil)
-                } else {
-                    HStack {
-                        ProgressView().controlSize(.small)
-                        Text("Finishing change…")
-                    }
+                Text(Self.confirmationSaveFailedText)
+                Button("Discard handover") {
+                    viewModel.requestProviderSwitchBannerAction(for: session, discard: true)
                 }
+                .disabled(viewModel.providerSwitchMutation != nil)
+            }
+            .providerSwitchBannerStyle()
+        } else if finishing {
+            HStack {
+                ProgressView().controlSize(.small)
+                Text("Finishing change…")
             }
             .providerSwitchBannerStyle()
         } else if session.pendingHandoff.providerSwitchDelivery != nil {
