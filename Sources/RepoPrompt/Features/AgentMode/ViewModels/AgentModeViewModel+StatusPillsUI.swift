@@ -23,7 +23,20 @@ extension AgentModeViewModel {
             activeAgentSessionID: session?.activeAgentSessionID,
             activeRunID: session?.runID,
             monitor: currentMonitorPillProps(tabID: currentTabID),
+            keepAlive: keepAlivePillProps(tabID: currentTabID),
             reprompt: current ? repromptPillProps() : .init(unavailableReason: "Open this session in its workspace to configure reprompt.")
+        )
+    }
+
+    func keepAlivePillProps(tabID: UUID?) -> AgentKeepAlivePillProps? {
+        guard let tabID, let session = sessions[tabID],
+              let endpoint = linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID),
+              linkExecutionRuntime.admit(endpoint: endpoint)?.writer.session === session
+        else { return nil }
+        return .init(
+            endpoint: endpoint,
+            enabled: session.oversight.periodicIdleWakeEnabled,
+            intervalSeconds: session.oversight.periodicIdleWakeIntervalSeconds
         )
     }
 
@@ -32,7 +45,9 @@ extension AgentModeViewModel {
     /// pills untouched.
     func syncStatusPillsUIStateIfMonitorStale() {
         let published = ui.statusPills.snapshot
-        if published.currentTabID != currentTabID || published.monitor != currentMonitorPillProps() {
+        if published.currentTabID != currentTabID || published.monitor != currentMonitorPillProps()
+            || published.keepAlive != keepAlivePillProps(tabID: currentTabID)
+        {
             ui.statusPills.update(makeStatusPillsSnapshot())
         }
     }

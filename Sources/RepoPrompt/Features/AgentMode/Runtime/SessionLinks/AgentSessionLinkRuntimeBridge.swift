@@ -6213,24 +6213,34 @@ final class AgentSessionLinkRuntimeBridge {
         )
     }
 
-    /// The setting is local policy; the timer separately checks effective outbound membership.
+    enum PeriodicIdleWakeChange {
+        case enabled(Bool)
+        case intervalSeconds(Int)
+    }
+
     @discardableResult
     func setPeriodicIdleWake(
-        enabled: Bool,
-        seconds: Int,
-        observerEndpoint: DomainAgentSessionLinkEndpointIdentity
+        _ change: PeriodicIdleWakeChange,
+        observerEndpoint endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> Bool {
-        guard isPeriodicWakeObserverLive(for: observerEndpoint), let host else { return false }
-        return host.agentSessionLinkSetPeriodicIdleWake(
-            enabled: enabled,
-            seconds: seconds,
-            for: observerEndpoint
-        )
+        guard isPeriodicWakeObserverLive(for: endpoint), let host,
+              case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: endpoint.sessionID, expectedWorkspaceID: endpoint.workspaceID),
+              writer.scope.linkExecution?.admit(endpoint: endpoint)?.writer.session === writer.session
+        else { return false }
+        let settings = writer.session.oversight
+        return switch change {
+        case let .enabled(enabled):
+            host.agentSessionLinkSetPeriodicIdleWake(enabled: enabled, seconds: settings.periodicIdleWakeIntervalSeconds, for: endpoint)
+        case let .intervalSeconds(seconds):
+            host.agentSessionLinkSetPeriodicIdleWake(enabled: settings.periodicIdleWakeEnabled, seconds: seconds, for: endpoint)
+        }
     }
 
     func isPeriodicWakeObserverLive(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
-        guard !isFrozenForTermination, let host else { return false }
-        return host.agentSessionLinkCandidates().contains { $0.domainEndpoint == endpoint && !$0.isClosing }
+        guard !isFrozenForTermination,
+              let candidate = host?.agentSessionLinkCandidate(for: endpoint, includeLocation: false)
+        else { return false }
+        return candidate.domainEndpoint == endpoint && !candidate.isClosing
     }
 
     /// Requests one manual wake for pending updates on the exact live incarnation.
