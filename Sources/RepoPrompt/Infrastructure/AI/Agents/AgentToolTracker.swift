@@ -153,6 +153,10 @@ final class AgentToolEventDeliveryMailbox: @unchecked Sendable {
         lock.unlock()
     }
 
+    var isIdle: Bool {
+        lock.withLock { activeDrainToken == nil && queuedOperationHead == queuedOperations.count }
+    }
+
     func waitUntilIdle() async {
         await withCheckedContinuation { continuation in
             lock.lock()
@@ -506,6 +510,10 @@ final class AgentToolTrackingController {
     }
 
     /// Flush the already-enqueued call observation before capturing its stable transcript row.
+    var eventDeliveriesAreDrained: Bool {
+        eventDeliveryMailbox.isIdle
+    }
+
     func waitForPendingEventDeliveries() async {
         await eventDeliveryMailbox.waitUntilIdle()
     }

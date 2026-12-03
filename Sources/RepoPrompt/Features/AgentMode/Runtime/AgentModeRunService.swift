@@ -151,6 +151,7 @@ final class AgentModeRunService {
         dependencies: Dependencies,
         hooks: Hooks,
         toolTrackingHooks: AgentToolTrackingHooks,
+        antigravityHostIsDrained: @escaping (UUID) -> Bool = { _ in false },
         perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
     ) {
         self.dependencies = dependencies
@@ -180,6 +181,7 @@ final class AgentModeRunService {
             hooks: hooks,
             terminalCommitBarrier: terminalCommitBarrier,
             toolTrackingHooks: toolTrackingHooks,
+            antigravityHostIsDrained: antigravityHostIsDrained,
             antigravityYoloEnabled: { profile in
                 dependencies.providerRuntimePermissionResolver(.antigravity, profile).autoApproveAllACPToolPermissions
             }
