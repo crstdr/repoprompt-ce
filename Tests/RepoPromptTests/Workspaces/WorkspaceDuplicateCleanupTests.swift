@@ -209,6 +209,77 @@ import XCTest
             XCTAssertFalse(FileManager.default.fileExists(atPath: oldDocument.deletingLastPathComponent().path))
         }
 
+        func testReturningToPreviousStorageDrainsItsOlderIndexWrite() async throws {
+            let first = WorkspaceModel(name: "Original workspace", repoPaths: [])
+            try writeWorkspace(first)
+            try writeLegacyIndex([first])
+            let manager = makeManager(windowID: -797)
+            await manager.awaitInitialized()
+            let oldIndex = storageRoot.appendingPathComponent("workspacesIndex.json")
+            let oldBytes = try Data(contentsOf: oldIndex)
+            let writer = manager.workspaceDiskWriter
+            let gate = TestReleaseFence(name: "pending index at previous root")
+            defer { gate.release() }
+            await writer.setAtomicWriteGateForTesting { await gate.enterAndWait() }
+            await writer.enqueue(data: oldBytes, url: oldIndex)
+            let entered = await gate.waitUntilEntered()
+            await writer.setAtomicWriteGateForTesting(nil)
+            guard entered else { return }
+
+            try await manager.updateGlobalStoragePath(storageRoot.appendingPathComponent("alternate-root", isDirectory: true))
+            let second = WorkspaceModel(name: "New workspace", repoPaths: [])
+            _ = try manager.saveWorkspaceToFile(second)
+            manager.workspaces.append(second)
+
+            let originalRoot = try XCTUnwrap(storageRoot)
+            var finished = false
+            let returning = Task { @MainActor in
+                defer { finished = true }
+                try await manager.updateGlobalStoragePath(originalRoot)
+            }
+            try await AsyncTestWait.waitUntil("relocation reaches the destination writer barrier") {
+                if finished {
+                    return true
+                }
+                return await writer.hasFlushWaiterForTesting(at: oldIndex)
+            }
+            XCTAssertFalse(finished, "An older index write must complete before switching back to this root")
+            gate.release()
+            try await returning.value
+            await writer.flush(url: oldIndex)
+
+            let restarted = makeManager(windowID: -798)
+            await restarted.awaitInitialized()
+            XCTAssertNotNil(restarted.workspace(withID: first.id))
+            XCTAssertNotNil(restarted.workspace(withID: second.id))
+        }
+
+        func testDelayedLegacyReloadDoesNotRepublishPreMoveWorkspaceLocation() async throws {
+            let workspace = WorkspaceModel(name: "Reload while moving", repoPaths: [])
+            try writeWorkspace(workspace)
+            try writeLegacyIndex([workspace])
+            let manager = makeManager(windowID: -799)
+            await manager.awaitInitialized()
+            let oldDocument = try XCTUnwrap(manager.workspace(withID: workspace.id)?.registeredDocumentURL)
+            let gate = TestReleaseFence(name: "decoded legacy catalog")
+            defer { gate.release() }
+            let reload = try WorkspaceManagerViewModel.$test_beforeLegacyWorkspaceReloadApply.withValue({
+                await gate.enterAndWait()
+            }) {
+                manager.reloadWorkspacesFromDisk()
+                return try XCTUnwrap(manager.test_pendingWorkspaceReload)
+            }
+            guard await gate.waitUntilEntered() else { return }
+            try await manager.updateGlobalStoragePath(storageRoot.appendingPathComponent("reload-move", isDirectory: true))
+            gate.release()
+            await reload.value
+
+            let moved = try XCTUnwrap(manager.workspace(withID: workspace.id)?.registeredDocumentURL)
+            XCTAssertNotEqual(moved.path, oldDocument.path)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: moved.path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: oldDocument.path))
+        }
+
         func testDestinationIndexFailureKeepsMovedWorkspaceDiscoverableAtPreviousRoot() async throws {
             let workspace = WorkspaceModel(name: "Index failure", repoPaths: [])
             try writeWorkspace(workspace)

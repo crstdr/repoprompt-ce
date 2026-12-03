@@ -374,6 +374,10 @@ package actor WorkspaceDiskWriter<Policy: WorkspaceDiskWritePolicy> {
     }
 
     #if DEBUG
+        package func hasFlushWaiterForTesting(at url: URL) -> Bool {
+            !(waitersByURL[url]?.isEmpty ?? true)
+        }
+
         package func setAtomicWriteGateForTesting(_ gate: (@Sendable () async -> Void)?) {
             atomicWriteGateForTesting = gate
         }

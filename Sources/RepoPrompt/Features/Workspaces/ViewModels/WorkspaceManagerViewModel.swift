@@ -4313,6 +4313,12 @@ class WorkspaceManagerViewModel: ObservableObject {
     private var rootRefreshOperationID: UUID?
     // Tracked reload tasks and tokens
     private var reloadWorkspacesTask: Task<Void, Never>?
+    #if DEBUG
+        @TaskLocal static var test_beforeLegacyWorkspaceReloadApply: (@Sendable () async -> Void)?
+        var test_pendingWorkspaceReload: Task<Void, Never>? {
+            reloadWorkspacesTask
+        }
+    #endif
     private var reloadPresetsTask: Task<Void, Never>?
     private var reloadWorkspacesToken: UUID?
     private var reloadPresetsToken: UUID?
@@ -5476,6 +5482,9 @@ class WorkspaceManagerViewModel: ObservableObject {
         reloadWorkspacesToken = token
 
         let diskWriter = workspaceDiskWriter
+        #if DEBUG
+            let beforeApply = Self.test_beforeLegacyWorkspaceReloadApply
+        #endif
         reloadWorkspacesTask = Task.detached(priority: .utility) { [weak self, indexURL, base, currentActiveID, token, diskWriter] in
             let indexEntries = Self.loadWorkspaceIndex(from: indexURL)
             var loadedMutable: [WorkspaceModel] = []
@@ -5518,6 +5527,9 @@ class WorkspaceManagerViewModel: ObservableObject {
                 return
             }
 
+            #if DEBUG
+                await beforeApply?()
+            #endif
             await MainActor.run { [weak self, loaded, token, currentActiveID] in
                 guard let self else { return }
                 // Only apply if this is the latest issued task
@@ -18609,6 +18621,15 @@ class WorkspaceManagerViewModel: ObservableObject {
 
         let previousRoot = currentBaseRoot.standardizedFileURL
         let destination = (customRoot ?? defaultWorkspaceRoot()).standardizedFileURL
+        if domainWorkspaceAuthorityClient == nil, destination.path != previousRoot.path {
+            // This root may have been active earlier; drain older index writes before replacing it.
+            await workspaceDiskWriter.flush(url: workspaceIndexFileURL(at: destination))
+        }
+        try Task.checkCancellation()
+        try requireLegacyGlobalStorageRelocation()
+        guard currentBaseRoot.standardizedFileURL.path == previousRoot.path, workspaceCreationTasksByID.isEmpty else {
+            throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: "Workspace storage changed while preparing the move. Retry once it settles."])
+        }
         let result = try moveGlobalStorage(from: previousRoot, to: destination)
         if let error = result.failure {
             if result.changed {
@@ -18665,6 +18686,10 @@ class WorkspaceManagerViewModel: ObservableObject {
             }
         }
         try fm.createDirectory(at: newURL, withIntermediateDirectories: true)
+        // A completed old-root read may already be queued for MainActor application.
+        reloadWorkspacesToken = nil
+        reloadWorkspacesTask?.cancel()
+        reloadWorkspacesTask = nil
         for (completedCount, move) in moves.enumerated() {
             do {
                 #if DEBUG
