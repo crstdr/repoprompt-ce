@@ -606,6 +606,22 @@ extension AgentSessionLinkExecutionRuntime {
             if attempt.phase == .preparingDispatch {
                 guard agentSessionLinkPeriodicWakeIsEligible(session, endpoint: attempt.observerEndpoint),
                       agentSessionLinkPeriodicPreparationIsUnblocked(session) else { return false }
+                if let claim = agentSessionLinkPromptClaimStore.pendingClaim(
+                    dispatchID: effectiveID, observerSessionID: attempt.observerEndpoint.sessionID
+                ) {
+                    // The timer does not need inventory, but an already-reserved supplement
+                    // cannot cross the provider boundary while its inventory is withdrawn.
+                    guard let context = agentSessionLinkPromptContext(for: session),
+                          context.epoch.endpoint == attempt.observerEndpoint else { return false }
+                    if claim.hasLinks || claim.passive != nil {
+                        guard context.epoch.allowsSupplement, !context.inventory.isEmpty else { return false }
+                    } else if let membership = claim.membership {
+                        // Closing notices carry no lane data, including when eligibility is suspended.
+                        let closingKind: AgentSessionLinkPromptSupplementKind = context.epoch.allowsSupplement ? .revocation : .suspension
+                        guard context.inventory.isEmpty, membership.kind == closingKind,
+                              membership.linkSetRevision == context.inventory.linkSetRevision else { return false }
+                    }
+                }
                 attempt.phase = .dispatching
                 attempt.physicalOutcome = .ambiguous
                 session.oversight.pendingAutoWake = attempt
@@ -2192,7 +2208,7 @@ extension AgentSessionLinkExecutionRuntime {
     ) -> Bool {
         guard !session.claudeContextBlocksAutoWake else { return false }
         if attempt.isPeriodic {
-            return agentSessionLinkPeriodicWakeIsEligible(session, endpoint: attempt.observerEndpoint, requiresReadyCatalog: false)
+            return agentSessionLinkPeriodicWakeIsEligible(session, endpoint: attempt.observerEndpoint)
         }
         guard sessions[attempt.observerEndpoint.tabID] === session,
               agentSessionLinkObserverEndpoint(tabID: attempt.observerEndpoint.tabID)

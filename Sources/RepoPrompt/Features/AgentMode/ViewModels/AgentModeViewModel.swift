@@ -5113,6 +5113,20 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         runtimeSessionStore.turnTiming.completeNextAgentTurnRuntimeFooterIfNeeded(for: session, endedAt: endedAt, maxSequenceIndexExclusive: explicitMaxSequenceIndexExclusive)
     }
 
+    private func restoreReadinessAfterRefusedTransition(
+        _ readiness: AgentSessionRestorationReadiness, for session: TabSession,
+        expectedTransition: AgentPersistentBindingTransitionToken
+    ) {
+        session.restoreReadinessAfterRefusedTransition(readiness, expectedTransition: expectedTransition)
+        // A refused route restores readiness, not the old endpoint's retired timer.
+        if sessions[session.tabID] === session,
+           session.oversight.periodicIdleWakeEnabled, session.permitsBoundOperationAndSave,
+           let endpoint = linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: session.tabID)
+        {
+            linkExecutionRuntime.agentSessionLinkReconcilePeriodicWake(for: endpoint)
+        }
+    }
+
     private func prepareSessionForRunStart(tabID: UUID, session: TabSession) async {
         if session.activeAgentSessionID == nil,
            let explicitSessionID = explicitActiveSessionID(for: tabID)
@@ -6061,7 +6075,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                    workspaceManager?.activeAgentSessionID(forTabID: sourceSession.tabID, inWorkspaceID: sourceWorkspaceID)
                    == sourceToken.binding?.sessionID
                 {
-                    sourceSession.restoreReadinessAfterRefusedTransition(sourceReadiness, expectedTransition: sourceToken)
+                    restoreReadinessAfterRefusedTransition(sourceReadiness, for: sourceSession, expectedTransition: sourceToken)
                 }
             }
         }
@@ -7341,7 +7355,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                workspaceManager?.activeAgentSessionID(forTabID: tabID, inWorkspaceID: workspace.id)
                == transitionToken.binding?.sessionID
             {
-                session.restoreReadinessAfterRefusedTransition(previousReadiness, expectedTransition: transitionToken)
+                restoreReadinessAfterRefusedTransition(previousReadiness, for: session, expectedTransition: transitionToken)
             }
         }
         let hydrationRequest = AgentSessionHydrationRequest(

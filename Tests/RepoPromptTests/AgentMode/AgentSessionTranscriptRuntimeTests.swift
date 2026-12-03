@@ -254,7 +254,44 @@ final class AgentSessionTranscriptRuntimeTests: XCTestCase {
         }
     }
 
-    private func withPayload(legacyWorkspace: Bool = false, _ body: (AgentSessionHydrationPayload) throws -> Void) async throws {
+    func testRestoredKeepAliveArmsOnlyAfterAuthoritativeCommit() async throws {
+        try await withPayload(keepAlive: true) { payload in
+            let viewModel = AgentModeViewModel(
+                testWindowID: 42,
+                codexControllerFactory: { _, _, _, _, _, _ in fatalError("Hydration must not start a provider") }
+            )
+            let runtime = viewModel.linkExecutionRuntime
+            let scope = try XCTUnwrap(runtime.scope)
+            let clock = AgentSessionLinkAutoWakeSnoozeTestClock()
+            viewModel.agentSessionLinkPeriodicObserverIsLive = { _ in true }
+            for _ in 0 ..< 2 {
+                let session = AgentTabSession(tabID: payload.restoredIndexEntry.tabID)
+                session.installPersistentSessionBinding(.init(
+                    tabID: session.tabID, sessionID: payload.sessionID, workspaceID: payload.sourceWorkspaceID
+                ))
+                scope.replaceSessions([session.tabID: session])
+                session.oversight.snoozeClock = clock.clock
+                let attempt = try XCTUnwrap(AgentSessionHydrationRuntime.Attempt.capture(
+                    session, in: scope, transition: session.persistentBindingTransitionToken()
+                ))
+                let applied = try XCTUnwrap(AgentSessionHydrationRuntime.apply(
+                    payload, attempt: attempt,
+                    selection: .init(agent: .codexExec, modelRaw: "gpt-5", explicitReasoningEffortRaw: nil),
+                    codexPolicy: .init(options: [], defaultEffort: nil, lastUsed: nil),
+                    indexedPlacement: nil, usage: scope.usage
+                ))
+                XCTAssertTrue(session.oversight.periodicIdleWakeEnabled)
+                XCTAssertNil(session.oversight.periodicDeadline)
+                XCTAssertTrue(applied.commitReadiness())
+                XCTAssertEqual(session.oversight.periodicDeadline, clock.instant.advanced(by: .seconds(7200)))
+                XCTAssertNil(session.oversight.pendingAutoWake)
+                session.oversight.retirePeriodicScheduling()
+                clock.advanceWithoutFiring(seconds: 10000)
+            }
+        }
+    }
+
+    private func withPayload(legacyWorkspace: Bool = false, keepAlive: Bool = false, _ body: (AgentSessionHydrationPayload) throws -> Void) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("M9TranscriptRuntime-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let workspace = WorkspaceModel(name: "Window-free transcript", repoPaths: [], customStoragePath: root)
@@ -274,6 +311,8 @@ final class AgentSessionTranscriptRuntimeTests: XCTestCase {
         saved.autoEditEnabled = true
         saved.agentSessionLinkAutoWakeTargetSessionIDs = [UUID()]
         saved.providerSessionID = "persisted-provider"
+        saved.periodicIdleWakeEnabled = keepAlive
+        if keepAlive { saved.periodicIdleWakeIntervalSeconds = 7200 }
         saved.contextWindowCapacity = .init(tokens: 200_000, agentRaw: "codexExec", modelRaw: "gpt-5")
         _ = try await service.saveAgentSession(saved, for: workspace)
         let payload = try await service.preparePersistedHydration(.init(
