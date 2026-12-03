@@ -13,6 +13,10 @@ package final class DomainAgentSessionLinkRevocationFence: @unchecked Sendable {
         lock.withLock { live = false }
     }
 
+    package var isLive: Bool {
+        lock.withLock { live }
+    }
+
     fileprivate func withLiveLink<T>(_ body: () throws -> T) throws -> T {
         try lock.withLock {
             guard live else { throw DomainAgentSessionLinkError.linkRevoked }

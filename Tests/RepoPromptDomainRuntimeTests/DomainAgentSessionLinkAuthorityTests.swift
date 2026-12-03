@@ -98,6 +98,25 @@ final class DomainAgentSessionLinkAuthorityTests: XCTestCase {
         return activated.grant
     }
 
+    func testOutboundWakeRoleSampleCannotSurviveRevocationOrBorrowAnotherWindow() async throws {
+        let authority = makeAuthority()
+        let observer = makeEndpoint()
+        let twin = makeEndpoint(windowID: observer.windowID + 1, sessionID: observer.sessionID)
+        let target = makeEndpoint()
+        let grant = try await activateLink(authority, observer: observer, target: target)
+        let sampled = await authority.outboundGrantLiveness(observerEndpoint: observer)
+        let foreign = await authority.outboundGrantLiveness(observerEndpoint: twin)
+        let inbound = await authority.outboundGrantLiveness(observerEndpoint: target)
+        XCTAssertTrue(sampled())
+        XCTAssertFalse(foreign())
+        XCTAssertFalse(inbound())
+        _ = await authority.revoke(linkID: grant.id, generation: grant.generation, reason: .userRequested)
+        _ = try await activateLink(authority, observer: observer, target: target)
+        XCTAssertFalse(sampled())
+        let fresh = await authority.outboundGrantLiveness(observerEndpoint: observer)
+        XCTAssertTrue(fresh())
+    }
+
     func testCommitAuthorizationRejectsRevocationAfterAsyncValidationAndRelink() async throws {
         let authority = makeAuthority()
         let observer = makeEndpoint()
