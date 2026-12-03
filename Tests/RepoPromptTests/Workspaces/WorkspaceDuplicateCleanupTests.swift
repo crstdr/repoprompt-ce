@@ -249,6 +249,23 @@ import XCTest
             XCTAssertEqual(restarted.workspace(withID: fixture.staleWorkspace.id)?.registeredDocumentURL?.path, fixture.movedDocument.path)
         }
 
+        func testLegacyCreationReturnsTheCarrierBeforeAWorkspaceCanBeRelocated() async throws {
+            let manager = makeManager(windowID: -814)
+            await manager.awaitInitialized()
+            let created = manager.createWorkspace(name: "Created in this window", repoPaths: [])
+            await manager.finishWorkspaceCreation(workspaceIDs: [created.id])
+            let document = try XCTUnwrap(created.relocatableDocumentURL)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: document.path))
+            try await manager.updateGlobalStoragePath(storageRoot.appendingPathComponent("newly-created-moved", isDirectory: true))
+            do {
+                _ = try await ChatDataService().saveChatSession(ChatSession(name: "Captured at creation"), for: created)
+                XCTFail("The creation result must not recreate a moved-away directory")
+            } catch let error as CocoaError {
+                XCTAssertEqual(error.code, .fileNoSuchFile)
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: document.deletingLastPathComponent().path))
+        }
+
         func testLegacyStorageMoveRefusesMissingRegisteredDocument() async throws {
             let workspace = WorkspaceModel(name: "Missing document", repoPaths: [])
             try writeWorkspace(workspace)

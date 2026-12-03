@@ -5939,6 +5939,9 @@ class WorkspaceManagerViewModel: ObservableObject {
 
         // Mark as ephemeral if needed
         newWorkspace.isEphemeral = ephemeral
+        if !ephemeral, domainWorkspaceAuthorityClient == nil {
+            newWorkspace = newWorkspace.withRegisteredDocumentURL(workspaceFileURL(for: newWorkspace), legacy: true)
+        }
 
         if !ephemeral, domainWorkspaceAuthorityClient != nil {
             let fileURL = workspaceFileURL(for: newWorkspace)
@@ -15772,7 +15775,7 @@ class WorkspaceManagerViewModel: ObservableObject {
            workspaces[index].registeredDocumentURL == nil
         {
             let document = workspaceFileURL(for: workspaces[index])
-            workspaces[index] = workspaces[index].withRegisteredDocumentURL(document)
+            workspaces[index] = workspaces[index].withRegisteredDocumentURL(document, legacy: true)
         }
         workspaces[index].name = finalName
         workspaces[index].dateModified = Date()
@@ -17190,6 +17193,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
 
         let current = workspaces[currentIndex]
+        let fileURL = workspaceFileURL(for: current)
         let capturedStateVersion = stateVersionByWorkspaceID[workspaceID, default: 0]
         let lastSyncedRepoPaths = lastSyncedRepoPathsByWorkspaceID[workspaceID]
         #if DEBUG
@@ -17203,20 +17207,10 @@ class WorkspaceManagerViewModel: ObservableObject {
                 let chatsDir = workspaceDir.appendingPathComponent("Chats", isDirectory: true)
                 let fm = FileManager.default
 
-                if !fm.fileExists(atPath: workspaceDir.path) {
-                    do {
-                        try fm.createDirectory(at: workspaceDir, withIntermediateDirectories: true)
-                    } catch CocoaError.fileWriteFileExists {
-                        // Directory was created concurrently; safe to ignore
-                    }
-                }
-
-                if !fm.fileExists(atPath: chatsDir.path) {
-                    do {
-                        try fm.createDirectory(at: chatsDir, withIntermediateDirectories: true)
-                    } catch CocoaError.fileWriteFileExists {
-                        // Directory was created concurrently; safe to ignore
-                    }
+                if let registeredDocument = current.registeredDocumentURL {
+                    guard Self.workspaceDocumentExists(at: registeredDocument) else { throw CocoaError(.fileNoSuchFile) }
+                } else {
+                    try fm.createDirectory(at: chatsDir, withIntermediateDirectories: true)
                 }
 
                 let diskWorkspace: WorkspaceModel? = if fm.fileExists(atPath: fileURL.path) {
@@ -17254,7 +17248,8 @@ class WorkspaceManagerViewModel: ObservableObject {
                 return .failure(WorkspacePersistenceFailure(category: .cancelled))
             }
             guard let latestIndex = workspaceIndex(for: workspaceID),
-                  !workspaces[latestIndex].isEphemeral
+                  !workspaces[latestIndex].isEphemeral,
+                  workspaceFileURL(for: workspaces[latestIndex]) == fileURL
             else {
                 return .failure(WorkspacePersistenceFailure(category: .workspaceChanged))
             }
@@ -18219,7 +18214,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         var workspaceToSave = workspace
         if let current = self.workspace(withID: workspace.id), workspaceFileURL(for: current) != targetURL {
             // The save was suspended across a move. Preserve the edited payload but use the current carrier.
-            workspaceToSave = workspace.withRegisteredDocumentURL(current.registeredDocumentURL)
+            workspaceToSave = workspace.withRegisteredDocumentURL(current.registeredDocumentURL, legacy: true)
         }
         let currentTargetURL = workspaceFileURL(for: workspaceToSave)
         if preserveDiskRepoPathsIfUnchangedSinceBaseline,
@@ -18455,7 +18450,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
 
         return WorkspaceFileLoadResult(
-            workspace: cachedResult.workspace.withRegisteredDocumentURL(fileURL),
+            workspace: cachedResult.workspace.withRegisteredDocumentURL(fileURL, legacy: true),
             cacheHit: cachedResult.cacheHit,
             composeTabsNormalized: cachedResult.composeTabsNormalized,
             normalizationSaveTask: normalizationSaveTask
@@ -18749,7 +18744,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             }
             // activeWorkspace reads from the same array by ID; replacing the model updates both.
             workspaces[move.index] = workspaces[move.index].withRegisteredDocumentURL(
-                move.destination.appendingPathComponent("workspace.json")
+                move.destination.appendingPathComponent("workspace.json"), legacy: true
             )
         }
         return (true, nil)
@@ -19553,6 +19548,9 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
         var ws = WorkspaceModel(name: "Default", repoPaths: [])
         ws.isSystemWorkspace = true
+        if domainWorkspaceAuthorityClient == nil {
+            ws = ws.withRegisteredDocumentURL(workspaceFileURL(for: ws), legacy: true)
+        }
         workspaces.append(ws)
 
         if let domainWorkspaceAuthorityClient {
@@ -20208,7 +20206,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             let finalWorkspaceFile = localWsDir.appendingPathComponent("workspace.json")
             let finalData = try Data(contentsOf: finalWorkspaceFile)
             let finalWorkspace = try JSONDecoder().decode(WorkspaceModel.self, from: finalData)
-                .withRegisteredDocumentURL(finalWorkspaceFile)
+                .withRegisteredDocumentURL(finalWorkspaceFile, legacy: domainWorkspaceAuthorityClient == nil)
 
             newlyLoadedWorkspaces.append(finalWorkspace)
         }

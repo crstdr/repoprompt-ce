@@ -347,12 +347,20 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
     /// Runtime witness from the accepted workspace document, never part of the document itself.
     private(set) var registeredDocumentURL: URL?
     private(set) var requiresRegisteredDocument = false
+    private var usesLegacyDocument = false
 
-    func withRegisteredDocumentURL(_ url: URL?) -> Self {
+    func withRegisteredDocumentURL(_ url: URL?, legacy: Bool = false) -> Self {
         var workspace = self
         workspace.requiresRegisteredDocument = true
         workspace.registeredDocumentURL = url?.standardizedFileURL
+        workspace.usesLegacyDocument = legacy
         return workspace
+    }
+
+    /// The domain catalog can authorize a location from its journal. Only legacy placements
+    /// move through the app's document lock and require a live workspace.json at sidecar commit.
+    var relocatableDocumentURL: URL? {
+        usesLegacyDocument && !isEphemeral ? registeredDocumentURL : nil
     }
 
     var hasQualifiedSidecarLocation: Bool {

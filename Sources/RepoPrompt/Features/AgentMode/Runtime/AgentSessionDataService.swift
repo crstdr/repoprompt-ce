@@ -1397,7 +1397,7 @@ actor AgentSessionDataService {
             fileURL: fileURL,
             folder: agentSessionsFolder,
             isLoadRepair: false,
-            registeredDocument: workspace.isEphemeral ? nil : workspace.registeredDocumentURL,
+            registeredDocument: workspace.relocatableDocumentURL,
             durability: durability
         )
         if durability == .requireOwnCommit { try Task.checkCancellation() }
