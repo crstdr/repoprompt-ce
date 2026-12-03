@@ -77,6 +77,7 @@ final class ACPIntegratedAgentModeRunner {
     private let hooks: AgentModeRunService.Hooks
     private let terminalCommitBarrier: AgentRunTerminalCommitBarrier
     private let toolTrackingHooks: AgentToolTrackingHooks
+    private let antigravityHostIsDrained: (UUID) -> Bool
     private var toolTrackingByTabID: [UUID: AgentToolTrackingController] = [:]
     private var toolTrackingRunIDByTabID: [UUID: UUID] = [:]
     private enum ToolObservationSource: Equatable { case tracker, provider }
@@ -194,6 +195,7 @@ final class ACPIntegratedAgentModeRunner {
         hooks: AgentModeRunService.Hooks,
         terminalCommitBarrier: AgentRunTerminalCommitBarrier,
         toolTrackingHooks: AgentToolTrackingHooks,
+        antigravityHostIsDrained: @escaping (UUID) -> Bool = { _ in false },
         antigravityYoloEnabled: @escaping (AgentProviderPermissionProfile) -> Bool = { profile in
             profile.antigravityPermissionLevel(loadUserConfigured: { AntigravityAgentToolPreferences.permissionLevel() }) == .yolo
         }
@@ -202,6 +204,7 @@ final class ACPIntegratedAgentModeRunner {
         self.hooks = hooks
         self.terminalCommitBarrier = terminalCommitBarrier
         self.toolTrackingHooks = toolTrackingHooks
+        self.antigravityHostIsDrained = antigravityHostIsDrained
     }
 
     enum ExistingControllerProbe {
@@ -1597,6 +1600,9 @@ final class ACPIntegratedAgentModeRunner {
             hooks.persistence.scheduleSave(session)
         }
 
+        if session.selectedAgent == .antigravity, !antigravityHostIsDrained(runID) {
+            session.noteAcceptedTaskInput()
+        }
         log("controller.prompt begin", runID: runID)
         let released = inputProof.map { hooks.providerInput.handoffAgentSessionLinkProviderInput(session, oversightDispatch, monitoring?.claim, $0) }
         guard released?.mustAbortDispatch != true else { return .cancelled }
@@ -2253,8 +2259,25 @@ final class ACPIntegratedAgentModeRunner {
             return
         }
         let supportsSessionResume = terminalState == .completed && controller != nil
+        var binding = hooks.bindTerminalSession(session)
+        let classifiesQuiet = supportsSessionResume && errorText == nil && session.selectedAgent == .antigravity
+            && session.quietLedger.candidateStartKey(owner: ownership) != nil
+        if classifiesQuiet {
+            binding.hooks.flushQuietToolObservations = { [weak self, weak session] in
+                guard let self, let session,
+                      let tracker = toolTrackingByTabID[session.tabID], toolTrackingRunIDByTabID[session.tabID] == runID
+                else { return false }
+                await tracker.waitForPendingEventDeliveries()
+                return true
+            }
+            binding.hooks.quietToolObservationsAreComplete = { [weak self, weak session] in
+                guard let self, let session, antigravityHostIsDrained(runID),
+                      toolTrackingRunIDByTabID[session.tabID] == runID else { return false }
+                return toolTrackingByTabID[session.tabID]?.eventDeliveriesAreDrained == true
+            }
+        }
         await terminalCommitBarrier.commit(.init(
-            binding: hooks.bindTerminalSession(session),
+            binding: binding,
             ownership: ownership,
             expectedRunID: runID,
             terminalState: terminalState,
@@ -2265,6 +2288,7 @@ final class ACPIntegratedAgentModeRunner {
             finalizeNonCodexUsage: true,
             supportsFollowUp: supportsSessionResume,
             notifyTurnComplete: notifyTurnComplete,
+            classifiesQuietCheckIn: classifiesQuiet,
             prepareProviderState: {
                 session.pendingSupersedingTurnCompletions = 0
                 if retainsController {
@@ -2429,12 +2453,25 @@ final class ACPIntegratedAgentModeRunner {
         return (argsJSON, storedToolName, resolvedInvocationID)
     }
 
+    private func noteAntigravityHostTool(
+        _ session: AgentTabSession, id: UUID, name: String, args: [String: Value]?, isResult: Bool, isError: Bool
+    ) {
+        guard session.selectedAgent == .antigravity, let owner = session.activeRunOwnership,
+              let runID = toolTrackingRunIDByTabID[session.tabID],
+              session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID) else { return }
+        session.quietLedger.noteAntigravityHost(
+            owner: owner, id: id, isNoop: name == MCPWindowToolName.selfNoop && args?.isEmpty != false,
+            isResult: isResult, isError: isError
+        )
+    }
+
     private func handleTrackerToolCall(
         invocationID: UUID,
         toolName: String,
         args: [String: Value]?,
         session: AgentTabSession
     ) {
+        noteAntigravityHostTool(session, id: invocationID, name: toolName, args: args, isResult: false, isError: false)
         guard AgentToolTrackingSupport.isRepoPromptTool(toolName)
             || (session.selectedAgent == .antigravity && toolName == MCPCompactToolEnvelope.call) else { return }
         guard !AgentToolTrackingSupport.shouldHideToolFromTranscript(toolName) else { return }
@@ -2498,6 +2535,7 @@ final class ACPIntegratedAgentModeRunner {
         isError: Bool,
         session: AgentTabSession
     ) {
+        noteAntigravityHostTool(session, id: invocationID, name: toolName, args: args, isResult: true, isError: isError)
         guard AgentToolTrackingSupport.isRepoPromptTool(toolName)
             || (session.selectedAgent == .antigravity && toolName == MCPCompactToolEnvelope.call) else { return }
         guard !AgentToolTrackingSupport.shouldHideToolFromTranscript(toolName) else { return }
@@ -2586,6 +2624,14 @@ final class ACPIntegratedAgentModeRunner {
         source: ToolObservationSource,
         allowNameOnlyFallback: Bool
     ) -> Int? {
+        func noteCorrelation(at index: Int) {
+            // A display join is not proof. The Antigravity exception requires separately
+            // observed IDs now and a complete singleton on each stream at settlement.
+            if let owner = session.activeRunOwnership,
+               session.quietLedger.isAntigravitySingletonPair(owner: owner, invocationID, session.items[index].toolInvocationID)
+            { return }
+            session.noteUncertainToolCorrelation()
+        }
         var inspectedItemCount = 0
         if let invocationID {
             let callCandidates = indexedThenActiveTurnToolCandidates(
@@ -2649,7 +2695,7 @@ final class ACPIntegratedAgentModeRunner {
             )
             inspectedItemCount += candidates.inspectedItemCount
             if let index = candidates.indices.first {
-                session.noteUncertainToolCorrelation()
+                noteCorrelation(at: index)
                 MCPToolObserverAttributionContext.record(
                     correlationPath: candidates.usedFallbackScan ? "signature_active_turn_scan" : "signature",
                     scannedItemCount: inspectedItemCount
@@ -2686,7 +2732,7 @@ final class ACPIntegratedAgentModeRunner {
             })
             inspectedItemCount += candidates.scannedItemCount
             if let index = candidates.indices.first {
-                session.noteUncertainToolCorrelation()
+                noteCorrelation(at: index)
                 MCPToolObserverAttributionContext.record(correlationPath: "late_placeholder_active_turn_scan", scannedItemCount: inspectedItemCount)
                 return index
             }
@@ -2863,6 +2909,20 @@ final class ACPIntegratedAgentModeRunner {
                 continuation.finish()
             }
             _ = await consumeEvents(stream, session: session, runID: runID, runAttemptID: owner.attemptID)
+        }
+
+        func testSettleQuietReplay(
+            session: AgentTabSession, runID: UUID, owner: AgentRunOwnership, controller: ACPAgentSessionController,
+            replay: () -> Void
+        ) async {
+            await startToolTracking(for: session, runID: runID, clientNameHint: "antigravity")
+            replay()
+            await finalize(
+                session: session, runID: runID, runAttemptID: owner.attemptID, controller: controller,
+                attachmentReservationID: nil, terminalState: .completed, errorText: nil,
+                notifyTurnComplete: true, shouldShutdownController: false
+            )
+            await prepareToolTrackingTeardown(for: session, matchingRunID: runID)?()
         }
 
         func testRetireToolCorrelation(tabID: UUID) {

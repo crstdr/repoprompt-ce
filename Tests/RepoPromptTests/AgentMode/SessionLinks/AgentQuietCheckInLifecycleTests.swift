@@ -649,6 +649,116 @@ extension AgentQuietCheckInLifecycleTests {
         }
     }
 
+    private func antigravityReplayProvider() -> AgentSessionLinkCapturingACPProvider {
+        let provider = AgentSessionLinkCapturingACPProvider(providerID: .antigravity, commandPath: "/usr/bin/false")
+        provider.usesDefaultNormalizer = true
+        return provider
+    }
+
+    func testAntigravityQuietToolEvidenceRequiresRawQualifiedCallAndSuccess() async throws {
+        let provider = antigravityReplayProvider()
+        let request = ACPRunRequest(agentKind: .antigravity, modelString: nil, workspacePath: nil, resumeSessionID: nil, attachments: [], taskLabelKind: nil)
+        let rawStart: [String: Any] = [
+            "sessionUpdate": "tool_call", "toolCallId": "call_7", "name": "mcp_RepoPromptCE_self_noop",
+            "status": "in_progress", "rawInput": ["toolSummary": "Close routine wake"]
+        ]
+        let rawSuccess = rawStart.merging([
+            "sessionUpdate": "tool_call_update", "status": "completed", "rawOutput": #"{"result":"done"}"#
+        ]) { _, new in new }
+        let inputs: [(String, [String: Any], Bool)] = [
+            ("session", rawStart, true), ("session", rawSuccess, true),
+            ("session", rawStart.merging(["sessionUpdate": "tool_call_update", "status": "pending"]) { _, new in new }, true),
+            ("session", rawStart.merging(["sessionUpdate": "tool_call_update"]) { _, new in new }, true),
+            ("session", rawStart.merging(["sessionUpdate": "invalid"]) { _, new in new }, false),
+            ("session", rawStart.merging(["sessionUpdate": "config_option_update"]) { _, new in new }, false),
+            ("session", rawStart.merging(["name": "self_noop"]) { _, new in new }, false),
+            ("session", rawStart.merging(["toolCallId": ""]) { _, new in new }, false),
+            ("session", rawStart.merging(["rawInput": ["unexpected": "argument"]]) { _, new in new }, false),
+            ("session", rawSuccess.merging(["status": "failed"]) { _, new in new }, false),
+            ("session", rawSuccess.merging(["rawOutput": "{}"]) { _, new in new }, false),
+            ("foreign", rawStart, false)
+        ]
+        for (sessionID, update, expected) in inputs {
+            let controller = try ACPAgentSessionController(provider: provider, runRequest: request)
+            let events = await controller.test_replayQuietNotifications(
+                [("session/update", ["sessionId": sessionID, "update": update])], sessionID: "session", loadReplay: false
+            )
+            XCTAssertEqual(events.contains { event in
+                guard case let .stream(result) = event else { return false }
+                return result.antigravityQuietEvidence != nil
+                    && MCPIntegrationHelper.isRepoPromptToolNameWithServerPrefix(result.toolName ?? "")
+            }, expected, "\(update)")
+            if !expected {
+                XCTAssertTrue(events.contains { event in
+                    guard case let .stream(result) = event else { return false }
+                    return result.antigravityQuietEvidence == nil
+                        && ["event", "tool_call", "tool_result"].contains(result.type)
+                }, "Invalid wire tool activity must reach the quiet veto")
+            }
+        }
+    }
+
+    func testAntigravitySingletonReplaySealsVisibleRowsAndOrdinaryWakeFactTogether() async throws {
+        for variant in ["native-first", "host-first", "extra-tool", "error", "non-idle", "overlap"] {
+            let f = try AgentSelfNoopTests.Fixture(agent: .antigravity)
+            let harness = AgentSessionLinkRunnerHarness(
+                headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() },
+                sessionLinkHost: f.window.agentModeViewModel
+            )
+            let runner = ACPIntegratedAgentModeRunner(
+                hooks: harness.hooks, terminalCommitBarrier: AgentRunTerminalCommitBarrier(),
+                toolTrackingHooks: .noOp, antigravityHostIsDrained: { _ in true }
+            )
+            let runID = try XCTUnwrap(f.session.runID)
+            let hostID = f.context.invocationID
+            let request = ACPRunRequest(agentKind: .antigravity, modelString: nil, workspacePath: nil, resumeSessionID: nil, attachments: [], taskLabelKind: nil)
+            let controller = try ACPAgentSessionController(provider: antigravityReplayProvider(), runRequest: request)
+            let start: [String: Any] = [
+                "sessionUpdate": "tool_call", "toolCallId": "call_7", "name": "mcp_RepoPromptCE_self_noop",
+                "status": "in_progress", "rawInput": ["toolSummary": "Close routine wake"]
+            ]
+            let done = start.merging([
+                "sessionUpdate": "tool_call_update", "status": variant == "error" ? "failed" : "completed",
+                "rawOutput": #"{"result":"done"}"#
+            ]) { _, new in new }
+            let events = await controller.test_replayQuietNotifications(
+                [start, done].map { ("session/update", ["sessionId": "live", "update": $0]) },
+                sessionID: "live", loadReplay: false
+            )
+            _ = try await f.body()
+            XCTAssertEqual(f.session.quietLedger.acceptedDeclarationInvocationID(owner: f.owner), hostID)
+            await runner.testSettleQuietReplay(session: f.session, runID: runID, owner: f.owner, controller: controller) {
+                @MainActor func host() {
+                    runner.testHandleTrackerToolCall(invocationID: hostID, toolName: "self_noop", args: [:], session: f.session)
+                    runner.testHandleTrackerToolResult(invocationID: hostID, toolName: "self_noop", args: [:], resultJSON: #"{"result":"done"}"#, isError: false, session: f.session)
+                }
+                if variant == "host-first" { host() }
+                for event in events {
+                    guard case let .stream(result) = event else { continue }
+                    f.session.noteAcceptedStream(result, owner: f.owner)
+                    if let tool = AgentToolStreamEvent.from(result) {
+                        XCTAssertTrue(runner.handleToolStreamEvent(tool, session: f.session))
+                    }
+                }
+                if variant != "host-first" { host() }
+                if variant == "extra-tool" {
+                    runner.testHandleTrackerToolCall(invocationID: UUID(), toolName: "file_search", args: [:], session: f.session)
+                }
+                // The controller's idle-start terminal evidence is unavailable for busy/overlapping submissions.
+                if variant != "non-idle", variant != "overlap" {
+                    var stop = AIStreamResult(type: "message_stop", text: nil)
+                    stop.antigravityQuietEvidence = .idleStartEndTurn
+                    f.session.noteAcceptedStream(stop, owner: f.owner)
+                }
+            }
+            let quiet = variant == "native-first" || variant == "host-first"
+            XCTAssertEqual(f.session.quietLedger.facts, .init(settledThrough: 1, ordinaryThrough: quiet ? 0 : 1), variant)
+            let declarations = f.session.items.filter { $0.toolName == "self_noop" }
+            XCTAssertEqual(declarations.count, 1, variant)
+            XCTAssertEqual(declarations.first?.quietCheckInWakeID, quiet ? f.wakeID : nil, variant)
+        }
+    }
+
     func testDevinRawUnknownPlanEchoAndControllerForeignLoadFencesRemainDisabledTogether() async throws {
         for providerID in [ACPProviderID.devin, .openCode] {
             for (method, update) in [

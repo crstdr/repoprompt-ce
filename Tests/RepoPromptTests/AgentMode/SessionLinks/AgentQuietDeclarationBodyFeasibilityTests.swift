@@ -2,6 +2,7 @@
 #if DEBUG
     import Foundation
     import MCP
+    import RepoPromptAIContracts
     import RepoPromptDomainRuntime
     import XCTest
     @_spi(TestSupport) @testable import RepoPromptApp
@@ -191,13 +192,13 @@
             var returnedEndpoint: DomainAgentSessionLinkEndpointIdentity?
             var beforeMetadata: () async -> Void = {}
 
-            init(routine: Bool = true, ordinaryRows: [AgentChatItem]? = nil, preparedWindow: WindowState? = nil, preparedTabID: UUID? = nil) throws {
+            init(routine: Bool = true, ordinaryRows: [AgentChatItem]? = nil, preparedWindow: WindowState? = nil, preparedTabID: UUID? = nil, agent: AgentProviderKind = .claudeCode) throws {
                 let window = preparedWindow ?? WindowState()
                 self.window = window
                 let tabID = preparedTabID ?? UUID()
                 workspace = preparedWindow != nil ? window.workspaceManager : AgentSessionLinkEndpointTestSupport.installWorkspace(on: window.agentModeViewModel, tabID: tabID, name: "Self noop body")
                 session = window.agentModeViewModel.session(for: tabID)
-                session.selectedAgent = .claudeCode
+                session.selectedAgent = agent
                 session.hasLoadedPersistedState = true
                 _ = try XCTUnwrap(window.agentModeViewModel.test_installPersistentSessionBinding(sessionID: UUID(), on: session, updateWorkspaceMetadata: true))
                 session.recordRestorationAuthoritative(.persistedPayloadApplied)

@@ -365,6 +365,11 @@ package actor ACPAgentSessionController {
     private var recentDevinToolCalls: [String: [String: Any]] = [:]
     private var recentDevinToolCallIDs: [String] = []
     private var activePromptTurnID: UUID?
+    // ACP updates lack a turn ID. Keep the observed open-tool inventory across prompt boundaries,
+    // and never treat an overlapping prompt response as an idle-start completion.
+    private var antigravityOpenToolIDs: Set<String> = []
+    private var antigravityToolInventoryUncertain = false
+    private var antigravityIdleStartTurnID: UUID?
     private var activePromptRequestKey: String?
     private var supersededPromptTurnID: UUID?
     private var supersededPromptRequestKey: String?
@@ -989,6 +994,11 @@ package actor ACPAgentSessionController {
         steeringActivePrompt: Bool = false
     ) async throws {
         let promptTurnID = UUID()
+        if provider.providerID == .antigravity {
+            antigravityIdleStartTurnID = !steeringActivePrompt && state == .sessionOpen
+                && activePromptTurnID == nil && antigravityOpenToolIDs.isEmpty && !antigravityToolInventoryUncertain
+                ? promptTurnID : nil
+        }
         if !steeringActivePrompt {
             activePromptRequestKey = nil
             suppressSessionLoadReplayUpdates = false
@@ -1139,7 +1149,13 @@ package actor ACPAgentSessionController {
             emit(.stream(AIStreamResult(type: "final_content", text: diagnosticMessage)))
         }
         retireSupersededPromptRequest()
-        emit(.stream(messageStopResult(from: response, sessionID: sessionID, stopReason: stopReason)))
+        var stop = messageStopResult(from: response, sessionID: sessionID, stopReason: stopReason)
+        if antigravityIdleStartTurnID == promptTurnID, stopReason == "end_turn",
+           antigravityOpenToolIDs.isEmpty, !antigravityToolInventoryUncertain
+        {
+            stop.antigravityQuietEvidence = .idleStartEndTurn
+        }
+        emit(.stream(stop))
         emitTerminal(
             state: terminalState(for: stopReason),
             errorText: terminalErrorText(for: stopReason)
@@ -2285,6 +2301,11 @@ package actor ACPAgentSessionController {
             )
         #endif
         guard let update = params["update"] as? [String: Any] else {
+            if provider.providerID == .antigravity,
+               params["sessionId"] == nil || params["sessionId"] as? String == sessionID
+            {
+                antigravityToolInventoryUncertain = true
+            }
             emitDevinSemanticUncertaintyIfCurrent(params: params)
             return
         }
@@ -2305,7 +2326,9 @@ package actor ACPAgentSessionController {
             recordAdvertisedCommands(paramsSessionID: params["sessionId"] as? String, update: update)
         }
 
-        if update["sessionUpdate"] as? String == "config_option_update" {
+        let antigravityToolUpdate = provider.providerID == .antigravity
+            && (update["toolCallId"] != nil || ["tool_call", "tool_call_update"].contains((update["sessionUpdate"] as? String)?.lowercased() ?? ""))
+        if !antigravityToolUpdate, update["sessionUpdate"] as? String == "config_option_update" {
             handleConfigOptionUpdateNotification(
                 paramsSessionID: params["sessionId"] as? String,
                 update: update,
@@ -2320,6 +2343,9 @@ package actor ACPAgentSessionController {
            let currentSession = self.sessionID,
            let incomingSession = params["sessionId"] as? String, incomingSession != currentSession { return }
 
+        if antigravityToolUpdate {
+            noteAntigravityToolInventory(update, incomingSessionID: params["sessionId"] as? String)
+        }
         if shouldSuppressSessionLoadReplayUpdate(update) {
             #if DEBUG
                 captureRawACPEvent(
@@ -2362,7 +2388,23 @@ package actor ACPAgentSessionController {
             }
         }
 
-        let normalizedEvents = provider.normalizeSessionUpdate(update, sessionID: sessionID)
+        var normalizedEvents = provider.normalizeSessionUpdate(update, sessionID: sessionID)
+        if antigravityToolUpdate, activePromptTurnID != nil {
+            if params["sessionId"] as? String == self.sessionID,
+               let evidence = antigravityQuietToolEvidence(update), normalizedEvents.count == 1,
+               case var .stream(result) = normalizedEvents[0],
+               result.type == "tool_call" || result.type == "tool_result"
+            {
+                result.antigravityQuietEvidence = evidence
+                normalizedEvents[0] = .stream(result)
+            } else if !normalizedEvents.contains(where: { event in
+                guard case let .stream(result) = event else { return false }
+                return result.type == "tool_call" || result.type == "tool_result"
+            }) {
+                // An unmarked tool event already vetoes quiet. Preserve its existing stream order.
+                normalizedEvents.insert(.stream(AIStreamResult(type: "event", text: nil)), at: 0)
+            }
+        }
         #if DEBUG
             captureNormalizedACPEvents(normalizedEvents, sessionID: sessionID, sourceUpdate: update)
         #endif
@@ -2376,6 +2418,61 @@ package actor ACPAgentSessionController {
             }
             emit(event)
         }
+    }
+
+    private func noteAntigravityToolInventory(_ update: [String: Any], incomingSessionID: String?) {
+        let status = update["status"] as? String
+        if sessionID == nil {
+            // session/load can replay before the controller learns its session ID. Never mistake
+            // a dropped, potentially open replay for an empty inventory.
+            if !["completed", "failed", "cancelled"].contains(status ?? "") { antigravityToolInventoryUncertain = true }
+            return
+        }
+        guard incomingSessionID == nil || incomingSessionID == sessionID else { return }
+        guard incomingSessionID != nil, let id = update["toolCallId"] as? String,
+              ["tool_call", "tool_call_update"].contains(update["sessionUpdate"] as? String ?? ""),
+              !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              update["status"] == nil || status != nil
+        else {
+            antigravityToolInventoryUncertain = true
+            return
+        }
+        switch status {
+        case "completed", "failed", "cancelled": antigravityOpenToolIDs.remove(id)
+        case "pending", "in_progress", nil:
+            if antigravityOpenToolIDs.count < 256 { antigravityOpenToolIDs.insert(id) }
+            else { antigravityToolInventoryUncertain = true }
+        default: antigravityToolInventoryUncertain = true
+        }
+    }
+
+    private func antigravityQuietToolEvidence(_ update: [String: Any]) -> AIStreamResult.AntigravityQuietEvidence? {
+        let server = RepoPromptMCPServerConfiguration.defaultServerName
+        let qualifiedNames = ["mcp_\(server)_self_noop", "mcp__\(server)__self_noop"]
+        guard let id = update["toolCallId"] as? String, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let name = update["name"] as? String, qualifiedNames.contains(name),
+              update["isError"].map({ $0 as? Bool == false }) != false,
+              let input = update["rawInput"] as? [String: Any], isAntigravityEmptyToolInput(input),
+              update["args"].map({ ($0 as? [String: Any]).map(isAntigravityEmptyToolInput) == true }) != false
+        else { return nil }
+        switch (update["sessionUpdate"] as? String, update["status"] as? String) {
+        case ("tool_call", "pending"), ("tool_call", "in_progress"):
+            guard update["rawOutput"] == nil, update["content"] == nil else { return nil }
+            return .call
+        case ("tool_call_update", "pending"), ("tool_call_update", "in_progress"):
+            guard update["rawOutput"] == nil, update["content"] == nil else { return nil }
+            return .progress
+        case ("tool_call_update", "completed"):
+            guard let raw = update["rawOutput"] as? String,
+                  let result = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: String],
+                  result == ["result": "done"] else { return nil }
+            return .success
+        default: return nil
+        }
+    }
+
+    private func isAntigravityEmptyToolInput(_ input: [String: Any]) -> Bool {
+        input.isEmpty || (input.count == 1 && input["toolSummary"] is String)
     }
 
     private func emitDevinSemanticUncertaintyIfCurrent(params: [String: Any]) {

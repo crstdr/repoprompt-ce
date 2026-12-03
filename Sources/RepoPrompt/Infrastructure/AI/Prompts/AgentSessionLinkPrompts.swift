@@ -24,10 +24,10 @@ enum AgentSessionLinkPrompts {
     /// enablement: the normal terminal path must first qualify its accepted ingress coverage.
     static func supportsQuietCheckIn(_ provider: AgentSessionLinkPromptProviderContext) -> Bool {
         switch provider {
-        case .codexExec, .claudeCode: true
+        case .codexExec, .claudeCode, .antigravity: true
         // Devin stays disabled for BOTH classification and future copy until exact own-echo U4 proof exists.
         case .devin, .unselected, .claudeCodeGLM, .kimiCode, .customClaudeCompatible,
-             .openCode, .cursor, .grokBuild, .antigravity: false
+             .openCode, .cursor, .grokBuild: false
         }
     }
 

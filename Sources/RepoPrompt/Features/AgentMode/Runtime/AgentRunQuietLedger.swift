@@ -28,6 +28,14 @@ struct AgentRunQuietLedger {
         var invalid = false
     }
 
+    private struct AntigravitySingleton {
+        var nativeID: UUID?
+        var nativeSucceeded = false
+        var hostID: UUID?
+        var hostSucceeded = false
+        var idleStartEndTurn = false
+    }
+
     struct Baseline {
         let turnID: UUID
         let local: AgentTranscriptQuietLocalTurn
@@ -47,6 +55,7 @@ struct AgentRunQuietLedger {
         var rangeIsComplete = true
         var seal: Seal?
         var codexAssociation: CodexAssociation?
+        var antigravity = AntigravitySingleton()
         var declarationBodyEntries: UInt8 = 0
         var declarationHostInvocationID: UUID?
         var acceptedDeclarationInvocationID: UUID?
@@ -94,6 +103,10 @@ struct AgentRunQuietLedger {
 
     mutating func noteAcceptedStream(_ result: AIStreamResult, owner: AgentRunOwnership) {
         guard let current = attempt, current.owner == owner, current.seal == nil else { return }
+        if current.provider == .antigravity, let evidence = result.antigravityQuietEvidence {
+            noteAntigravityNative(result, evidence: evidence, owner: owner)
+            return
+        }
         let neutral: Bool = switch result.type {
         case "content", "final_content", "reasoning", "usage", "message_stop", "transport_activity":
             true
@@ -114,6 +127,59 @@ struct AgentRunQuietLedger {
             false
         }
         if !neutral { noteOccurrence(owner: owner) }
+    }
+
+    private mutating func noteAntigravityNative(
+        _ result: AIStreamResult, evidence: AIStreamResult.AntigravityQuietEvidence, owner: AgentRunOwnership
+    ) {
+        if case .idleStartEndTurn = evidence {
+            attempt?.antigravity.idleStartEndTurn = true
+            return
+        }
+        guard let id = result.toolInvocationID,
+              MCPIntegrationHelper.isRepoPromptToolNameWithServerPrefix(result.toolName ?? ""),
+              MCPIntegrationHelper.canonicalRepoPromptToolName(result.toolName) == MCPWindowToolName.selfNoop,
+              result.toolIsError != true, attempt?.antigravity.nativeSucceeded == false
+        else { noteOccurrence(owner: owner)
+            return
+        }
+        switch evidence {
+        case .call where attempt?.antigravity.nativeID == nil:
+            attempt?.antigravity.nativeID = id
+        case .progress where attempt?.antigravity.nativeID == id:
+            break
+        case .success where attempt?.antigravity.nativeID == id:
+            attempt?.antigravity.nativeSucceeded = true
+        default:
+            noteOccurrence(owner: owner)
+        }
+    }
+
+    mutating func noteAntigravityHost(
+        owner: AgentRunOwnership, id: UUID, isNoop: Bool, isResult: Bool, isError: Bool
+    ) {
+        guard isOpen(owner: owner), attempt?.provider == .antigravity else { return }
+        guard isNoop, !isError else { noteOccurrence(owner: owner)
+            return
+        }
+        if isResult {
+            guard attempt?.antigravity.hostID == id, attempt?.antigravity.hostSucceeded == false else {
+                noteOccurrence(owner: owner)
+                return
+            }
+            attempt?.antigravity.hostSucceeded = true
+        } else if attempt?.antigravity.hostID == nil {
+            attempt?.antigravity.hostID = id
+        } else {
+            noteOccurrence(owner: owner)
+        }
+    }
+
+    func isAntigravitySingletonPair(owner: AgentRunOwnership, _ first: UUID?, _ second: UUID?) -> Bool {
+        guard isOpen(owner: owner), let current = attempt, current.provider == .antigravity,
+              let native = current.antigravity.nativeID, let host = current.antigravity.hostID,
+              native != host else { return false }
+        return (first == native && second == host) || (first == host && second == native)
     }
 
     func isOpen(owner: AgentRunOwnership) -> Bool {
@@ -230,6 +296,12 @@ struct AgentRunQuietLedger {
         guard candidateStartKey(owner: owner) != nil, attempt?.declarationBodyEntries == 1,
               let accepted = attempt?.acceptedDeclarationInvocationID,
               attempt?.declarationHostInvocationID == accepted else { return false }
+        if let current = attempt, current.provider == .antigravity {
+            let evidence = current.antigravity
+            guard evidence.idleStartEndTurn, evidence.hostID == accepted, evidence.hostSucceeded,
+                  let native = evidence.nativeID, evidence.nativeSucceeded else { return false }
+            return canonicalInvocations == [native]
+        }
         return canonicalInvocations == [accepted]
     }
 
@@ -428,6 +500,7 @@ struct AgentRunQuietLedger {
         guard let current = attempt, current.owner == owner, rangeIsComplete,
               let accepted = current.acceptedDeclarationInvocationID,
               current.startKey >= 0, endKey >= current.startKey else { return false }
+        let canonical = current.provider == .antigravity ? current.antigravity.nativeID : accepted
         var expectedKey = current.startKey
         var sawEnd = false
         var sourceIDs: Set<UUID> = []
@@ -445,7 +518,7 @@ struct AgentRunQuietLedger {
             switch row.kind {
             case .toolCall, .toolResult:
                 guard AgentTranscriptToolNormalizer.normalizedToolName(row.toolName) == MCPWindowToolName.selfNoop,
-                      let invocationID = row.toolInvocationID, invocationID == accepted,
+                      let invocationID = row.toolInvocationID, invocationID == canonical,
                       row.toolIsError != true else { return false }
                 executions.insert(invocationID)
                 if row.kind == .toolResult, row.toolResultJSON != nil { sawResult = true }
