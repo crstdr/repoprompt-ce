@@ -86,6 +86,41 @@ final class AgentSelfMCPToolServiceTests: XCTestCase {
         let stale = try await service.configureWake(args: ["keep_alive_enabled": .bool(false)], settings: settings)
         XCTAssertEqual(stale, off)
         XCTAssertTrue(session.oversight.periodicIdleWakeEnabled)
+        #if DEBUG
+            fixture.origin = .init(endpoint: endpoint, runID: runID, runAttemptID: attempt.attemptID)
+            let authority = DomainAgentSessionLinkAuthority(identity: .init(
+                runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date()
+            ))
+            let target = DomainAgentSessionLinkEndpointIdentity(
+                windowID: endpoint.windowID, workspaceID: endpoint.workspaceID, tabID: UUID(), sessionID: UUID(),
+                persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
+            )
+            guard case let .reserved(reservation, _) = await authority.reserveLink(
+                observer: endpoint, target: target, capabilities: DomainAgentSessionLinkCapability.managed
+            ), case let .activated(activated) = await authority.activateLink(
+                reservation: reservation,
+                initialSnapshot: .init(
+                    sessionID: target.sessionID, displayName: "Target", providerDisplayName: "Fake", status: .idle,
+                    board: .empty, idleForSend: true, pendingInteractionKind: nil,
+                    latestVisibleAssistantPreview: nil, visibleRowCount: 0, lastActivityAt: Date()
+                ),
+                sourcePublicationSequence: 1
+            ) else { return XCTFail("Expected one live outbound grant") }
+            var revokingService = service
+            var reachedBoundary = false
+            revokingService.testBeforeWakeMutation = {
+                reachedBoundary = true
+                _ = await authority.revoke(linkID: activated.grant.id, generation: activated.grant.generation, reason: .userRequested)
+            }
+            let oldAutoWake = session.oversight.autoWakeOnUpdates
+            let revoked = try await revokingService.configureWake(args: [
+                "auto_wake_on_updates": .bool(!oldAutoWake), "keep_alive_enabled": .bool(false)
+            ], settings: settings, authority: authority)
+            XCTAssertTrue(reachedBoundary)
+            XCTAssertEqual(revoked, off)
+            XCTAssertEqual(session.oversight.autoWakeOnUpdates, oldAutoWake)
+            XCTAssertTrue(session.oversight.periodicIdleWakeEnabled)
+        #endif
     }
 
     func testRenamedToolDispatchesContextToCallingSession() async throws {

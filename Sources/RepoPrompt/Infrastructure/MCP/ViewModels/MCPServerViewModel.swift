@@ -1061,7 +1061,7 @@ final class MCPServerViewModel: ObservableObject {
                     endpoint: endpoint, origin: origin, note: note, idempotencyKey: key
                 )
             },
-            resolveWakeRoute: { [self] metadata, origin in
+            resolveWakeRoute: { metadata, origin in
                 let endpoint = origin.endpoint
                 guard !routeResources.isClosing, let connectionID = metadata.connectionID,
                       let token = await ServerNetworkManager.shared.authoritativeRunCatalogRouteToken(

@@ -13,15 +13,33 @@ package final class DomainAgentSessionLinkRevocationFence: @unchecked Sendable {
         lock.withLock { live = false }
     }
 
-    package var isLive: Bool {
-        lock.withLock { live }
-    }
-
     fileprivate func withLiveLink<T>(_ body: () throws -> T) throws -> T {
         try lock.withLock {
             guard live else { throw DomainAgentSessionLinkError.linkRevoked }
             return try body()
         }
+    }
+}
+
+/// A request-local sample of exact outbound grants. The caller must supply only a bounded,
+/// synchronous local mutation, with no publication, persistence, or call back into authority.
+package struct DomainAgentSessionLinkOutboundCommit {
+    let records: [(DomainAgentSessionLinkGrant, DomainAgentSessionLinkRevocationFence)]
+    let scopeConsent: DomainDelegationScopeLinkConsent?
+    let now: @Sendable () -> Date
+
+    package func withLiveGrant<T>(_ mutate: () -> T) -> T? {
+        for (grant, fence) in records {
+            let result = try? fence.withLiveLink {
+                guard let scopeID = grant.sourceScopeID else { return mutate() }
+                return scopeConsent?.withPermittedLink(
+                    scopeID: scopeID, observer: grant.observer.sessionID,
+                    target: grant.target.sessionID, at: now(), mutate
+                )
+            }
+            if let result { return result }
+        }
+        return nil
     }
 }
 

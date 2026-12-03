@@ -624,9 +624,20 @@ extension AgentModeViewModel {
         autoWake: Bool? = nil, routine: (enabled: Bool, seconds: Int)? = nil,
         keepAlive: Bool? = nil, keepAliveSeconds: Int? = nil
     ) -> [String: Value]? {
-        let runtime = linkExecutionRuntime
-        guard runtime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint,
+        guard linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint,
               let session = sessions[endpoint.tabID], session.hasLoadedPersistedState else { return nil }
+        let changed = Self.writeWakeSettings(
+            session, autoWake: autoWake, routine: routine, keepAlive: keepAlive, keepAliveSeconds: keepAliveSeconds
+        )
+        publishWakeSettings(changed, for: endpoint, session: session)
+        return changed
+    }
+
+    /// Assigns only durable fields. No callback or persistence may run under the grant fence.
+    static func writeWakeSettings(
+        _ session: TabSession, autoWake: Bool?, routine: (enabled: Bool, seconds: Int)?,
+        keepAlive: Bool?, keepAliveSeconds: Int?
+    ) -> [String: Value] {
         var changed: [String: Value] = [:]
         if let autoWake, session.oversight.autoWakeOnUpdates != autoWake {
             session.oversight.autoWakeOnUpdates = autoWake
@@ -645,7 +656,12 @@ extension AgentModeViewModel {
             session.oversight.periodicIdleWakeIntervalSeconds = keepAliveSeconds
             changed["keep_alive_interval_seconds"] = .int(keepAliveSeconds)
         }
-        guard !changed.isEmpty else { return changed }
+        return changed
+    }
+
+    func publishWakeSettings(_ changed: [String: Value], for endpoint: DomainAgentSessionLinkEndpointIdentity, session: TabSession) {
+        guard !changed.isEmpty else { return }
+        let runtime = linkExecutionRuntime
         session.isDirty = true
         persistenceRuntime.scheduleSave(for: endpoint.tabID)
         if var entry = ownerValidatedSessionIndex[endpoint.sessionID] {
@@ -664,7 +680,7 @@ extension AgentModeViewModel {
         }
         if changed["auto_wake_on_updates"] != nil {
             // Re-enable clears failure suppression, not the selection/admission fence or queue.
-            if autoWake == true {
+            if session.oversight.autoWakeOnUpdates {
                 runtime.agentSessionLinkClearAutoWakeSuppression(for: endpoint)
             }
             runtime.agentSessionLinkFenceAutoWakeSelectionChange(for: endpoint)
@@ -677,7 +693,6 @@ extension AgentModeViewModel {
         }
         ui.statusPills.update(makeStatusPillsSnapshot())
         session.monitorObservationSignal.send(())
-        return changed
     }
 
     @discardableResult

@@ -31,6 +31,10 @@ struct AgentSelfMCPToolService {
     var resolveWakeRoute: (MCPRequestMetadata, AgentSelfMCPCallOrigin) async -> WakeRoute? = { _, _ in nil }
     var isToolEnabled: () -> Bool = { ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.agentSelf) }
 
+    #if DEBUG
+        var testBeforeWakeMutation: (() async -> Void)?
+    #endif
+
     struct WakeRoute {
         let viewModel: AgentModeViewModel
         let isCurrent: @MainActor () -> Bool
@@ -80,7 +84,8 @@ struct AgentSelfMCPToolService {
     }
 
     func configureWake(
-        args: [String: Value], settings: GlobalSettingsStore? = nil
+        args: [String: Value], settings: GlobalSettingsStore? = nil,
+        authority: DomainAgentSessionLinkAuthority = AgentSessionLinkRuntimeBridge.sharedLinkAuthority
     ) async throws -> Value {
         let denied: Value = .object([
             "result": .string("not_allowed"), "detail": .string("Wake settings are not available to this caller.")
@@ -95,24 +100,39 @@ struct AgentSelfMCPToolService {
         let bridge = AgentSessionLinkRuntimeBridge.shared
         let changesAutoWake = autoWake != nil || routine != nil
         let outbound = changesAutoWake
-            ? await AgentSessionLinkRuntimeBridge.sharedLinkAuthority.outboundGrantLiveness(observerEndpoint: endpoint) : nil
+            ? await authority.outboundGrantCommit(observerEndpoint: endpoint) : nil
         let metadata = await captureRequestMetadata()
         guard let route = await resolveWakeRoute(metadata, origin) else { return denied }
+        #if DEBUG
+            if let testBeforeWakeMutation { await testBeforeWakeMutation() }
+        #endif
         let vm = route.viewModel
         let runtime = vm.linkExecutionRuntime
         guard !Task.isCancelled, !bridge.isFrozenForShutdown, route.isCurrent(),
               let session = origin.matchingSession(endpoint: endpoint, lookup: { runtime.sessions[$0] }, observerEndpoint: {
                   runtime.agentSessionLinkObserverEndpoint(tabID: $0)
               }), session.parentSessionID == nil, session.runState == .running, !session.terminalCommitInProgress,
+              session.hasLoadedPersistedState,
               let command = runtime.admit(endpoint: endpoint), command.writer.session === session, command.isCurrent,
               settings.allowsSelfWakeConfiguration(),
-              ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.selfConfigureWake),
-              !changesAutoWake || bridge.overseerBootstrapState(for: endpoint)?.activation != nil || outbound?() == true,
-              let changed = vm.agentSessionLinkApplyWakeSettings(
-                  for: endpoint, autoWake: autoWake, routine: routine.map {
-                      AgentSessionLinkRoutineWakeInterval.pickerSelection($0, retaining: session.oversight.routineWakeIntervalSeconds)
-                  }, keepAlive: keepAlive, keepAliveSeconds: keepAliveSeconds
-              ) else { return denied }
+              ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.selfConfigureWake)
+        else { return denied }
+        let routineSelection = routine.map {
+            AgentSessionLinkRoutineWakeInterval.pickerSelection($0, retaining: session.oversight.routineWakeIntervalSeconds)
+        }
+        func mutate() -> [String: Value] {
+            AgentModeViewModel.writeWakeSettings(
+                session, autoWake: autoWake, routine: routineSelection, keepAlive: keepAlive, keepAliveSeconds: keepAliveSeconds
+            )
+        }
+        let changed: [String: Value]
+        if changesAutoWake, bridge.overseerBootstrapState(for: endpoint)?.activation == nil {
+            guard let committed = outbound?.withLiveGrant(mutate) else { return denied }
+            changed = committed
+        } else {
+            changed = mutate()
+        }
+        vm.publishWakeSettings(changed, for: endpoint, session: session)
         if changed["auto_wake_on_updates"] != nil {
             await bridge.refreshWakeSettingsProjection(for: endpoint)
         }

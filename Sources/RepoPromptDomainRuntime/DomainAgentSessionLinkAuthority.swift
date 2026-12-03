@@ -861,24 +861,15 @@ package actor DomainAgentSessionLinkAuthority {
         }
     }
 
-    /// Request-local liveness read after the caller returns to its own actor. This confers
-    /// no link capability and cannot recognize a grant created after the sample.
-    package func outboundGrantLiveness(
+    /// Samples only this exact endpoint's outbound records. The sample cannot confer any link
+    /// capability or recognize a replacement grant; mutation must use the original record fence.
+    package func outboundGrantCommit(
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity
-    ) -> @Sendable () -> Bool {
+    ) -> DomainAgentSessionLinkOutboundCommit {
         let records = (outboundLinksByEndpoint[observerEndpoint] ?? []).compactMap { links[$0] }
             .filter { $0.grant.observer == observerEndpoint && hasSourceConsent($0.grant) }
             .map { ($0.grant, $0.revocationFence) }
-        return { [scopeConsent, now] in
-            records.contains { grant, fence in
-                if let scopeID = grant.sourceScopeID,
-                   scopeConsent?.permits(scopeID: scopeID, observer: grant.observer.sessionID, target: grant.target.sessionID, at: now()) != true
-                {
-                    return false
-                }
-                return fence.isLive
-            }
-        }
+        return .init(records: records, scopeConsent: scopeConsent, now: now)
     }
 
     /// Captured at actual catalog ingress only. Consent expiry can change advertisement without
