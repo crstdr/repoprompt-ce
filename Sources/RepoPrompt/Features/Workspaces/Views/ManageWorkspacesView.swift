@@ -80,10 +80,12 @@ struct ManageWorkspacesView: View {
                                 panel.canChooseFiles = false
                                 panel.allowsMultipleSelection = false
                                 if panel.runModal() == .OK, let chosenURL = panel.urls.first {
-                                    do {
-                                        try workspaceManager.updateGlobalStoragePath(chosenURL)
-                                    } catch {
-                                        print("Failed to update global storage location: \(error)")
+                                    Task { @MainActor in
+                                        do {
+                                            try await workspaceManager.updateGlobalStoragePath(chosenURL)
+                                        } catch {
+                                            print("Failed to update global storage location: \(error)")
+                                        }
                                     }
                                 }
                             } label: {
@@ -94,10 +96,12 @@ struct ManageWorkspacesView: View {
 
                             if workspaceManager.globalCustomStorageURL != nil {
                                 Button {
-                                    do {
-                                        try workspaceManager.resetGlobalStorageToDefault()
-                                    } catch {
-                                        print("Failed to reset global storage: \(error)")
+                                    Task { @MainActor in
+                                        do {
+                                            try await workspaceManager.resetGlobalStorageToDefault()
+                                        } catch {
+                                            print("Failed to reset global storage: \(error)")
+                                        }
                                     }
                                 } label: {
                                     Text("Reset to Default")
