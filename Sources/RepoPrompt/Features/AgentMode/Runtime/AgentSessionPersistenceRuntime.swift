@@ -495,7 +495,7 @@ final class AgentSessionPersistenceRuntime {
                 token: saveToken,
                 storageIsCurrent: { [self] in
                     guard let current = await composition?.readWorkspace(withID: workspace.id),
-                          current.id == workspace.id, admissionFailure() == nil,
+                          current.id == workspace.id, current.hasQualifiedSidecarLocation, admissionFailure() == nil,
                           isSaveCommitTokenCurrent(saveToken, requireWorkspaceMatch: composition?.canonicalStorage == nil, creationHandle: effectiveCreationSave?.handle)
                     else { return false }
                     return WorkspaceSessionSidecarMigration.workspaceDirectory(

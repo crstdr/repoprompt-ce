@@ -18504,61 +18504,9 @@ class WorkspaceManagerViewModel: ObservableObject {
 
     // MARK: - Reset to Default
 
-    func resetGlobalStorageToDefault(migrate: Bool = true) throws {
-        guard let currentGlobal = globalCustomStorageURL else {
-            print("Already using default storage.")
-            return
-        }
-
-        try requireLegacyGlobalStorageRelocation()
-        try AppProfileLocations.current.validateMetadataFile(currentGlobal)
-        try AppProfileLocations.current.validateMetadataFile(defaultWorkspaceRoot())
-        for ws in workspaces {
-            let oldFolder = currentGlobal.appendingPathComponent(directoryName(for: ws))
-            let newFolder = defaultWorkspaceRoot().appendingPathComponent(directoryName(for: ws))
-
-            if !FileManager.default.fileExists(atPath: newFolder.path) {
-                try FileManager.default.createDirectory(
-                    at: newFolder,
-                    withIntermediateDirectories: true,
-                    attributes: nil
-                )
-            }
-
-            if FileManager.default.fileExists(atPath: oldFolder.path) {
-                if migrate {
-                    try moveFolderContents(from: oldFolder, to: newFolder)
-                }
-                try? FileManager.default.removeItem(at: oldFolder)
-            }
-
-            if let idx = workspaces.firstIndex(where: { $0.id == ws.id }) {
-                workspaces[idx].customStoragePath = nil
-            }
-        }
-        globalCustomStorageURL = nil
-
-        // Schedule async index save
-        Task {
-            await rebuildAndSaveIndexAsync()
-        }
-    }
-
-    private func moveFolderContents(from oldFolder: URL, to newFolder: URL) throws {
-        try AppProfileLocations.current.validateMetadataFile(oldFolder)
-        try AppProfileLocations.current.validateMetadataFile(newFolder)
-        let fm = FileManager.default
-        let items = try fm.contentsOfDirectory(atPath: oldFolder.path)
-        for item in items {
-            let srcURL = oldFolder.appendingPathComponent(item)
-            let dstURL = newFolder.appendingPathComponent(item)
-            try AppProfileLocations.current.validateMetadataFile(srcURL)
-            try AppProfileLocations.current.validateMetadataFile(dstURL)
-            if fm.fileExists(atPath: dstURL.path) {
-                try fm.removeItem(at: dstURL)
-            }
-            try fm.moveItem(at: srcURL, to: dstURL)
-        }
+    func resetGlobalStorageToDefault() throws {
+        guard globalCustomStorageURL != nil else { return }
+        try relocateGlobalStorage(to: nil)
     }
 
     // MARK: - Folder Management
@@ -18569,10 +18517,13 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
     }
 
-    private func requireLegacyGlobalStorageRelocation() throws {
-        guard domainWorkspaceAuthorityClient == nil
+    var supportsGlobalStorageRelocation: Bool {
+        domainWorkspaceAuthorityClient == nil
             || (hasAcceptedDomainCatalogForRestoration && domainWorkspaceFileURLsByID.isEmpty && !workspaces.contains(where: { !$0.isEphemeral }))
-        else {
+    }
+
+    private func requireLegacyGlobalStorageRelocation() throws {
+        guard supportsGlobalStorageRelocation else {
             throw CocoaError(.featureUnsupported, userInfo: [
                 NSLocalizedDescriptionKey: "Moving registered workspaces to a different storage directory is not supported."
             ])
@@ -18580,26 +18531,52 @@ class WorkspaceManagerViewModel: ObservableObject {
     }
 
     func updateGlobalStoragePath(_ selectedURL: URL) throws {
-        try requireLegacyGlobalStorageRelocation()
         let locations = AppProfileLocations.current
         let newURL = locations.identity.buildFlavor == .debug
             ? try locations.customWorkspaceRoot(selectedDirectory: selectedURL) : selectedURL
-        let oldBase = currentBaseRoot
+        try relocateGlobalStorage(to: newURL)
+    }
+
+    private func relocateGlobalStorage(to customRoot: URL?) throws {
+        try requireLegacyGlobalStorageRelocation()
+        let locations = AppProfileLocations.current
+        let oldBase = currentBaseRoot.standardizedFileURL
+        let newURL = (customRoot ?? defaultWorkspaceRoot()).standardizedFileURL
         try locations.validateMetadataFile(oldBase)
         try locations.validateMetadataFile(newURL)
         try domainWorkspaceAuthorityClient?.admitStorageRoot(newURL)
-        try FileManager.default.createDirectory(at: newURL, withIntermediateDirectories: true)
-        for ws in workspaces {
-            let oldFolder = oldBase.appendingPathComponent(directoryName(for: ws))
+        let fm = FileManager.default
+        var moves: [(index: Int, source: URL, destination: URL)] = []
+        var sources = Set<String>(), destinations = Set<String>()
+        // A global root change does not move independently configured per-workspace stores.
+        for (index, ws) in workspaces.enumerated() where !ws.isEphemeral && ws.customStoragePath == nil {
+            guard let oldFolder = qualifiedSidecarDirectory(for: ws) else {
+                throw CocoaError(.fileReadNoSuchFile)
+            }
+            guard oldFolder.deletingLastPathComponent().standardizedFileURL.path == oldBase.path else {
+                throw CocoaError(.fileWriteNoPermission)
+            }
             let newFolder = newURL.appendingPathComponent(directoryName(for: ws))
+            guard oldFolder.path != newFolder.path else { continue }
             try locations.validateMetadataFile(oldFolder)
             try locations.validateMetadataFile(newFolder)
-            if FileManager.default.fileExists(atPath: oldFolder.path) {
-                try FileManager.default.moveItem(at: oldFolder, to: newFolder)
+            guard sources.insert(oldFolder.path).inserted,
+                  destinations.insert(newFolder.path).inserted,
+                  !fm.fileExists(atPath: newFolder.path)
+            else { throw CocoaError(.fileWriteFileExists) }
+            if fm.fileExists(atPath: oldFolder.path) {
+                moves.append((index, oldFolder, newFolder))
             }
         }
-
-        globalCustomStorageURL = newURL
+        try fm.createDirectory(at: newURL, withIntermediateDirectories: true)
+        for move in moves {
+            try fm.moveItem(at: move.source, to: move.destination)
+            // activeWorkspace reads from the same array by ID; replacing the model updates both.
+            workspaces[move.index] = workspaces[move.index].withRegisteredDocumentURL(
+                move.destination.appendingPathComponent("workspace.json")
+            )
+        }
+        globalCustomStorageURL = customRoot
 
         // Schedule async index save
         Task {

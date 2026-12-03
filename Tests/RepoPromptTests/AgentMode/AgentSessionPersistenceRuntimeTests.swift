@@ -578,7 +578,8 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
     }
 
     func testHeldRequiredSaveDoesNotAcknowledgeMovedStorageOrReboundIncarnation() async throws {
-        for rebind in [false, true] {
+        enum Change: CaseIterable { case moved, rebound, conflictingCustomPath }
+        for change in Change.allCases {
             let f = try Fixture()
             defer { f.cleanUp() }
             f.scope.persistence.composition?.canonicalStorage = .init(workspaceID: f.placement.workspace.id) { _ in f.placement.workspace }
@@ -594,10 +595,17 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
             }
             let work = Task { await f.scope.persistence.flushSaveRequired(for: f.session.tabID, workspaceID: f.placement.workspace.id) }
             await fulfillment(of: [entered], timeout: 5)
-            if rebind {
+            switch change {
+            case .rebound:
                 try f.session.installPersistentSessionBinding(.init(tabID: f.session.tabID, sessionID: XCTUnwrap(f.session.activeAgentSessionID), workspaceID: f.placement.workspace.id))
-            } else {
+            case .moved:
                 f.placement.workspace.customStoragePath = f.root.appendingPathComponent("moved")
+            case .conflictingCustomPath:
+                let oldDirectory = try XCTUnwrap(savedURL).deletingLastPathComponent().deletingLastPathComponent()
+                f.placement.workspace.customStoragePath = oldDirectory
+                f.placement.workspace = f.placement.workspace.withRegisteredDocumentURL(
+                    f.root.appendingPathComponent("moved/workspace.json")
+                )
             }
             release?.resume()
             guard case .failure = await work.value else { return XCTFail("A stale disk write is not a required-save receipt") }

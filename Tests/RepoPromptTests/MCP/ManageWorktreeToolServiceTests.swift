@@ -1212,6 +1212,34 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
             }
         }
 
+        func testRepositoryReadsDoNotRequireWorkspaceSidecarStorage() async throws {
+            try await withElectionFixture { fixture in
+                let manager = fixture.driver.manager
+                let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == manager.activeWorkspaceID })
+                let original = manager.workspaces[index]
+                defer { manager.workspaces[index] = original }
+                var unavailable = original.withRegisteredDocumentURL(nil)
+                unavailable.customStoragePath = fixture.repos.sandbox.appendingPathComponent("conflicting-storage")
+                manager.workspaces[index] = unavailable
+                XCTAssertNil(manager.qualifiedSidecarDirectory(for: unavailable))
+
+                let status = try await fixture.git(["op": .string("status")])
+                XCTAssertEqual(Self.statusBranch(status), RepoMarker.alpha.branch)
+                let log = try await fixture.git(["op": .string("log")])
+                XCTAssertTrue(Self.json(log).contains(RepoMarker.alpha.subject), Self.json(log))
+                let show = try await fixture.git(["op": .string("show"), "ref": .string("HEAD")])
+                XCTAssertTrue(Self.json(show).contains(RepoMarker.alpha.subject), Self.json(show))
+                _ = try await fixture.git(["op": .string("diff"), "compare": .string("uncommitted")])
+
+                do {
+                    _ = try await fixture.git(["op": .string("diff"), "artifacts": .bool(true)])
+                    XCTFail("Publishing Git artifacts still requires qualified storage")
+                } catch {
+                    XCTAssertTrue(Self.errorText(error).contains("Workspace storage is unavailable"), Self.errorText(error))
+                }
+            }
+        }
+
         func testElectionLeavesExplicitDuplicateRootNameOnFirstVisibleMatch() async throws {
             // Declared [one/dup, two/dup, C] installed [two/dup, C, one/dup]. An explicit name keeps the
             // resolver's existing first-visible-root match; only the default uses declared order. Changing

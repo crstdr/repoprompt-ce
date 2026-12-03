@@ -90,6 +90,7 @@ struct ManageWorkspacesView: View {
                                 Text("Set Storage Location")
                             }
                             .buttonStyle(CustomButtonStyle())
+                            .disabled(!workspaceManager.supportsGlobalStorageRelocation)
 
                             if workspaceManager.globalCustomStorageURL != nil {
                                 Button {
@@ -102,6 +103,12 @@ struct ManageWorkspacesView: View {
                                     Text("Reset to Default")
                                 }
                                 .buttonStyle(CustomButtonStyle())
+                                .disabled(!workspaceManager.supportsGlobalStorageRelocation)
+                            }
+                            if !workspaceManager.supportsGlobalStorageRelocation {
+                                Text("Moving storage isn’t available while registered workspaces exist.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                             }
                         }
                     }

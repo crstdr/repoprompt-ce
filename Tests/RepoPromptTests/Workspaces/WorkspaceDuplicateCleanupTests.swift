@@ -48,6 +48,32 @@ import XCTest
             try await super.tearDown()
         }
 
+        func testLegacyGlobalStorageMoveUpdatesRenamedWorkspaceWitnessAndSidecarDestination() async throws {
+            let original = WorkspaceModel(name: "Before relocation", repoPaths: [])
+            try writeWorkspace(original)
+            try writeLegacyIndex([original])
+            let manager = makeManager(windowID: -786)
+            await manager.awaitInitialized()
+            XCTAssertTrue(manager.supportsGlobalStorageRelocation)
+            let oldDocument = workspaceFileURL(for: original)
+            let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == original.id })
+            var renamed = manager.workspaces[index].withRegisteredDocumentURL(oldDocument)
+            renamed.name = "After relocation"
+            try JSONEncoder().encode(renamed).write(to: oldDocument)
+            manager.workspaces[index] = renamed
+            manager.activeWorkspace = renamed
+
+            try manager.updateGlobalStoragePath(storageRoot.appendingPathComponent("relocated", isDirectory: true))
+            let newRoot = try XCTUnwrap(manager.globalCustomStorageURL)
+            let relocated = try XCTUnwrap(manager.activeWorkspace)
+            let destination = newRoot.appendingPathComponent(manager.directoryName(for: renamed), isDirectory: true)
+            XCTAssertEqual(relocated.registeredDocumentURL?.path, destination.appendingPathComponent("workspace.json").path)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: destination.appendingPathComponent("workspace.json").path))
+            let payloadURL = try await AgentSessionDataService.shared.saveAgentSession(AgentSession(workspaceID: original.id), for: relocated)
+            XCTAssertEqual(payloadURL.deletingLastPathComponent().deletingLastPathComponent().path, destination.path)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: oldDocument.deletingLastPathComponent().path))
+        }
+
         func testAuthoritativeRetirementSurvivesReloadPreservesSidecarsAndUnhideRestoresDetection() async throws {
             let mergedPromptID = UUID()
             let duplicateTabID = UUID()
@@ -163,6 +189,15 @@ import XCTest
             let initialProjectionSequence = await (runtime.workspaceStore.snapshot()).publicationSequence
             let projectedInitial = await presentationBridge.waitUntilProjected(through: initialProjectionSequence)
             XCTAssertTrue(projectedInitial)
+
+            XCTAssertFalse(manager.supportsGlobalStorageRelocation)
+            XCTAssertThrowsError(try manager.updateGlobalStoragePath(storageRoot.appendingPathComponent("unadmitted-relocation"))) { error in
+                XCTAssertEqual((error as? CocoaError)?.code, .featureUnsupported)
+            }
+            XCTAssertThrowsError(try manager.resetGlobalStorageToDefault()) { error in
+                XCTAssertEqual((error as? CocoaError)?.code, .featureUnsupported)
+            }
+            XCTAssertTrue(FileManager.default.fileExists(atPath: workspaceFileURL(for: canonical).path))
 
             let canonicalIndex = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == canonical.id })
             let projectedCanonical = manager.workspaces[canonicalIndex]

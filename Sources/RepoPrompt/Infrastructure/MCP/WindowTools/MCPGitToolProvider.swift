@@ -512,10 +512,15 @@ final class MCPGitToolProvider {
         guard let workspace = routedWorkspace else {
             throw MCPError.invalidParams("No active workspace in this window. Use manage_workspaces action='list' to see available workspaces, then action='switch' to load one.")
         }
-        guard let workspaceDirectory = workspaceManager.qualifiedSidecarDirectory(for: workspace) else {
-            throw MCPError.invalidParams("Workspace storage is unavailable for the Git tool.")
+        let capturedSidecarDirectory = workspaceManager.qualifiedSidecarDirectory(for: workspace)
+        @Sendable func requireSidecarDirectory() throws -> URL {
+            guard let capturedSidecarDirectory else {
+                throw MCPError.invalidParams("Workspace storage is unavailable for Git snapshots.")
+            }
+            return capturedSidecarDirectory
         }
         @MainActor func requireCurrentWorkspaceDirectory(artifactsWritten: Bool = false) throws {
+            let workspaceDirectory = try requireSidecarDirectory()
             guard workspaceManager.qualifiedSidecarDirectory(for: workspace) == workspaceDirectory else {
                 let detail = artifactsWritten
                     ? "Git artifacts were written to the original storage, but the workspace location changed before they could be advertised."
@@ -878,6 +883,7 @@ final class MCPGitToolProvider {
         typealias SnapshotRef = GitDiffSnapshotStore.GitDiffSnapshotRef
 
         func resolveCurrentSnapshotRef(for repo: GitRepoDescriptor) throws -> SnapshotRef {
+            let workspaceDirectory = try requireSidecarDirectory()
             if let currentID = store.readCurrentSnapshotID(workspaceDirectory: workspaceDirectory, repoKey: repo.repoKey, fallbackToLegacy: false) {
                 return SnapshotRef(repoKey: repo.repoKey, snapshotID: currentID)
             }
@@ -889,6 +895,7 @@ final class MCPGitToolProvider {
             snapshotDirRaw: String?,
             preferredRepo: GitRepoDescriptor?
         ) throws -> SnapshotRef {
+            let workspaceDirectory = try requireSidecarDirectory()
             if let snapshotDirRaw, !snapshotDirRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 let trimmed = snapshotDirRaw.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard trimmed.hasPrefix("repos/") else {
@@ -987,6 +994,7 @@ final class MCPGitToolProvider {
             }
 
             if lowered == "last" {
+                let workspaceDirectory = try requireSidecarDirectory()
                 // Try repo-scoped CURRENT only
                 guard let currentID = store.readCurrentSnapshotID(workspaceDirectory: workspaceDirectory, repoKey: repo.repoKey, fallbackToLegacy: false) else {
                     throw MCPError.invalidParams("No CURRENT snapshot available for compare: \"last\" in repo: \(repo.displayName)")
@@ -1000,11 +1008,14 @@ final class MCPGitToolProvider {
 
             // Try to resolve as snapshot ID (repo-scoped only)
             if let normalized = GitDiffSnapshotStore.normalizeSnapshotID(rawInput) {
-                if let manifest = try? store.readManifest(workspaceDirectory: workspaceDirectory, repoKey: repo.repoKey, snapshotID: normalized) {
+                if let capturedSidecarDirectory,
+                   let manifest = try? store.readManifest(workspaceDirectory: capturedSidecarDirectory, repoKey: repo.repoKey, snapshotID: normalized)
+                {
                     let spec = GitDiffCompareSpec.uncommitted(base: manifest.fingerprint.headSHA)
                     return (spec, spec.displayString, rawInput)
                 }
                 if looksLikeSnapshotID(normalized) {
+                    _ = try requireSidecarDirectory()
                     throw MCPError.invalidParams("Snapshot not found for compare: \(rawInput) in repo: \(repo.displayName)")
                 }
             }
@@ -1225,6 +1236,7 @@ final class MCPGitToolProvider {
 
             // If artifacts requested, use the publisher
             if artifacts {
+                let workspaceDirectory = try requireSidecarDirectory()
                 let modeRaw = args["mode"]?.stringValue?.lowercased() ?? "standard"
                 guard let mode = GitDiffPublishMode(rawValue: modeRaw) else {
                     throw MCPError.invalidParams("Invalid mode: \(modeRaw)")
