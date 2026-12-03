@@ -392,6 +392,19 @@ final class AppDeepLinkRouter {
                 $0.agentModeViewModel.agentSessionLinkCandidates(forSessionIDs: [sessionID], includeLocation: false)[sessionID] ?? []
             }
         }
+        func hasUniqueOpenCarrier(tabID: UUID) -> Bool {
+            var carriers = 0
+            func matches(_ tab: ComposeTabState) -> Bool {
+                tab.id == tabID || tab.activeAgentSessionID == sessionID
+            }
+            for scene in windowStatesManager.allWindows where !scene.isClosing && scene.workspaceManager.activeWorkspaceID == id {
+                guard let workspace = scene.workspaceManager.activeWorkspace, !workspace.composeTabsDecodeWasLossy else { return false }
+                carriers += workspace.composeTabs.count(where: matches)
+                carriers += workspace.stashedTabs.count { matches($0.tab) }
+                if carriers > 1 { return false }
+            }
+            return carriers == 1
+        }
         func focus(_ window: WindowState, tabID: UUID) {
             guard showing(window), window.promptManager.activeComposeTabID == tabID,
                   window.agentModeViewModel.sessions[tabID]?.activeAgentSessionID == sessionID else { return }
@@ -410,7 +423,10 @@ final class AppDeepLinkRouter {
         func navigateExact(_ window: WindowState, tabID: UUID) async {
             guard await window.navigateAgentDeepLinkTab(
                 tabID, sessionID: sessionID, workspaceID: id, workspaceLink: true,
-                lookupIsCurrent: { showing(window) && window.agentModeViewModel.preparedSessionRuntimes?.hasPreparedRuntime(sessionID) != true }
+                lookupIsCurrent: {
+                    showing(window) && hasUniqueOpenCarrier(tabID: tabID)
+                        && window.agentModeViewModel.preparedSessionRuntimes?.hasPreparedRuntime(sessionID) != true
+                }
             ) == .routed else { return }
             let final = live(sessionID)
             guard final.count == 1, final.first?.windowID == window.windowID, final.first?.tabID == tabID,
@@ -423,21 +439,15 @@ final class AppDeepLinkRouter {
             guard !matches.isEmpty else { return false }
             guard matches.count == 1, let match = matches.first,
                   let window = windowStatesManager.allWindows.first(where: { $0.windowID == match.windowID }) else { return true }
-            guard showing(window), !match.isDeletionInProgress, !match.bindingTransitionInProgress else { return true }
-            var carriers = 0
-            for scene in windowStatesManager.allWindows where !scene.isClosing && scene.workspaceManager.activeWorkspaceID == id {
-                carriers += scene.workspaceManager.agentSessionLifecycleTabs(workspaceID: id, sessionID: sessionID).count
-                carriers += scene.workspaceManager.activeWorkspace?.stashedTabs.count { $0.tab.activeAgentSessionID == sessionID } ?? 0
-                if carriers > 1 { return true }
-            }
-            guard carriers == 1 else { return true }
+            guard showing(window), !match.isDeletionInProgress, !match.bindingTransitionInProgress,
+                  hasUniqueOpenCarrier(tabID: match.tabID) else { return true }
             if !match.eligibilityInput.hasLoadedPersistedState {
                 // A restored but unhydrated tab is already the exact carrier; do not redirect it.
                 await navigateExact(window, tabID: match.tabID)
                 return true
             }
             await Self.routeLoadedAgentSession(sessionID: sessionID, resolve: live, isAvailable: {
-                $0.windowID == window.windowID && $0.workspaceID == id && showing(window)
+                $0.windowID == window.windowID && $0.workspaceID == id && showing(window) && hasUniqueOpenCarrier(tabID: match.tabID)
             }, prepareNavigation: { target in
                 if window.promptManager.activeComposeTabID != target.tabID {
                     await window.promptManager.switchComposeTab(target.tabID)

@@ -579,6 +579,79 @@ import XCTest
             }
         }
 
+        func testTablessSessionRefusesAmbiguousStashesAcrossWindows() async throws {
+            try await assertTablessSessionRefusesAmbiguousStashes(secondWindowArrivesDuringHydration: false)
+        }
+
+        func testTablessSessionRefusesASecondStashAppearingDuringHydration() async throws {
+            try await assertTablessSessionRefusesAmbiguousStashes(secondWindowArrivesDuringHydration: true)
+        }
+
+        private func assertTablessSessionRefusesAmbiguousStashes(secondWindowArrivesDuringHydration: Bool) async throws {
+            let original = Fixture.model(id: Fixture.defaultID, name: "Default", isSystem: true)
+            var workspace = Fixture.model(id: Fixture.requestedID, name: "Saved workspace")
+            let selected = ComposeTabState(name: "Selected")
+            let sessionID = UUID()
+            let tab = ComposeTabState(name: "Stashed", activeAgentSessionID: sessionID)
+            let stash = StashedTab(tab: tab)
+            workspace.composeTabs = [selected]
+            workspace.activeComposeTabID = selected.id
+            workspace.stashedTabs = [stash]
+            try await Fixture.run(seeds: [original, workspace]) { f in
+                let first = f.makeWindow()
+                let second = f.makeWindow()
+                let registry = WindowStatesManager.makeForTesting(
+                    windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent("ambiguous-session-link-\(UUID()).json")
+                )
+                for window in [first, second] {
+                    await window.workspaceManager.awaitInitialized()
+                    await window.workspaceManager.awaitInitialWorkspaceActivationCompletion()
+                    _ = try await f.awaitCaughtUpWithCatalogBaseline(window)
+                    let switched = await window.workspaceManager.requestWorkspaceSwitch(to: workspace, silent: true)
+                    XCTAssertTrue(switched.didSwitch)
+                    XCTAssertNil(window.agentModeViewModel.sessions[tab.id])
+                    window.windowStatesManager = registry
+                    if window === first || !secondWindowArrivesDuringHydration { registry.registerWindowState(window) }
+                }
+                defer {
+                    if registry.allWindows.contains(where: { $0 === second }) { registry.unregisterWindowState(second) }
+                    registry.unregisterWindowState(first)
+                }
+                registry.loadWindowRestoreSessionIfNeeded()
+                let active = try XCTUnwrap(first.workspaceManager.activeWorkspace)
+                let session = AgentSession(id: sessionID, workspaceID: active.id, composeTabID: tab.id, name: "Saved", agentKind: AgentProviderKind.claudeCode.rawValue)
+                _ = try await AgentSessionDataService.shared.saveAgentSession(session, for: active)
+                let router = AppDeepLinkRouter(windowStatesManager: registry, workspaceStore: f.runtime.workspaceStore)
+                let url = try XCTUnwrap(URL(string: "repoprompt-ce://agent/session?workspace_id=\(workspace.id)&session_id=\(sessionID)&window_id=\(first.windowID)"))
+
+                if secondWindowArrivesDuringHydration {
+                    await AgentSessionDataService.shared.test_setAfterHydrationPrepareHook { id in
+                        if id == sessionID { await MainActor.run { registry.registerWindowState(second) } }
+                    }
+                    await router.route(url: url)
+                    await AgentSessionDataService.shared.test_setAfterHydrationPrepareHook(nil)
+                    XCTAssertTrue(registry.allWindows.contains { $0 === second }, "The competing carrier arrived during hydration")
+                } else {
+                    await router.route(url: url)
+                    XCTAssertNil(first.agentModeViewModel.sessions[tab.id], "Ambiguity must stop hydration")
+                }
+                XCTAssertNil(second.agentModeViewModel.sessions[tab.id])
+                for window in [first, second] {
+                    XCTAssertEqual(window.promptManager.activeComposeTabID, selected.id)
+                    XCTAssertEqual(window.workspaceManager.activeWorkspace?.stashedTabs.map(\.id), [stash.id])
+                    XCTAssertFalse(window.workspaceManager.activeWorkspace?.composeTabs.contains { $0.id == tab.id } ?? true)
+                    await window.workspaceManager.awaitOwnSavesForWindowClose()
+                }
+                let snapshot = await f.runtime.workspaceStore.canonicalWorkspaceSnapshot(active.id)
+                let document = try XCTUnwrap(snapshot?.document)
+                let persisted = try WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(
+                    documentBytes: document.documentBytes, fileURL: document.fileURL, preserveUnreadableDocument: false
+                )
+                XCTAssertEqual(persisted.stashedTabs.map(\.id), [stash.id])
+                XCTAssertFalse(persisted.composeTabs.contains { $0.id == tab.id })
+            }
+        }
+
         func testWorkspaceLinkRefusesPreparedOwnerAppearingDuringHydration() async throws {
             final class Registry: PreparedAgentSessionRuntimeRegistry {
                 var preparedID: UUID?
