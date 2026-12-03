@@ -6636,7 +6636,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         providerLaunchInput: AgentProviderLaunchInput? = nil,
         startupRouting: StartupRouting? = nil
     ) async {
-        guard session.operationAdmissionFailureMessage == nil else { return }
+        guard session.ordinaryDispatchFailureMessage == nil else { return }
         let managedSessionFence = CodexManagedSessionFence.shared
         let sessionInstallationToken = managedSessionFence.capturePublicationToken()
         guard session.selectedAgent == .codexExec,

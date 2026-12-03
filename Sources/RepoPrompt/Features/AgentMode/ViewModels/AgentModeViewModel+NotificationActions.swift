@@ -15,13 +15,13 @@ extension AgentModeViewModel: AgentNotificationActionTarget {
     }
 
     func notificationSubmitApproval(tabID: UUID, requestID: UUID, decision: AgentApprovalDecision) -> Bool {
-        guard let session = sessions[tabID], let sessionID = session.activeAgentSessionID,
+        guard let session = sessions[tabID], session.purpose == nil, let sessionID = session.activeAgentSessionID,
               let command = try? runtimeCommand(sessionID: sessionID), command.writer.session === session else { return false }
         return interactionRuntime.submitApprovalDecision(command: command, requestID: requestID, decision: decision)
     }
 
     func notificationDeclinePermissions(tabID: UUID, requestID: UUID) -> Bool {
-        guard let session = sessions[tabID],
+        guard let session = sessions[tabID], session.purpose == nil,
               let request = session.pendingPermissionsRequest,
               request.id == requestID
         else {
@@ -37,7 +37,7 @@ extension AgentModeViewModel: AgentNotificationActionTarget {
         interactionID: UUID,
         draftsByQuestionID: [String: AgentAskUserDraft]
     ) throws -> Bool {
-        guard let session = sessions[tabID], session.pendingAskUser?.interaction.id == interactionID else {
+        guard let session = sessions[tabID], session.purpose == nil, session.pendingAskUser?.interaction.id == interactionID else {
             return false
         }
         guard let sessionID = session.activeAgentSessionID,
@@ -46,7 +46,7 @@ extension AgentModeViewModel: AgentNotificationActionTarget {
     }
 
     func notificationSkipAskUser(tabID: UUID, interactionID: UUID) -> Bool {
-        guard let session = sessions[tabID], session.pendingAskUser?.interaction.id == interactionID else {
+        guard let session = sessions[tabID], session.purpose == nil, session.pendingAskUser?.interaction.id == interactionID else {
             return false
         }
         guard let sessionID = session.activeAgentSessionID,
@@ -55,7 +55,7 @@ extension AgentModeViewModel: AgentNotificationActionTarget {
     }
 
     func notificationSubmitUserInput(tabID: UUID, requestID: UUID, answers: [String: [String]]) -> Bool {
-        guard let session = sessions[tabID],
+        guard let session = sessions[tabID], session.purpose == nil,
               let request = session.pendingUserInputRequest,
               request.id == requestID
         else {

@@ -68,6 +68,7 @@ enum AgentNotificationActionResolver {
     ) -> AgentNotificationActionOutcome {
         guard let session = target.notificationSession(tabID: request.tabID) else { return .stale }
         guard session.activeAgentSessionID == request.sessionID else { return .stale }
+        guard session.purpose == nil else { return .ineligible }
         let isMCPControlled = target.notificationSessionIsMCPControlled(tabID: request.tabID)
 
         switch request.notificationKind {

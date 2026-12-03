@@ -5272,6 +5272,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         session.hasLoadedPersistedState = true
         session.lastActivityAt = Date()
         session.lastUserMessageAt = nil
+        session.purpose = nil
         session.parentSessionID = nil
         session.createdByOverseerSessionID = nil
         session.ownedSubagentOf = nil
@@ -7499,6 +7500,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     private func prepareSessionForRouteActivation(_ session: TabSession) {
         cancelPersistedLoad(for: session)
         session.hasLoadedPersistedState = false
+        session.purpose = nil
         session.parentSessionID = nil
         session.createdByOverseerSessionID = nil
         session.ownedSubagentOf = nil
@@ -11095,7 +11097,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                   mcpRuntime.controlledWriter(sessionID: sessionID)?.identity == originalWriter.identity
             else { throw MCPError.invalidParams("The session changed while choosing effort. Retry the turn.") }
         }
-        if let message = session.operationAdmissionFailureMessage {
+        if let message = session.ordinaryDispatchFailureMessage {
             throw MCPError.invalidParams(message)
         }
         try validateInitialStart?()
@@ -11141,7 +11143,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         else {
             throw MCPError.invalidParams("The session changed while choosing effort. Retry the turn.")
         }
-        if let message = session.operationAdmissionFailureMessage {
+        if let message = session.ordinaryDispatchFailureMessage {
             throw MCPError.invalidParams(message)
         }
         try validateInitialStart?()
@@ -11298,9 +11300,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         payload: MCPInteractionResponsePayload,
         workflow: AgentWorkflowDefinition? = nil
     ) async throws -> MCPInstructionDispatch? {
-        guard let session = mcpRuntime.controlledWriter(sessionID: sessionID)?.session,
-              let command = try runtimeCommand(sessionID: sessionID), command.writer.session === session
-        else {
+        guard let session = mcpRuntime.controlledWriter(sessionID: sessionID)?.session else {
+            throw MCPError.invalidParams("The requested agent run is no longer active.")
+        }
+        guard session.purpose == nil else {
+            throw MCPError.invalidParams(ComputerUseHelperCoordinator.privatePromptMessage)
+        }
+        guard let command = try runtimeCommand(sessionID: sessionID), command.writer.session === session else {
             throw MCPError.invalidParams("The requested agent run is no longer active.")
         }
 
@@ -15063,6 +15069,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         scheduledProviderSwitchSubmission: ((Task<UserTurnSubmissionResult, Never>) -> Void)? = nil
     ) -> UserTurnSubmissionResult {
         let session = session(for: tabID)
+        if session.purpose != nil { return .blocked(message: ComputerUseHelperCoordinator.exactParentMessage) }
         let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard repromptedText == nil || isLocalComposerInput else { return .blocked(message: "Re-prompt is local composer input only.") }
         let attachmentsToSend = session.pendingFileAttachments

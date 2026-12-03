@@ -338,7 +338,7 @@ final class AgentModeRunService {
             return .completed(nil)
         }
         assert(session.tabID == tabID, "AgentModeRunService.prepareRun requires the originating tab ID to match the AgentTabSession tab ID")
-        if let message = session.operationAdmissionFailureMessage {
+        if let message = session.ordinaryDispatchFailureMessage {
             startOutcome?.recordStartFailure(message: message)
             return .completed(session.selectedAgent == .codexExec ? .preDispatchRejected(message: message) : nil)
         }

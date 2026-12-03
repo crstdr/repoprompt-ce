@@ -130,6 +130,37 @@ final class DirectHeadlessCompositionTests: XCTestCase {
         XCTAssertTrue(worktree.contains("relative to the target's default repository"), worktree)
     }
 
+    func testComputerUseFlagFailsClosedInStandaloneIngress() throws {
+        let start: [String: Value] = ["op": .string("start"), "message": .string("fixture")]
+        XCTAssertEqual(try DirectHeadlessMCPService.validatedCallArguments(toolName: "agent_run", arguments: start), start)
+        let ordinary = start.merging(["computer_use": .bool(false)]) { _, new in new }
+        XCTAssertEqual(try DirectHeadlessMCPService.validatedCallArguments(toolName: "agent_run", arguments: ordinary), ordinary)
+        for (op, value, expected) in [
+            ("start", Value.bool(true), "Computer Use helpers require the RepoPrompt app."),
+            ("start", .string("true"), "computer_use is a boolean accepted only on agent_run start."),
+            ("start", .int(1), "computer_use is a boolean accepted only on agent_run start."),
+            ("start", .null, "computer_use is a boolean accepted only on agent_run start."),
+            ("poll", .bool(false), "computer_use is a boolean accepted only on agent_run start.")
+        ] {
+            XCTAssertThrowsError(try DirectHeadlessMCPService.validatedCallArguments(
+                toolName: "agent_run", arguments: ["op": .string(op), "computer_use": value]
+            )) { error in
+                XCTAssertTrue(DirectHeadlessMCPService.wireMessage(for: error).contains(expected))
+            }
+        }
+    }
+
+    func testCanonicalComputerUseSchemaAddsOnlyAnOptionalBoolean() throws {
+        let definition = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: "agent_run"))
+        let schema = try XCTUnwrap(definition.inputSchema.objectValue)
+        let properties = try XCTUnwrap(schema["properties"]?.objectValue)
+        XCTAssertEqual(properties["computer_use"], .object([
+            "type": .string("boolean"),
+            "description": .string(MCPAgentRunComputerUse.description)
+        ]))
+        XCTAssertFalse(schema["required"]?.arrayValue?.contains(.string("computer_use")) ?? false)
+    }
+
     func testCanonicalDefinitionsMatchReadableGeneratedReviewSnapshot() throws {
         let root = try RepoRoot.url()
         let snapshotURL = root.appendingPathComponent("docs/spec/mcp-domain-canonical-tool-definitions.generated.json")

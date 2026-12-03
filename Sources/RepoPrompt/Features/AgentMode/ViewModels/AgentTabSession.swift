@@ -1800,6 +1800,8 @@ final class AgentTabSession: ObservableObject {
 
     private(set) var persistenceMutationGeneration: UInt64 = 0
     var saveRequestGeneration: UInt64 = 0
+    var purpose: String?
+
     var parentSessionID: UUID? {
         didSet {
             if parentSessionID != nil { oversight.overseerActivation = nil }
@@ -2116,6 +2118,11 @@ final class AgentTabSession: ObservableObject {
     var operationAdmissionFailureMessage: String? {
         if isAwaitingWorkspaceAdoption { return Self.loadingAdmissionFailureMessage }
         return restorationAdmissionFailureMessage ?? pendingHandoff.executionLocationFailure
+    }
+
+    var ordinaryDispatchFailureMessage: String? {
+        if purpose != nil { return ComputerUseHelperCoordinator.exactParentMessage }
+        return operationAdmissionFailureMessage
     }
 
     var creationState: AgentSessionRestorationReadiness.CreationState? {

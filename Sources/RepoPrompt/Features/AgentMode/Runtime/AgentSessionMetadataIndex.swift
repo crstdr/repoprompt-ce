@@ -16,6 +16,7 @@ struct AgentSessionMeta {
     let lastRunState: String?
     let acpModelParameterSelections: [ACPModelParameterSelection]
     let parentSessionID: UUID?
+    var purpose: String?
     let createdByOverseerSessionID: UUID?
     let isMCPOriginated: Bool
     let worktreeBindingSummaries: [AgentSessionWorktreeBindingSummary]
@@ -35,8 +36,59 @@ struct AgentSessionMetadataIndex: Codable, Equatable {
     var schemaVersion: Int
     var generatedAt: Date
     var lastReconciledAt: Date?
-    var entries: [AgentSessionMetadataRecord]
+    private(set) var entries: [AgentSessionMetadataRecord]
     var quarantinedFiles: [AgentSessionMetadataQuarantineRecord]
+
+    private struct PurposeEntryKey: Hashable {
+        let id: UUID
+        let filename: String
+    }
+
+    enum RestrictedChildLookup: Equatable {
+        case unavailable, absent, unique(UUID), ambiguous
+    }
+
+    /// Derived from the same rows used for normal restore. A future purpose still occupies
+    /// its parent's slot: it cannot silently be replaced by a new helper.
+    private var restrictedChildrenByParent: [UUID: Set<PurposeEntryKey>] = [:]
+
+    func restrictedChild(of parentID: UUID) -> RestrictedChildLookup {
+        guard quarantinedFiles.isEmpty else { return .unavailable }
+        guard let children = restrictedChildrenByParent[parentID], let child = children.first else { return .absent }
+        return children.count == 1 ? .unique(child.id) : .ambiguous
+    }
+
+    private mutating func includeRestrictedChild(_ entry: AgentSessionMetadataRecord) {
+        guard entry.purpose != nil, let parentID = entry.parentSessionID else { return }
+        restrictedChildrenByParent[parentID, default: []].insert(PurposeEntryKey(id: entry.id, filename: entry.filename))
+    }
+
+    mutating func upsert(_ entry: AgentSessionMetadataRecord) {
+        removeEntries { $0.id == entry.id || $0.filename == entry.filename }
+        entries.append(entry)
+        includeRestrictedChild(entry)
+    }
+
+    mutating func removeEntries(where shouldRemove: (AgentSessionMetadataRecord) -> Bool) {
+        var removed: [(parentID: UUID, key: PurposeEntryKey)] = []
+        entries.removeAll { entry in
+            guard shouldRemove(entry) else { return false }
+            if entry.purpose != nil, let parentID = entry.parentSessionID {
+                removed.append((parentID, PurposeEntryKey(id: entry.id, filename: entry.filename)))
+            }
+            return true
+        }
+        for (parentID, key) in removed {
+            restrictedChildrenByParent[parentID]?.remove(key)
+            if restrictedChildrenByParent[parentID]?.isEmpty == true {
+                restrictedChildrenByParent.removeValue(forKey: parentID)
+            }
+        }
+    }
+
+    mutating func sortEntriesForPersistence() {
+        entries = entries.sortedForAgentSessionMetadataIndex()
+    }
 
     init(
         schemaVersion: Int = Self.currentSchemaVersion,
@@ -50,6 +102,9 @@ struct AgentSessionMetadataIndex: Codable, Equatable {
         self.lastReconciledAt = lastReconciledAt
         self.entries = entries
         self.quarantinedFiles = quarantinedFiles
+        for entry in entries {
+            includeRestrictedChild(entry)
+        }
     }
 
     enum CodingKeys: String, CodingKey {
@@ -67,6 +122,9 @@ struct AgentSessionMetadataIndex: Codable, Equatable {
         lastReconciledAt = try container.decodeIfPresent(Date.self, forKey: .lastReconciledAt)
         entries = try container.decodeIfPresent([AgentSessionMetadataRecord].self, forKey: .entries) ?? []
         quarantinedFiles = try container.decodeIfPresent([AgentSessionMetadataQuarantineRecord].self, forKey: .quarantinedFiles) ?? []
+        for entry in entries {
+            includeRestrictedChild(entry)
+        }
     }
 }
 
@@ -96,6 +154,7 @@ struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
     var periodicIdleWakeEnabled: Bool
     var periodicIdleWakeIntervalSeconds: Int
     var parentSessionID: UUID?
+    var purpose: String?
     var createdByOverseerSessionID: UUID?
     var ownedSubagentOf: UUID?
     /// Mutable organizational placement; `nil` follows spawn provenance. Deliberately **not** listed
@@ -178,6 +237,7 @@ struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
         periodicIdleWakeEnabled: Bool = false,
         periodicIdleWakeIntervalSeconds: Int = AgentSessionLinkPeriodicWakeInterval.defaultSeconds,
         parentSessionID: UUID?,
+        purpose: String? = nil,
         createdByOverseerSessionID: UUID? = nil,
         ownedSubagentOf: UUID? = nil,
         organizationalParentID: UUID? = nil,
@@ -220,6 +280,7 @@ struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
         self.periodicIdleWakeEnabled = periodicIdleWakeEnabled
         self.periodicIdleWakeIntervalSeconds = AgentSessionLinkPeriodicWakeInterval.normalized(periodicIdleWakeIntervalSeconds)
         self.parentSessionID = parentSessionID
+        self.purpose = purpose
         self.createdByOverseerSessionID = createdByOverseerSessionID
         self.ownedSubagentOf = ownedSubagentOf
         self.organizationalParentID = organizationalParentID
@@ -264,6 +325,7 @@ struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
         case periodicIdleWakeEnabled
         case periodicIdleWakeIntervalSeconds
         case parentSessionID
+        case purpose
         case createdByOverseerSessionID
         case ownedSubagentOf
         case organizationalParentID
@@ -315,6 +377,7 @@ struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
         periodicIdleWakeEnabled = wakePreferences.periodicIdleWakeEnabled
         periodicIdleWakeIntervalSeconds = wakePreferences.periodicIdleWakeIntervalSeconds
         parentSessionID = try container.decodeIfPresent(UUID.self, forKey: .parentSessionID)
+        purpose = try container.decodeIfPresent(String.self, forKey: .purpose)
         createdByOverseerSessionID = try container.decodeIfPresent(UUID.self, forKey: .createdByOverseerSessionID)
         ownedSubagentOf = try container.decodeIfPresent(UUID.self, forKey: .ownedSubagentOf)
         organizationalParentID = try container.decodeIfPresent(UUID.self, forKey: .organizationalParentID)
@@ -357,6 +420,7 @@ struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
             periodicIdleWakeEnabled: periodicIdleWakeEnabled,
             periodicIdleWakeIntervalSeconds: periodicIdleWakeIntervalSeconds,
             parentSessionID: parentSessionID,
+            purpose: purpose,
             createdByOverseerSessionID: createdByOverseerSessionID,
             organizationalParentID: organizationalParentID,
             delegationScopeID: delegationScopeID,
@@ -379,6 +443,7 @@ struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
             lastRunState: lastRunStateRaw,
             acpModelParameterSelections: acpModelParameterSelections,
             parentSessionID: parentSessionID,
+            purpose: purpose,
             createdByOverseerSessionID: createdByOverseerSessionID,
             isMCPOriginated: isMCPOriginated,
             worktreeBindingSummaries: worktreeBindingSummaries,
@@ -410,6 +475,7 @@ struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
             && periodicIdleWakeEnabled == other.periodicIdleWakeEnabled
             && periodicIdleWakeIntervalSeconds == other.periodicIdleWakeIntervalSeconds
             && parentSessionID == other.parentSessionID
+            && purpose == other.purpose
             && createdByOverseerSessionID == other.createdByOverseerSessionID
             && ownedSubagentOf == other.ownedSubagentOf
             && organizationalParentID == other.organizationalParentID
@@ -466,6 +532,7 @@ struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
             periodicIdleWakeEnabled: session.periodicIdleWakeEnabled,
             periodicIdleWakeIntervalSeconds: session.periodicIdleWakeIntervalSeconds,
             parentSessionID: session.parentSessionID,
+            purpose: session.purpose,
             createdByOverseerSessionID: session.createdByOverseerSessionID,
             ownedSubagentOf: session.ownedSubagentOf,
             organizationalParentID: session.organizationalParentID,

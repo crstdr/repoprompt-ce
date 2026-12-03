@@ -943,6 +943,7 @@ final class AgentSessionMCPRuntime {
     }
 
     func mcpPendingInteraction(for session: AgentTabSession) -> AgentRunMCPSnapshot.Interaction? {
+        guard session.purpose == nil else { return nil }
         if let request = session.pendingCodexHookReview {
             return mcpCodexHookInteraction(
                 for: request,

@@ -144,6 +144,7 @@ extension AgentPendingInteractionDescriptor {
     /// requests slotted after command approvals (they share the approval family).
     @MainActor
     static func make(from session: AgentTabSession) -> AgentPendingInteractionDescriptor? {
+        guard session.purpose == nil else { return nil }
         if let request = session.pendingCodexHookReview {
             return AgentPendingInteractionDescriptor(
                 id: request.id,

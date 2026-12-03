@@ -330,6 +330,7 @@ enum AgentSessionRestoreSupport {
             periodicIdleWakeEnabled: session.periodicIdleWakeEnabled,
             periodicIdleWakeIntervalSeconds: session.periodicIdleWakeIntervalSeconds,
             parentSessionID: session.parentSessionID,
+            purpose: session.purpose,
             createdByOverseerSessionID: session.createdByOverseerSessionID,
             organizationalParentID: session.organizationalParentID,
             delegationScopeID: session.delegationScopeID,

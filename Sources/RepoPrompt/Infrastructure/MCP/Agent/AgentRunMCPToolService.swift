@@ -447,6 +447,10 @@ struct AgentRunMCPToolService {
 
     func execute(args: [String: Value]) async throws -> Value {
         let op = normalizedString(args["op"])?.lowercased() ?? "wait"
+        if try MCPAgentRunComputerUse.requested(args, operation: op) {
+            try MCPAgentRunComputerUse.validateStartOptions(args)
+            throw MCPError.invalidRequest(ComputerUseHelperCoordinator.exactParentMessage)
+        }
         #if DEBUG
             if op != "start", args["_worktree_startup_benchmark_token"] != nil {
                 throw MCPError.invalidParams("The worktree startup benchmark token is only supported with agent_run op=start.")
