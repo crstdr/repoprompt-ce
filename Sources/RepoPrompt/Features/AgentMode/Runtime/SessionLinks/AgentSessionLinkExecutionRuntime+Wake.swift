@@ -623,12 +623,15 @@ extension AgentSessionLinkExecutionRuntime {
                               membership.linkSetRevision == context.inventory.linkSetRevision else { return false }
                     }
                 }
+                // A periodic candidate gets quiet origin only at the final handoff, where
+                // the actual released claim and its attention receipt are known.
                 attempt.phase = .dispatching
                 attempt.physicalOutcome = .ambiguous
                 session.oversight.pendingAutoWake = attempt
                 session.noteMonitorObservationInputsChanged()
+            } else {
+                session.noteAcceptedTaskInput() // Replay cannot borrow periodic quiet origin.
             }
-            session.noteAcceptedTaskInput() // Periodic turns never gain routine origin.
             return true
         }
         @MainActor func abandonPendingWake() {
