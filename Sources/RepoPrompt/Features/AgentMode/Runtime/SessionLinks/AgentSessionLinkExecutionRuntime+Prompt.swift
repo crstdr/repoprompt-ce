@@ -958,6 +958,14 @@ extension AgentSessionLinkExecutionRuntime {
         // optional local-read proof must not survive through a lagging MainActor mirror. Its two
         // bounded input collections establish a coherent sample, not a cross-actor atomic send.
         // Mutations after that shared sample point linearize after the proof.
+        if let attempt, attempt.isPeriodic, attempt.phase == .preparingDispatch,
+           claim == nil || claim?.dispatchID.autoWakeID == attempt.wakeID
+        {
+            guard let owner else { return proof }
+            var result = proof
+            result.periodicQuiet = await provePeriodicQuietWake(session, attempt: attempt, owner: owner, claim: claim)
+            return result
+        }
         let projection = claim?.observerEndpoint.flatMap { agentSessionLinkRunCatalogProjectionByEndpoint[$0] }
         let needsDeclarationProof = canUpgrade || claim?.routineQuietCheckIn == true
         var supportsDeclaration = !needsDeclarationProof
@@ -1022,6 +1030,46 @@ extension AgentSessionLinkExecutionRuntime {
         return proof.replacingClaim(finalized)
     }
 
+    private func provePeriodicQuietWake(
+        _ session: TabSession, attempt: AgentSessionLinkAutoWakeAttempt, owner: AgentRunOwnership,
+        claim: AgentSessionLinkOutboundPromptClaim?
+    ) async -> AgentSessionLinkProviderInputRelease.PeriodicQuietProof? {
+        guard let producer = attempt.periodicProducerDispatchID,
+              claim?.passive?.receipt.deliveredAttentionOccurrences.isEmpty != false,
+              let projection = agentSessionLinkRunCatalogProjectionByEndpoint[attempt.observerEndpoint],
+              let route = projection.routeToken
+        else { return nil }
+        let proof = AgentSessionLinkProviderInputRelease.PeriodicQuietProof(
+            wakeID: attempt.wakeID, owner: owner, producer: producer, route: route, revision: projection.projectionRevision
+        )
+        guard periodicQuietProofIsCurrent(proof, for: session, attempt: attempt),
+              await ServerNetworkManager.shared.hasCurrentReturnedTool(
+                  Self.selfNoopCatalogDefinition, routeToken: route, projectionRevision: proof.revision
+              ),
+              !Task.isCancelled, let current = session.oversight.pendingAutoWake,
+              current.wakeID == attempt.wakeID, current.phase == .preparingDispatch,
+              periodicQuietProofIsCurrent(proof, for: session, attempt: current)
+        else { return nil }
+        return proof
+    }
+
+    private func periodicQuietProofIsCurrent(
+        _ proof: AgentSessionLinkProviderInputRelease.PeriodicQuietProof, for session: TabSession,
+        attempt: AgentSessionLinkAutoWakeAttempt
+    ) -> Bool {
+        let projection = agentSessionLinkRunCatalogProjectionByEndpoint[attempt.observerEndpoint]
+        return sessions[session.tabID] === session
+            && attempt.wakeID == proof.wakeID
+            && attempt.observerEndpoint == proof.route.observerEndpoint
+            && attempt.periodicProducerDispatchID == proof.producer
+            && session.isCurrentRunAttemptForCurrentBinding(proof.owner)
+            && session.quietLedger.canStartRoutineWake(owner: proof.owner, sourceRevision: session.sourceItemsRevision)
+            && !session.hasOwnPendingQuietInteraction
+            && projection?.routeToken == proof.route
+            && projection?.projectionRevision == proof.revision
+            && selfNoopHintIsCurrent(for: session)
+    }
+
     func agentSessionLinkHandoffProviderInput(
         for session: TabSession, dispatchID: AgentSessionLinkPromptDispatchID,
         claim: AgentSessionLinkOutboundPromptClaim?, proof: AgentSessionLinkProviderInputRelease.Proof
@@ -1051,6 +1099,24 @@ extension AgentSessionLinkExecutionRuntime {
            let owner = session.activeRunOwnership, session.isCurrentRunAttemptForCurrentBinding(owner)
         {
             session.quietLedger.noteOccurrence(owner: owner)
+        }
+        if let attempt = session.oversight.pendingAutoWake, attempt.isPeriodic,
+           attempt.phase == .dispatching, attempt.periodicProducerDispatchID == dispatchID
+        {
+            if let periodicProof = proof.periodicQuiet, !released.mustAbortDispatch,
+               released.claim?.passive?.receipt.deliveredAttentionOccurrences.isEmpty != false,
+               periodicQuietProofIsCurrent(periodicProof, for: session, attempt: attempt)
+            {
+                session.quietLedger.recordPhysicalDispatch(
+                    owner: periodicProof.owner, wakeID: attempt.wakeID, routineQuietCheckIn: true,
+                    alreadyAcquired: false, sourceRevision: session.sourceItemsRevision
+                )
+                // Periodic acceptance never emits the lane-update provenance marker.
+                session.quietLedger.retireUnmaterializedWake(attempt.wakeID)
+                let provider = AgentSessionLinkPromptProviderContext(agentKind: session.selectedAgent)
+                return released.appendingPeriodicQuietInstruction(AgentSessionLinkPrompts.routineQuietWakeInstruction(for: provider))
+            }
+            session.noteAcceptedTaskInput()
         }
         return released
     }

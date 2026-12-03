@@ -211,6 +211,14 @@ struct AgentRunQuietLedger {
         }
     }
 
+    func canStartRoutineWake(owner: AgentRunOwnership, sourceRevision: Int) -> Bool {
+        guard let attempt, attempt.owner == owner, attempt.seal == nil, attempt.routineWakeID == nil,
+              !attempt.hasOccurrence, attempt.rangeIsComplete, facts != nil,
+              attempt.baseline?.sourceRevision == sourceRevision
+        else { return false }
+        return AgentSessionLinkPrompts.supportsQuietCheckIn(attempt.provider)
+    }
+
     /// The existing winning transport fence is the authority; no dispatch/owner journal is kept.
     mutating func recordPhysicalDispatch(owner: AgentRunOwnership, wakeID: UUID, routineQuietCheckIn: Bool, alreadyAcquired: Bool, sourceRevision: Int? = nil) {
         guard let current = attempt, current.owner == owner, current.seal == nil else { return }

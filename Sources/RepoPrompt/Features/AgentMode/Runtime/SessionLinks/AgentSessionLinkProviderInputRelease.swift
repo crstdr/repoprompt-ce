@@ -1,11 +1,21 @@
 import Foundation
 import RepoPromptDomainRuntime
+import RepoPromptMCPServer
 
 /// Proof is not release: callers must complete their existing stop/route fences after the await,
 /// then synchronously obtain this typed handoff and invoke the provider without an app-owned hop.
 @MainActor
 enum AgentSessionLinkProviderInputRelease {
+    struct PeriodicQuietProof {
+        let wakeID: UUID
+        let owner: AgentRunOwnership
+        let producer: AgentSessionLinkPromptDispatchID
+        let route: AgentSessionLinkRunCatalogRouteToken
+        let revision: UInt64
+    }
+
     struct Proof {
+        var periodicQuiet: PeriodicQuietProof?
         let claim: AgentSessionLinkOutboundPromptClaim?
         fileprivate let authorized: Bool
         fileprivate let managedAuthorizations: [DomainAgentSessionManagedObservationRequirement: DomainAgentSessionLinkCommitAuthorization]?
@@ -37,15 +47,23 @@ enum AgentSessionLinkProviderInputRelease {
         let fragment: String?
         let mustAbortDispatch: Bool
         let disclosedLocalInputs: Bool
-        fileprivate init(claim: AgentSessionLinkOutboundPromptClaim?, fragment: String?, mustAbortDispatch: Bool, disclosedLocalInputs: Bool) {
+        private let periodicQuietInstruction: String?
+
+        fileprivate init(claim: AgentSessionLinkOutboundPromptClaim?, fragment: String?, mustAbortDispatch: Bool, disclosedLocalInputs: Bool, periodicQuietInstruction: String? = nil) {
             self.claim = claim
             self.fragment = fragment
             self.mustAbortDispatch = mustAbortDispatch
             self.disclosedLocalInputs = disclosedLocalInputs
+            self.periodicQuietInstruction = periodicQuietInstruction
+        }
+
+        func appendingPeriodicQuietInstruction(_ instruction: String) -> Self {
+            Self(claim: claim, fragment: fragment, mustAbortDispatch: mustAbortDispatch, disclosedLocalInputs: disclosedLocalInputs, periodicQuietInstruction: instruction)
         }
 
         func text(_ undecorated: String) -> String {
-            fragment.map { AgentSessionLinkPromptComposer.decorated(undecorated, fragment: $0) } ?? undecorated
+            let composed = fragment.map { AgentSessionLinkPromptComposer.decorated(undecorated, fragment: $0) } ?? undecorated
+            return periodicQuietInstruction.map { composed + "\n\n" + $0 } ?? composed
         }
 
         func message(_ undecorated: AgentMessage) -> AgentMessage {
