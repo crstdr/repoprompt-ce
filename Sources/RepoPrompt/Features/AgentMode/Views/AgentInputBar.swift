@@ -63,22 +63,44 @@ struct AgentProviderSwitchComposerGeometry: Equatable {
     let rawOverflow: CGFloat
     let composerOnlyInset: CGFloat
     let composerOnlyClearance: CGFloat
+    let statusPillRowHeight: CGFloat
 
-    var hasBanner: Bool { bannerHeight >= Self.bannerVisibilityThreshold }
-    var effectiveComposerInset: CGFloat { hasBanner ? bannerHeight + rawOverflow : composerOnlyInset }
+    var hasBanner: Bool {
+        bannerHeight >= Self.bannerVisibilityThreshold
+    }
+
+    private var bannerTopInset: CGFloat {
+        bannerGap + bannerHeight
+    }
+
+    var statusPillTopReservation: CGFloat {
+        hasBanner ? statusPillRowHeight : 0
+    }
+
+    var effectiveComposerInset: CGFloat {
+        hasBanner ? bannerTopInset + statusPillTopReservation : composerOnlyInset
+    }
+
     var effectiveTranscriptClearance: CGFloat {
-        hasBanner ? bannerHeight + rawOverflow + AgentComposerView.transcriptBottomExtraPadding : composerOnlyClearance
-    }
-    var bannerGap: CGFloat { hasBanner ? rawOverflow : 0 }
-    var statusPillBottomPadding: CGFloat {
-        AgentInputBar.footerHeight + ComposerChrome<EmptyView, EmptyView>.baseBarHeight + composerOnlyInset - 8
+        hasBanner ? effectiveComposerInset + AgentComposerView.transcriptBottomExtraPadding : composerOnlyClearance
     }
 
-    init(bannerHeight: CGFloat, rawOverflow: CGFloat, composerOnlyInset: CGFloat, composerOnlyClearance: CGFloat) {
+    var bannerGap: CGFloat {
+        hasBanner ? rawOverflow : 0
+    }
+
+    var statusPillBottomPadding: CGFloat {
+        // With chrome present, anchor the row's bottom to the chrome's top, not the bubble.
+        let rowBottomInset = hasBanner ? bannerTopInset : composerOnlyInset - 8
+        return AgentInputBar.footerHeight + ComposerChrome<EmptyView, EmptyView>.baseBarHeight + rowBottomInset
+    }
+
+    init(bannerHeight: CGFloat, rawOverflow: CGFloat, composerOnlyInset: CGFloat, composerOnlyClearance: CGFloat, statusPillRowHeight: CGFloat = AgentPillMetrics.baseHeight) {
         self.bannerHeight = max(0, bannerHeight.isFinite ? bannerHeight : 0)
         self.rawOverflow = max(0, rawOverflow.isFinite ? rawOverflow : 0)
         self.composerOnlyInset = max(0, composerOnlyInset.isFinite ? composerOnlyInset : 0)
         self.composerOnlyClearance = max(0, composerOnlyClearance.isFinite ? composerOnlyClearance : 0)
+        self.statusPillRowHeight = max(0, statusPillRowHeight.isFinite ? statusPillRowHeight : 0)
     }
 }
 
@@ -106,6 +128,7 @@ struct AgentInputBar: View {
     @Binding var transcriptBottomClearance: CGFloat
 
     @FocusState var isFocused: Bool
+    @ObservedObject private var fontScale = FontScaleManager.shared
     @StateObject private var detachedRepromptStore = AgentRepromptUIStore()
     @State private var providerSwitchBannerHeight: CGFloat = 0
     @State private var composerOnlyBottomInset: CGFloat = 0
@@ -141,6 +164,7 @@ struct AgentInputBar: View {
         #if DEBUG
             let _ = perfRecorder.increment("ui.body.inputBar")
         #endif
+        let geometry = providerSwitchGeometry
         AgentProviderSwitchPresentation(
             viewModel: subject.isDraft ? nil : agentModeVM,
             tabID: currentTabID,
@@ -148,31 +172,27 @@ struct AgentInputBar: View {
             composerBubbleTopOverflow: composerBubbleTopOverflow,
             bannerHeight: $providerSwitchBannerHeight
         )
-            .disabled(composerUI.isConfiguring)
-            .onChange(of: providerSwitchBannerHeight) { _, _ in syncProviderSwitchGeometry() }
-            .onChange(of: composerOnlyBottomInset) { _, _ in syncProviderSwitchGeometry() }
-            .onChange(of: composerOnlyBottomClearance) { _, _ in syncProviderSwitchGeometry() }
-            .onChange(of: composerBubbleTopOverflow) { _, _ in syncProviderSwitchGeometry() }
-            .overlay(alignment: .bottom) {
-                statusPills
-                    .padding(.bottom, AgentProviderSwitchComposerGeometry(
-                        bannerHeight: providerSwitchBannerHeight,
-                        rawOverflow: composerBubbleTopOverflow,
-                        composerOnlyInset: composerOnlyBottomInset,
-                        composerOnlyClearance: composerOnlyBottomClearance
-                    ).statusPillBottomPadding)
-            }
+        .disabled(composerUI.isConfiguring)
+        .padding(.top, geometry.statusPillTopReservation)
+        .onChange(of: geometry) { _, geometry in
+            composerBottomInset = geometry.effectiveComposerInset
+            transcriptBottomClearance = geometry.effectiveTranscriptClearance
+        }
+        .overlay(alignment: .bottom) {
+            statusPills
+                .frame(height: geometry.hasBanner ? geometry.statusPillTopReservation : nil, alignment: .bottom)
+                .padding(.bottom, geometry.statusPillBottomPadding)
+        }
     }
 
-    private func syncProviderSwitchGeometry() {
-        let geometry = AgentProviderSwitchComposerGeometry(
+    private var providerSwitchGeometry: AgentProviderSwitchComposerGeometry {
+        AgentProviderSwitchComposerGeometry(
             bannerHeight: providerSwitchBannerHeight,
             rawOverflow: composerBubbleTopOverflow,
             composerOnlyInset: composerOnlyBottomInset,
-            composerOnlyClearance: composerOnlyBottomClearance
+            composerOnlyClearance: composerOnlyBottomClearance,
+            statusPillRowHeight: AgentPillMetrics.height()
         )
-        composerBottomInset = geometry.effectiveComposerInset
-        transcriptBottomClearance = geometry.effectiveTranscriptClearance
     }
 
     private var composer: some View {
