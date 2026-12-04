@@ -649,6 +649,19 @@ final class AgentSessionMetadataIndexCoalescingTests: XCTestCase {
         XCTAssertEqual(rebuilt.parentSessionID, parentID)
     }
 
+    func testFirstWorkspaceSaveKeepsPreviouslyPreparedHelperLookupAvailable() async throws {
+        let fixture = Fixture()
+        defer { fixture.cleanUp() }
+        let parent = fixture.session(name: "New parent")
+        let prepared = await fixture.service.prepareRestrictedChildLookup(for: fixture.workspace)
+        XCTAssertTrue(prepared)
+        let beforeSave = await fixture.service.cachedRestrictedChild(of: parent.id, for: fixture.workspace)
+        XCTAssertEqual(beforeSave, .absent)
+        _ = try await fixture.service.saveAgentSession(parent, for: fixture.workspace)
+        let afterSave = await fixture.service.cachedRestrictedChild(of: parent.id, for: fixture.workspace)
+        XCTAssertEqual(afterSave, .absent)
+    }
+
     func testRestrictedChildIndexRequiresReconciliationAndTracksMembershipDeltas() async throws {
         let fixture = Fixture()
         defer { fixture.cleanUp() }
@@ -659,14 +672,13 @@ final class AgentSessionMetadataIndexCoalescingTests: XCTestCase {
         var helper = fixture.session(name: "Helper")
         helper.parentSessionID = parentID
         helper.purpose = AgentSession.computerUsePurpose
-        let url = try await fixture.service.saveAgentSession(helper, for: fixture.workspace)
-        let folder = url.deletingLastPathComponent()
+        _ = try await fixture.service.saveAgentSession(helper, for: fixture.workspace)
 
         let restarted = AgentSessionDataService()
         let cold = await restarted.cachedRestrictedChild(of: parentID, for: fixture.workspace)
         XCTAssertEqual(cold, .unavailable)
-        _ = try await restarted.indexedAgentSessionMetadataRecords(for: fixture.workspace)
-        await restarted.test_waitForMetadataIndexReconciliation(forAgentSessionsFolder: folder)
+        let ready = await restarted.prepareRestrictedChildLookup(for: fixture.workspace)
+        XCTAssertTrue(ready)
         let reconciled = await restarted.cachedRestrictedChild(of: parentID, for: fixture.workspace)
         XCTAssertEqual(reconciled, .unique(helper.id))
 

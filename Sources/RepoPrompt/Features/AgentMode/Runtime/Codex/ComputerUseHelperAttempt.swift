@@ -142,7 +142,8 @@ final class ComputerUseHelperAttempt: Equatable {
     }
 
     func terminalStateChanged(_ session: AgentTabSession) {
-        guard accepted, child === session, session.runState.isTerminalForCommit else { return }
+        guard accepted, child === session,
+              session.runState.isTerminalForCommit || (startupSettled && !session.runState.isActive) else { return }
         observedTerminal = true
         if startupSettled { finishRetirement() }
     }
@@ -164,7 +165,11 @@ final class ComputerUseHelperAttempt: Equatable {
         coordinator.beginRetirement(reservation)
         coordinator.settleProducer(id, for: reservation)
         coordinator.confirmNativeRetired(reservation)
-        if discardConfirmed { coordinator.confirmProvisionalDiscard(reservation) }
+        if discardConfirmed {
+            coordinator.confirmProvisionalDiscard(reservation)
+        } else {
+            coordinator.confirmNoProvisionalRecovery(reservation)
+        }
         if child?.computerUseHelperAttempt === self { child?.computerUseHelperAttempt = nil }
     }
 
@@ -175,6 +180,11 @@ final class ComputerUseHelperAttempt: Equatable {
         coordinator.settleProducer(id, for: reservation)
         let client = client
         retirement = Task { @MainActor [self] in
+            if !observedTerminal, let child, child.computerUseHelperAttempt === self,
+               owner.sessions[child.tabID] === child, child.runState.isActive
+            {
+                await owner.cancelAgentRun(tabID: child.tabID, origin: .internalLifecycle)
+            }
             let joined = if let earlyNativeStop { await earlyNativeStop.value } else {
                 await client?.retireDedicatedProcess() != false
             }

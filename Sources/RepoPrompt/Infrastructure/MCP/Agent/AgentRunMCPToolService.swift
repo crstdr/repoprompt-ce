@@ -704,7 +704,7 @@ struct AgentRunMCPToolService {
                 delivery = try owner.enqueueComputerUseInstruction(message, sessionID: sessionID, attempt: attempt)
             } else {
                 if case let .unique(id) = existing {
-                    attempt.abandonBeforeAcceptance(discardConfirmed: true)
+                    attempt.abandonBeforeAcceptance(discardConfirmed: false)
                     try requireObservationAuthority()
                     return .object([
                         "session_id": .string(id.uuidString), "status": .string("exists"),
@@ -738,7 +738,7 @@ struct AgentRunMCPToolService {
             let discardConfirmed: Bool = if let target = attempt.provisionalTarget {
                 await owner.mcpDiscardSessionTarget(target) == .complete
             } else {
-                existingSessionID != nil || attempt.child == nil
+                false
             }
             attempt.abandonBeforeAcceptance(discardConfirmed: discardConfirmed)
             throw error
@@ -3896,17 +3896,18 @@ struct AgentRunMCPToolService {
             targetWindow: targetWindow,
             resolveSpawnParentSessionID: resolveSpawnParentSessionID
         )
-        guard caller != .administrativePrincipal else { return }
         let workspace = targetWindow.workspaceManager.activeWorkspace
         for sessionID in sessionIDs {
+            let provenance = await AgentSessionTargetOperationGuard.provenance(
+                for: sessionID, agentModeVM: agentModeVM, workspace: workspace
+            )
+            let reference = (sessionIDs.count == 1 ? reference : nil) ?? sessionID.uuidString
+            // Restricted sessions use exact-parent UUID ingress only. A batch, alias or
+            // administrative caller must not reach generic snapshot or link forwarding.
+            guard !provenance.isRestricted else { throw AgentSessionTargetOperationGuard.denialError(reference: reference) }
             do {
-                try await AgentSessionTargetOperationGuard.require(
-                    operation: operation,
-                    caller: caller,
-                    sessionID: sessionID,
-                    reference: sessionIDs.count == 1 ? reference : nil,
-                    agentModeVM: agentModeVM,
-                    workspace: workspace
+                try AgentSessionTargetOperationGuard.require(
+                    operation: operation, caller: caller, provenance: provenance, reference: reference
                 )
             } catch {
                 if operation == .runSteer, caller.agentSessionID != nil, forwardOversightSteer != nil {

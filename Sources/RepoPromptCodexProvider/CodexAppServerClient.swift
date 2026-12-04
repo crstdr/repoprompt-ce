@@ -802,10 +802,9 @@ package actor CodexAppServerClient {
     package func retireDedicatedProcess() async -> Bool {
         guard singleProcessGeneration else { return false }
         dedicatedProcessRetired = true
-        let observer = dedicatedProcessObserver
         await stop()
-        guard let observer else { return true }
-        if case .exited? = await observer.wait(timeout: 0) { return true }
+        guard let observer = dedicatedProcessObserver else { return true }
+        if case .exited? = await observer.wait() { return true }
         return false
     }
 

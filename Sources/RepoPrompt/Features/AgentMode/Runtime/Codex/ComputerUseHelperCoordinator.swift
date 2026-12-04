@@ -212,6 +212,11 @@ final class ComputerUseHelperCoordinator {
         releaseIfSettled()
     }
 
+    func confirmNoProvisionalRecovery(_ reservation: Reservation) {
+        guard holder?.reservation == reservation, holder?.recoveryID == nil else { return }
+        confirmProvisionalDiscard(reservation)
+    }
+
     func confirmProvisionalDiscard(_ reservation: Reservation) {
         guard holder?.reservation == reservation, holder?.phase == .retiring else { return }
         holder?.provisionalDiscarded = true

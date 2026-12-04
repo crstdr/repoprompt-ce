@@ -1194,9 +1194,16 @@ actor AgentSessionDataService {
     }
 
     /// Local consent may request the existing maintenance path. Model reads never schedule it.
-    func prepareRestrictedChildLookup(for workspace: WorkspaceModel) {
-        guard let folder = try? existingAgentSessionsFolder(for: workspace) else { return }
-        scheduleMetadataIndexReconciliationIfNeeded(folder: folder, reason: "computerUseConsent", workspaceID: workspace.id)
+    func prepareRestrictedChildLookup(for workspace: WorkspaceModel) async -> Bool {
+        do {
+            guard let folder = try existingAgentSessionsFolder(for: workspace) else { return true }
+            let key = canonicalMetadataFolderKey(folder)
+            scheduleMetadataIndexReconciliationIfNeeded(folder: folder, reason: "computerUseConsent", workspaceID: workspace.id)
+            await metadataIndexReconciliationTasksByFolder[key]?.task.value
+            return metadataIndexReconciledThisProcess.contains(key) && metadataIndexCacheByFolder[key] != nil
+        } catch {
+            return false
+        }
     }
 
     /// Check for existing restricted children without rebuilding an index or reading transcripts.
@@ -2183,6 +2190,9 @@ actor AgentSessionDataService {
 
         if !FileManager.default.fileExists(atPath: agentSessionsFolder.path) {
             try FileManager.default.createDirectory(at: agentSessionsFolder, withIntermediateDirectories: true)
+            let key = canonicalMetadataFolderKey(agentSessionsFolder)
+            metadataIndexCacheByFolder[key] = AgentSessionMetadataIndex()
+            metadataIndexReconciledThisProcess.insert(key)
         }
         return agentSessionsFolder
     }

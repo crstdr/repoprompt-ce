@@ -78,6 +78,27 @@ final class ComputerUseHelperRoutingTests: XCTestCase {
         }
     }
 
+    func testTeardownAndMCPOriginDriftPermanentlyRevokeTheParentGrant() throws {
+        let session = AgentTabSession(tabID: UUID())
+        session.selectedAgent = .antigravity
+        session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: UUID(), workspaceID: UUID()))
+        let coordinator = AppDomainRuntimeComposition.computerUseHelper
+        let beforeDrift = try XCTUnwrap(session.computerUseParentIdentity)
+        let driftGrant = coordinator.issueGrant(for: beforeDrift)
+        session.computerUseParentGrant = driftGrant
+        session.isMCPOriginated = true
+        session.isMCPOriginated = false
+        XCTAssertNil(session.computerUseParentGrant)
+        XCTAssertFalse(coordinator.allows(driftGrant, parent: beforeDrift))
+
+        let beforeTeardown = try XCTUnwrap(session.computerUseParentIdentity)
+        let teardownGrant = coordinator.issueGrant(for: beforeTeardown)
+        session.computerUseParentGrant = teardownGrant
+        session.cancelEphemeralRuntimeState()
+        XCTAssertNil(session.computerUseParentGrant)
+        XCTAssertFalse(coordinator.allows(teardownGrant, parent: beforeTeardown))
+    }
+
     func testRestrictedPurposeDoesNotAuthorizeEvenAdministrativeIngress() {
         let id = UUID()
         for operation in DomainAgentSessionTargetOperation.allCases {

@@ -614,7 +614,10 @@ final class AgentTabSession: ObservableObject {
     /// exact session may act as an oversight observer.
     var mcpControlContext: AgentMCPControlContext? {
         didSet {
-            if mcpControlContext != nil { oversight.overseerActivation = nil }
+            if mcpControlContext != nil {
+                oversight.overseerActivation = nil
+                invalidateComputerUseParent()
+            }
             guard oldValue?.taskLabelKind != mcpControlContext?.taskLabelKind
                 || (oldValue == nil) != (mcpControlContext == nil)
             else {
@@ -655,7 +658,10 @@ final class AgentTabSession: ObservableObject {
     /// Whether this session was originally created by an MCP client.
     var isMCPOriginated: Bool = false {
         didSet {
-            if isMCPOriginated { oversight.overseerActivation = nil }
+            if isMCPOriginated {
+                oversight.overseerActivation = nil
+                invalidateComputerUseParent()
+            }
             if oldValue != isMCPOriginated { AgentSessionLinkCandidateReadinessSignal.didChange() }
         }
     }
@@ -1818,7 +1824,10 @@ final class AgentTabSession: ObservableObject {
 
     private(set) var persistenceMutationGeneration: UInt64 = 0
     var saveRequestGeneration: UInt64 = 0
-    var purpose: String?
+    var purpose: String? {
+        didSet { if purpose != nil { invalidateComputerUseParent() } }
+    }
+
     var computerUseHelperAttempt: ComputerUseHelperAttempt?
     var computerUseParentGrant: ComputerUseHelperCoordinator.Grant?
     var computerUseParentRequestID: UUID?
@@ -1982,6 +1991,8 @@ final class AgentTabSession: ObservableObject {
     /// instruction, applyEditsReview, MCP control, run cancellation) remain
     /// on the VM and are called separately by each teardown path.
     func cancelEphemeralRuntimeState() {
+        invalidateComputerUseParent()
+        computerUseHelperAttempt?.revoke()
         selfCompactNativeCompletion?.cancelRuntimeWork()
         selfCompactNativeCompletion = nil
         // Without its worker, an active request could never settle and would hold overseer delivery,

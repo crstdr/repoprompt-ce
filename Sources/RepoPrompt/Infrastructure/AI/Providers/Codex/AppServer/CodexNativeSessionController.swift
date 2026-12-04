@@ -2098,13 +2098,16 @@ final class CodexNativeSessionController {
                 #endif
                 throw error
             }
-            let resolvedDeveloperInstructions: String? = if case .bundled = runtime.source,
-                                                            runtime.version == .init(major: 0, minor: 170, patch: 0)
-            {
-                developerInstructions
+            let hasVerifiedHelperRuntime: Bool = if case .bundled = runtime.source {
+                runtime.version == .init(major: 0, minor: 170, patch: 0)
             } else {
-                nil
+                false
             }
+            // The helper's config/resume seal is verified only for the bundled runtime.
+            guard options.computerUseHelperProfile == nil || hasVerifiedHelperRuntime else {
+                throw CodexAppServerClient.ClientError.executableUnavailable(ComputerUseHelperCoordinator.unavailableMessage)
+            }
+            let resolvedDeveloperInstructions = hasVerifiedHelperRuntime ? developerInstructions : nil
             // Fail closed before any process launch or thread request: a child that expects
             // RepoPrompt MCP tools must not start without them. The gate runs only for tool-expecting
             // children; those with no expected client name skip provisioning. A throw here lands in the

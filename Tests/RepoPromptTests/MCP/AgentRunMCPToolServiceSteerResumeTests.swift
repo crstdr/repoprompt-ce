@@ -38,6 +38,29 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         XCTAssertNil(child.computerUseHelperAttempt)
     }
 
+    func testComputerUseDoesNotAllowGenericBatchOrShortIDPollAndWait() async throws {
+        let window = try await makeWindow()
+        let id = UUID()
+        let child = try await makeWorkspaceOwnedSession(in: window, sessionID: id)
+        child.purpose = AgentSession.computerUsePurpose
+        child.parentSessionID = UUID()
+        let service = makeService(window: window)
+        for operation in ["poll", "wait"] {
+            for target in [
+                "session_ids": Value.array([.string(id.uuidString)]),
+                "session_id": .string(String(id.uuidString.prefix(8)))
+            ] {
+                do {
+                    _ = try await service.execute(args: ["op": .string(operation), "timeout": .int(0), target.key: target.value])
+                    XCTFail("A generic reference must not return a restricted session snapshot")
+                } catch let MCPError.invalidParams(message) {
+                    XCTAssertFalse(message.isEmpty)
+                }
+            }
+        }
+        XCTAssertNil(child.mcpControlContext)
+    }
+
     func testScopeDecisionWaitsForActiveTurnAndResumesWithoutConsumingDraft() async throws {
         let window = try await makeWindow()
         let viewModel = window.agentModeViewModel

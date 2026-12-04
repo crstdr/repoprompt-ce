@@ -63,7 +63,10 @@ extension AgentModeViewModel {
     func computerUseComposerProps(session: AgentTabSession?) -> AgentComputerUseComposerProps {
         guard let session, sessions[session.tabID] === session,
               !session.bindingTransitionInProgress, session.purpose == nil else { return .hidden }
-        if let parent = session.computerUseParentIdentity, GlobalSettingsStore.shared.computerUseHelperPolicy.enabled {
+        if let parent = session.computerUseParentIdentity,
+           workspaceManager?.activeWorkspace?.isSystemWorkspace == false,
+           GlobalSettingsStore.shared.computerUseHelperPolicy.enabled
+        {
             let allowed = session.computerUseParentGrant.map {
                 AppDomainRuntimeComposition.computerUseHelper.allows($0, parent: parent)
             } ?? false

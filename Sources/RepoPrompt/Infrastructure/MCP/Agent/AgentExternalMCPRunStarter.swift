@@ -244,7 +244,7 @@ enum AgentExternalMCPRunStarter {
             if let startExpiry, startExpiry.expiredBeforeActivation {
                 throw startExpiry.timeoutError
             }
-            guard await agentModeVM.commitConfiguredSessionCreation(target: target) else {
+            guard await agentModeVM.commitConfiguredSessionCreation(target: target, retainProvisionalClaim: computerUseAttempt != nil) else {
                 throw MCPError.internalError("Failed to persist the configured agent session before starting it.")
             }
             try Task.checkCancellation()

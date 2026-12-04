@@ -3705,8 +3705,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         let settings = GlobalSettingsStore.shared
         guard settings.computerUseHelperPolicy.enabled else { return CodexComputerUseWorkflow.masterDisabledMessage }
         guard let identity = session.computerUseParentIdentity,
+              let workspace = workspaceManager?.activeWorkspace, !workspace.isSystemWorkspace,
               sessions[session.tabID] === session, currentTabID == session.tabID,
-              workspaceManager?.activeWorkspaceID == identity.workspaceID,
+              workspace.id == identity.workspaceID,
               session.operationAdmissionFailureMessage == nil, session.computerUseParentRequestID == nil
         else {
             return ComputerUseHelperCoordinator.exactParentMessage
@@ -3735,10 +3736,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         let accepted = if let confirmOptIn { await confirmOptIn() } else { await presentComputerUseOptIn(forHelper: true) }
         guard accepted else { return "" }
         guard current() else { return ComputerUseHelperCoordinator.withdrawnMessage }
-        if let workspace = workspaceManager?.activeWorkspace {
-            await AgentSessionDataService.shared.prepareRestrictedChildLookup(for: workspace)
-        }
+        let lookupReady = await AgentSessionDataService.shared.prepareRestrictedChildLookup(for: workspace)
         guard current() else { return ComputerUseHelperCoordinator.withdrawnMessage }
+        guard lookupReady else { return ComputerUseHelperCoordinator.unavailableMessage }
         if let oldGrant = session.computerUseParentGrant { coordinator.revoke(oldGrant) }
         session.computerUseParentGrant = coordinator.issueGrant(for: identity)
         return nil
@@ -9272,11 +9272,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 creationHandle: creation.freshSession
             )
             registerOutstandingProvisionalMCPSessionTarget(provisionalTarget)
-            if case let .computerUse(attempt) = creationKind {
-                AppDomainRuntimeComposition.computerUseHelper.recordProvisionalRecovery(
-                    creation.recoveryClaim.identity.recoveryID, for: attempt.reservation
-                )
-            }
             let publishedFreshSession = creation.freshSession
             do {
                 #if DEBUG
@@ -9520,12 +9515,17 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 removePendingUIRefresh(for: creation.session.tabID)
             }
         }
+        let onDiscarded: (@MainActor @Sendable (UUID) -> Void)? = if case .computerUse = creationKind {
+            { AppDomainRuntimeComposition.computerUseHelper.confirmProvisionalRecovery($0) }
+        } else {
+            nil
+        }
         let admissionResult = try await promptManager.createDurableBackgroundAgentSessionTab(
             name: name,
             sessionID: sessionID,
             expectedWorkspaceID: expectedWorkspaceID,
             lifecycleAuthority: sessionLifecycleAuthority,
-            onCreated: { [self] tab in
+            onCreated: { [self] tab, recoveryID in
                 if let freshCreation {
                     capturedFreshSession = captureFreshSessionCreation(tab: tab, claim: freshCreation)
                     guard let session = capturedFreshSession?.session else { return false }
@@ -9538,11 +9538,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                         session.selectedModelRaw = attempt.model.model
                         session.selectedReasoningEffortRaw = attempt.model.effort.rawValue
                         guard attempt.install(on: session) else { return false }
+                        AppDomainRuntimeComposition.computerUseHelper.recordProvisionalRecovery(recoveryID, for: attempt.reservation)
                     }
                     return true
                 }
                 return true
-            }
+            },
+            onDiscarded: onDiscarded
         )
         switch admissionResult {
         case let .created(createdTab, receipt, recoveryClaim):
@@ -11207,13 +11209,16 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         let activation = session.mcpControlContext?.activationID
         let stopFence = AgentRunStartStopFence(session: session)
         guard attempt.enqueue(on: session, start: { [self] in
+            let outcome = AgentRunStartOutcomeRecorder()
             defer {
                 if writer.ownsPersistentClaim, session.computerUseHelperAttempt === attempt,
                    session.mcpControlContext?.activationID == activation,
-                   !session.runState.isActive, session.mcpFollowUpRunPending || session.runState == .idle
+                   !session.runState.isActive, !outcome.outcome.didStart
                 {
                     session.mcpFollowUpRunPending = false
-                    if session.runState == .idle { session.runState = Task.isCancelled ? .cancelled : .failed }
+                    if session.runState == .idle || session.runState == .completed {
+                        session.runState = Task.isCancelled ? .cancelled : .failed
+                    }
                     mcpRuntime.handleObservedMCPStateChange(for: session)
                 }
             }
@@ -11221,7 +11226,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                   attempt.permitsExecution(on: session), stopFence.permitsStart(of: session) else { return }
             let userItem = AgentChatItem.user(message, sequenceIndex: session.nextSequenceIndex)
             session.appendItem(userItem)
-            let outcome = AgentRunStartOutcomeRecorder()
             _ = await startAgentRun(
                 tabID: session.tabID, initialMessage: message,
                 directStartOptions: .init(
@@ -19282,7 +19286,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     @discardableResult
-    func commitConfiguredSessionCreation(target: MCPSessionTarget) async -> Bool {
+    func commitConfiguredSessionCreation(target: MCPSessionTarget, retainProvisionalClaim: Bool = false) async -> Bool {
         guard let handle = target.creationHandle else {
             guard let workspaceID = workspaceManager?.activeWorkspaceID,
                   let session = sessions[target.tabID], let sessionID = target.sessionID,
@@ -19295,9 +19299,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
               (try? requireCurrentMCPWorkspaceTarget(target, expectedWorkspaceID: workspaceID)) != nil,
               await commitConfiguredSessionCreation(handle: handle),
               (try? requireCurrentMCPWorkspaceTarget(target, expectedWorkspaceID: workspaceID)) != nil else { return false }
-        // Configured durability is the completed-creation boundary. Later caller cancellation
-        // must not invoke provisional rollback against the acknowledged new session.
-        mcpAcceptSessionTarget(target)
+        // Ordinary starts complete creation on durable save. A helper keeps its rollback claim
+        // until its revocable route and exact producer accept the enqueue.
+        if !retainProvisionalClaim { mcpAcceptSessionTarget(target) }
         return true
     }
 
