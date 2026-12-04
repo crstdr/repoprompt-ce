@@ -2467,7 +2467,7 @@ private extension AgentModeViewModel {
             : nil
         return AgentComposerProps(
             computerUse: computerUseComposerProps(session: session),
-            imageAttachmentNotice: session.imageAttachmentNotice,
+            imageAttachmentNotice: session?.imageAttachmentNotice,
             currentTabID: tabID,
             submitTarget: submitTarget,
             attachments: AgentAttachmentStripSnapshot(
@@ -2579,6 +2579,10 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         let props = AgentComposerProjection.props(vm: vm, subject: subject)
         XCTAssertEqual(props.imageAttachmentNotice?.tabID, targetID)
         XCTAssertNil(AgentComposerProjection.props(vm: vm, subject: .tab(foregroundID)).imageAttachmentNotice)
+        if let notice = props.imageAttachmentNotice {
+            actions.acknowledgeAttachmentNotice(notice)
+            XCTAssertNil(AgentComposerProjection.props(vm: vm, subject: subject).imageAttachmentNotice)
+        }
         XCTAssertEqual(props.draftRestorationEvent?.tabID, targetID)
         XCTAssertEqual(props.draftRestorationEvent?.text, "rejected message\nnewer typing")
         XCTAssertEqual(vm.draftRuntime.text(for: foregroundID), "foreground untouched")

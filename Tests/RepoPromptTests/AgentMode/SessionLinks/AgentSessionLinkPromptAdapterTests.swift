@@ -1367,26 +1367,6 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         MonitorSupplementAssertions.assertNotPersisted(in: fixture.session)
     }
 
-    func testCodexActiveSteerForwardsTheExactAttachmentSnapshot() async throws {
-        let fixture = try makeFixture()
-        await fixture.inventory.publishCodex(revision: 1, targetCount: 1)
-        let session = fixture.session
-        let ownership = session.beginRunAttempt(source: "test.attachmentSteer")
-        let initial = await fixture.coordinator.test_sendCodexNativeMessage(
-            session: session, ownership: ownership, text: "initial turn", attachments: []
-        )
-        XCTAssertTrue(initial.didSend)
-        fixture.controller.markActiveTurn(id: "turn-1")
-        await fixture.coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: "turn-1"), session: session, sourceController: fixture.controller)
-        let attachment = AgentFileAttachment(source: .localFile(path: "/tmp/steer-image.png"), title: "steer-image.png")
-        let outcome = await fixture.coordinator.test_sendCodexNativeMessage(
-            session: session, ownership: ownership, text: "look at this", attachments: [attachment]
-        )
-        XCTAssertTrue(outcome.didSend)
-        XCTAssertEqual(fixture.controller.lastSteeredAttachments, [attachment])
-        XCTAssertEqual(fixture.startedTurns.count, 1)
-    }
-
     func testProviderSwitchNativeReadProofRechecksFrozenCompositionBeforeTransport() async throws {
         for drift in [false, true] {
             let fixture = try makeFixture()
@@ -1562,37 +1542,6 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         XCTAssertTrue(drained.contains("CODEX-DRAIN-CORRECTION"))
         try input.assertConsumed()
         MonitorSupplementAssertions.assertNotPersisted(in: fixture.session)
-    }
-
-    func testCodexQueuedAttachmentsOutlivePriorTurnCleanupAndReachFallback() async throws {
-        let fixture = try makeFixture()
-        await fixture.inventory.publishCodex(revision: 1, targetCount: 1)
-        let session = fixture.session
-        let owner = session.beginRunAttempt(source: "test.attachmentFallback")
-        _ = await fixture.coordinator.test_sendCodexNativeMessage(session: session, ownership: owner, text: "seed", attachments: [])
-        await fixture.coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: "turn-1"), session: session, sourceController: fixture.controller)
-        fixture.controller.threadRuntimeStatus = .active(activeFlags: ["turn"])
-        fixture.controller.steerFailure = .noActiveTurn(.init(method: "turn/steer", code: nil, message: "no active turn", data: nil))
-
-        let path = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).png").path
-        let attachment = AgentFileAttachment(source: .localFile(path: path))
-        let runtime = fixture.viewModel.attachmentRuntime
-        let reservationID = try XCTUnwrap(runtime.reserveAttachmentsForTurn([attachment], session: session))
-        let originalLocation = try XCTUnwrap(session.attachmentRetentionPlacement).location
-        let queued = await fixture.coordinator.test_sendCodexNativeMessage(
-            session: session, ownership: owner, text: "queued image", attachments: [attachment], attachmentReservationID: reservationID
-        )
-        guard case .queuedFallback = queued else { return XCTFail("Expected queued Codex delivery, got \(queued)") }
-        XCTAssertTrue(AgentSessionRuntimeStore.shared.attachmentSweepProtection().temporaryPaths.contains(path))
-        runtime.finalizeAttachmentsForTurn(for: session, disposition: .deleteFiles)
-        XCTAssertNil(session.attachmentRetentionPlacement)
-
-        fixture.controller.steerFailure = nil
-        fixture.controller.threadRuntimeStatus = .idle
-        try await AsyncTestWait.waitUntil("Codex claims queued attachment reservation", timeout: 5) {
-            await MainActor.run { fixture.controller.lastStartedAttachments == [attachment] }
-        }
-        XCTAssertEqual(session.attachmentRetentionPlacement?.location, originalLocation)
     }
 
     func testInitialStartCarriesExactlyOneSupplementThenGoesQuiet() async throws {
@@ -5020,17 +4969,6 @@ final class MonitorFakeCodexController: CodexSessionControllerPassiveStubDefault
         return steered
     }
 
-    private var startedAttachments: [AgentFileAttachment] = []
-    private var steeredAttachments: [AgentFileAttachment] = []
-
-    var lastStartedAttachments: [AgentFileAttachment] {
-        lock.withLock { startedAttachments }
-    }
-
-    var lastSteeredAttachments: [AgentFileAttachment] {
-        lock.withLock { steeredAttachments }
-    }
-
     func markActiveTurn(id: String) {
         lock.lock()
         activeTurnID = id
@@ -5080,7 +5018,7 @@ final class MonitorFakeCodexController: CodexSessionControllerPassiveStubDefault
 
     func startUserTurn(
         text: String,
-        attachments: [AgentFileAttachment],
+        attachments _: [AgentFileAttachment],
         model _: String?,
         reasoningEffort _: String?,
         serviceTier _: String?
@@ -5088,7 +5026,6 @@ final class MonitorFakeCodexController: CodexSessionControllerPassiveStubDefault
         let rejectsAuth = lock.withLock {
             let rejectsAuth = rejectFirstStartForAuth && started.isEmpty
             started.append(text)
-            startedAttachments = attachments
             return rejectsAuth
         }
         let submissionNumber = dispatches.recordStart(text)
@@ -5106,7 +5043,7 @@ final class MonitorFakeCodexController: CodexSessionControllerPassiveStubDefault
 
     func steerUserTurn(
         text: String,
-        attachments: [AgentFileAttachment],
+        attachments _: [AgentFileAttachment],
         expectedTurnID: String
     ) async throws -> CodexTurnSteerReceipt {
         if let steerHandler {
@@ -5115,10 +5052,9 @@ final class MonitorFakeCodexController: CodexSessionControllerPassiveStubDefault
         if let steerFailure {
             throw steerFailure
         }
-        lock.withLock {
-            steered.append(text)
-            steeredAttachments = attachments
-        }
+        lock.lock()
+        steered.append(text)
+        lock.unlock()
         return CodexTurnSteerReceipt(acceptedTurnID: expectedTurnID)
     }
 

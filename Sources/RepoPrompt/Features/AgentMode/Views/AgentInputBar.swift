@@ -34,6 +34,7 @@ struct AgentComposerActions {
     let cancelBackground: (_ target: OracleBackgroundCancelTarget) async -> Void
     let cancelRouting: (_ tabID: UUID) async -> Void
     let prepareFileAttachment: (_ tabID: UUID) -> (([URL]) async -> Void)?
+    var acknowledgeAttachmentNotice: (AgentImageAttachmentNoticeProps) -> Void = { _ in }
     let removePendingAttachment: (_ tabID: UUID, _ attachmentID: UUID) -> Void
     let commitTaggedFile: (_ tabID: UUID, _ suggestion: MentionSuggestion, _ displayName: String) -> Void
     let removeTaggedFile: (_ tabID: UUID, _ attachmentID: UUID) -> Void
@@ -704,6 +705,12 @@ struct AgentComposerView: View, Equatable {
             modelMenuSnapshotByAgent = nil
         }
         .onChange(of: currentTabID) { oldTabID, newTabID in
+            if let attachmentNoticeRevision, attachmentNoticeRevision == submissionLatch.noticeRevision {
+                steeringUnsupportedDismissTask?.cancel()
+                steeringUnsupportedDismissTask = nil
+                steeringUnsupportedMessage = nil
+            }
+            attachmentNoticeRevision = nil
             composerFocusRestoreRequest = nil
             // Switch drafts when tab changes
             if let oldTabID {
@@ -814,15 +821,10 @@ struct AgentComposerView: View, Equatable {
             }
         }
         .onChange(of: props.imageAttachmentNotice, initial: true) { _, notice in
-            if let notice, notice.tabID == currentTabID {
-                showSteeringUnsupportedNotice(notice.message)
-                attachmentNoticeRevision = submissionLatch.noticeRevision
-            } else if let attachmentNoticeRevision, attachmentNoticeRevision == submissionLatch.noticeRevision {
-                steeringUnsupportedDismissTask?.cancel()
-                steeringUnsupportedDismissTask = nil
-                steeringUnsupportedMessage = nil
-                self.attachmentNoticeRevision = nil
-            }
+            guard let notice, notice.tabID == currentTabID else { return }
+            showSteeringUnsupportedNotice(notice.message)
+            attachmentNoticeRevision = submissionLatch.noticeRevision
+            actions.acknowledgeAttachmentNotice(notice)
         }
     }
 
@@ -1022,7 +1024,6 @@ struct AgentComposerView: View, Equatable {
                     CancelButton(action: { Task { await actions.cancelRouting(tabID) } })
                 } else if let cancelTarget = props.cancelTarget {
                     CancelButton(action: { cancelRun(cancelTarget) })
-                    if hasPendingFileAttachments { composerSendButton }
                 } else if let target = props.backgroundStopTarget(inputText: localInputText) {
                     CancelButton(source: .agentInput, tooltip: "Stop background Oracle requests") {
                         Task { await actions.cancelBackground(target) }
@@ -1030,27 +1031,25 @@ struct AgentComposerView: View, Equatable {
                     .accessibilityLabel("Stop background Oracle requests")
                 } else {
                     if actions.sendTitle == "Open & Send" { Text("Open & Send").font(.caption).foregroundStyle(.secondary) }
-                    composerSendButton
+                    SendOrResendButton(
+                        inputText: localInputText,
+                        hasMessages: false, // Disable resend in agent mode - just show greyed send button
+                        sendWhenEmpty: hasPendingAttachments,
+                        sendTooltip: actions.sendTitle ?? (repromptPresentation == nil ? "Send Message (Return)" : "Send Current Text (Return)"),
+                        foregroundColor: .accentColor,
+                        sendAction: sendMessage,
+                        resendAction: {}
+                    )
+                    .disabled(!canSubmitToRenderedTarget)
+                    .transaction { transaction in
+                        transaction.animation = nil
+                    }
                 }
             }
             .fixedSize(horizontal: true, vertical: false)
         }
         .frame(maxWidth: .infinity)
         .frame(height: composerControlStripHeight)
-    }
-
-    private var composerSendButton: some View {
-        SendOrResendButton(
-            inputText: localInputText,
-            hasMessages: false,
-            sendWhenEmpty: hasPendingAttachments,
-            sendTooltip: actions.sendTitle ?? (repromptPresentation == nil ? "Send Message (Return)" : "Send Current Text (Return)"),
-            foregroundColor: .accentColor,
-            sendAction: sendMessage,
-            resendAction: {}
-        )
-        .disabled(!canSubmitToRenderedTarget)
-        .transaction { $0.animation = nil }
     }
 
     private var editorFeatures: ResizableTextFieldFeatures {
@@ -2112,7 +2111,6 @@ struct AgentComposerView: View, Equatable {
                 message: "Attach one or more files for the next turn.",
                 attachedTo: targetWindow
             )
-            guard canMutateAttachments(tabID: tabID) else { return }
             await attach(urls)
         }
     }
@@ -2157,16 +2155,15 @@ struct AgentComposerView: View, Equatable {
         guard !prepared.isEmpty else {
             return false
         }
-        attachPreparedAttachments(prepared, tabID: tabID, attach: attach)
+        attachPreparedAttachments(prepared, attach: attach)
         return true
     }
 
-    private func attachPreparedAttachments(_ prepared: [AgentAttachmentIntake.Prepared], tabID: UUID, attach: @escaping ([URL]) async -> Void) {
+    private func attachPreparedAttachments(_ prepared: [AgentAttachmentIntake.Prepared], attach: @escaping ([URL]) async -> Void) {
         let urls = prepared.map(\.url)
         let intake = attachmentIntake
         Task { @MainActor in
             defer { intake.cleanupTemporaryFiles(prepared) }
-            guard canMutateAttachments(tabID: tabID) else { return }
             await attach(urls)
         }
     }

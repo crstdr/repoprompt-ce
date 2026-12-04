@@ -2540,10 +2540,10 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
         XCTAssertEqual(session.items.count, itemCountBefore, "A running turn streams into the last row")
     }
 
-    func testFileBearingSendIsRefusedBeforeConsumingDraftOnNonCodexActiveRuns() async throws {
+    func testFileBearingSendIsRefusedBeforeConsumingDraftOnActiveRuns() async throws {
         let viewModel = makeViewModel()
         let source = try writeSourceImage()
-        for provider in [AgentProviderKind.claudeCode, .antigravity, .cursor] {
+        for provider in [AgentProviderKind.codexExec, .claudeCode, .antigravity, .cursor] {
             let tabID = UUID()
             let session = viewModel.session(for: tabID)
             session.selectedAgent = provider
@@ -2567,6 +2567,35 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
                 XCTFail("Imported file must remain available locally")
             }
         }
+    }
+
+    func testCancelledPickerDoesNotMaterializeOrInvalidateFreshComposer() async throws {
+        let viewModel = makeViewModel()
+        let tabID = UUID()
+        viewModel.test_setCurrentTabIDOverride(tabID)
+        let actions = AgentComposerActions.make(vm: viewModel, subject: .currentTab, composerUI: viewModel.ui.composer, windowID: 0)
+        let attach = try XCTUnwrap(actions.prepareFileAttachment(tabID))
+        await attach([])
+        XCTAssertNil(viewModel.sessions[tabID])
+        let retry = try XCTUnwrap(actions.prepareFileAttachment(tabID))
+        try await retry([writeSourceImage()])
+        XCTAssertEqual(viewModel.sessions[tabID]?.pendingFileAttachments.count, 1)
+    }
+
+    func testNoncomposerFollowUpDoesNotConsumeOrTransmitTheHumanDraftFiles() async throws {
+        let viewModel = makeViewModel()
+        let tabID = UUID()
+        let session = viewModel.session(for: tabID)
+        session.selectedAgent = .openCode
+        session.runState = .running
+        let attached = try await viewModel.attachImagesIfAllowed(tabID: tabID, urls: [writeSourceImage()])
+        XCTAssertTrue(attached)
+        let draft = session.pendingFileAttachments
+        let result = viewModel.submitUserTurn(text: "Text only", tabID: tabID, isLocalComposerInput: false)
+        XCTAssertEqual(result, .submitted)
+        XCTAssertEqual(session.pendingFileAttachments, draft)
+        XCTAssertEqual(session.pendingInstructions.count, 1)
+        XCTAssertTrue(session.items.filter { $0.kind == .user }.allSatisfy(\.attachments.isEmpty))
     }
 
     func testPasteAndDropAreBlockedForProvidersWithoutImageSupport() async throws {

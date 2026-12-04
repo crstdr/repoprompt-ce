@@ -338,13 +338,30 @@ extension AgentModeViewModel {
 
     /// Capture the drop's live owner before asynchronous item providers load. Switching tabs is
     /// allowed; replacing its session, rebinding it, or switching workspaces invalidates the intake.
+    func prepareAttachmentIntake(tabID: UUID) -> ([URL], [AgentAttachmentFailure]) async -> Void {
+        prepareAttachmentIntake(tabID: tabID, allowCreatingSession: false, admission: { true }) ?? { _, _ in }
+    }
+
     func prepareAttachmentIntake(
         tabID: UUID,
-        admission: @escaping @MainActor () -> Bool = { true }
-    ) -> ([URL], [AgentAttachmentFailure]) async -> Void {
-        guard let session = sessions[tabID], admission(), allowsAttachmentIntake(session) else { return { _, _ in } }
+        allowCreatingSession: Bool,
+        admission: @escaping @MainActor () -> Bool
+    ) -> (([URL], [AgentAttachmentFailure]) async -> Void)? {
+        guard admission() else { return nil }
         let workspaceID = workspaceManager?.activeWorkspaceID
         let workspaceDirectory = attachmentWorkspaceDirectoryURL()
+        guard let session = sessions[tabID] else {
+            guard allowCreatingSession, tabID == currentTabID else { return nil }
+            return { [weak self] urls, failures in
+                guard let self, !urls.isEmpty, admission(), tabID == currentTabID,
+                      sessions[tabID] == nil, workspaceManager?.activeWorkspaceID == workspaceID,
+                      attachmentWorkspaceDirectoryURL() == workspaceDirectory
+                else { return }
+                _ = session(for: tabID)
+                await attachImagesIfAllowed(tabID: tabID, urls: urls, failures: failures, admission: admission)
+            }
+        }
+        guard allowsAttachmentIntake(session) else { return nil }
         let binding = session.persistentSessionBindingIdentity
         let generation = session.bindingTransitionGeneration
         let isCurrent: @MainActor () -> Bool = { [weak self, weak session] in
@@ -362,7 +379,7 @@ extension AgentModeViewModel {
         }
     }
 
-    private func allowsAttachmentIntake(_ session: TabSession) -> Bool {
+    func allowsAttachmentIntake(_ session: TabSession) -> Bool {
         !session.bindingTransitionInProgress
             && session.activeComposerSubmitAttempt == nil
             && repromptUIStore.allowsAttachmentMutation(tabID: session.tabID, currentTabID: session.tabID)
@@ -392,6 +409,12 @@ extension AgentModeViewModel {
                 && imageAttachmentBlockReason(tabID: tabID) == nil
         }).value
         return true
+    }
+
+    func acknowledgeAttachmentNotice(_ notice: AgentImageAttachmentNoticeProps, session: TabSession) {
+        guard sessions[notice.tabID] === session, session.imageAttachmentNotice?.id == notice.id else { return }
+        session.imageAttachmentNotice = nil
+        if notice.tabID == currentTabID { syncComposerUIState(tabID: notice.tabID) }
     }
 
     private func reportImageAttachmentBlocked(_ reason: AgentImageAttachmentBlockReason, tabID: UUID) {

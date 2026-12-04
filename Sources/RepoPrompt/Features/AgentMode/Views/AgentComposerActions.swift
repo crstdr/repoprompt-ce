@@ -96,18 +96,18 @@ extension AgentComposerActions {
                 await agentModeVM.cancelFreshTaskRouting(tabID: tabID)
             },
             prepareFileAttachment: { tabID in
-                guard tabID == currentTabID, attachmentAdmission(tabID), agentModeVM.sessions[tabID] === exactSession
+                guard tabID == currentTabID, agentModeVM.sessions[tabID] === exactSession,
+                      let intake = agentModeVM.prepareAttachmentIntake(tabID: tabID, allowCreatingSession: active, admission: { attachmentAdmission(tabID) })
                 else { return nil }
-                if exactSession == nil {
-                    guard active else { return nil }
-                    _ = agentModeVM.session(for: tabID)
-                }
-                let intake = agentModeVM.prepareAttachmentIntake(tabID: tabID, admission: { attachmentAdmission(tabID) })
                 return { urls in await intake(urls, []) }
+            },
+            acknowledgeAttachmentNotice: { notice in
+                guard isCurrent(), let exactSession else { return }
+                agentModeVM.acknowledgeAttachmentNotice(notice, session: exactSession)
             },
             removePendingAttachment: { tabID, attachmentID in
                 guard tabID == currentTabID, attachmentAdmission(tabID), let exactSession,
-                      agentModeVM.sessions[tabID] === exactSession, !exactSession.bindingTransitionInProgress
+                      agentModeVM.sessions[tabID] === exactSession, agentModeVM.allowsAttachmentIntake(exactSession)
                 else { return }
                 agentModeVM.removePendingFileAttachment(tabID: tabID, attachmentID: attachmentID)
             },

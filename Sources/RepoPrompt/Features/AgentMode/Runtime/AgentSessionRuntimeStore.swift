@@ -309,13 +309,6 @@ final class AgentSessionRuntimeStore {
             for session in scope.sessions.values {
                 if let sessionID = session.activeAgentSessionID { sessionIDs.insert(sessionID) }
                 var attachments = session.pendingFileAttachments + session.attachmentsPendingProviderConsumptionCleanup
-                // Codex fallback detaches its reservation until the successor claims it.
-                for entry in session.codexFallbackQueue {
-                    attachments.append(contentsOf: entry.attachments)
-                }
-                if let dispatch = session.codexFallbackDispatchInFlight {
-                    attachments.append(contentsOf: dispatch.attachments)
-                }
                 switch session.attachmentTurnState {
                 case .idle: break
                 case let .reserved(_, turnAttachments), let .consumed(_, turnAttachments):

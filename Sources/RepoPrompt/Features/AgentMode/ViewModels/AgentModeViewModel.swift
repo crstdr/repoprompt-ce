@@ -15051,10 +15051,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     private func activeAttachmentDeliveryRefusal(for session: TabSession, attachments: [AgentFileAttachment]) -> String? {
-        guard !attachments.isEmpty, session.runState.isActive, session.selectedAgent != .codexExec else { return nil }
+        guard !attachments.isEmpty,
+              session.runState.isActive || session.activeRunOwnership != nil || session.terminalCommitInProgress
+        else { return nil }
         // Claude's wait-tool restart already sends a new turn with the original files.
         if session.runState == .waitingForUser, session.selectedAgent.usesClaudeNativeRuntime { return nil }
-        // Non-Codex steering/follow-up paths cannot yet own and recover a file-bearing payload.
+        // Active paths cannot yet own a file-bearing payload independently of the current turn's cleanup.
         return "Files are still attached to your draft. Send them after this turn finishes."
     }
 
@@ -15078,8 +15080,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         let session = session(for: tabID)
         let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard repromptedText == nil || isLocalComposerInput else { return .blocked(message: "Re-prompt is local composer input only.") }
-        let attachmentsToSend = session.pendingFileAttachments
-        let taggedFilesToSend = session.pendingTaggedFileAttachments
+        // A text-only MCP steer does not own the human composer's staged files.
+        let attachmentsToSend = isLocalComposerInput ? session.pendingFileAttachments : []
+        let taggedFilesToSend = isLocalComposerInput ? session.pendingTaggedFileAttachments : []
         if AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session) {
             return .blocked(message: AgentSessionLinkSendFailure.providerSwitchUnconfirmed.message)
         }
@@ -15223,8 +15226,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         {
             session.selectedWorkflow = nil
             selectedWorkflow = nil
-            session.pendingFileAttachments.removeAll()
-            session.pendingTaggedFileAttachments.removeAll()
+            if isLocalComposerInput {
+                session.pendingFileAttachments.removeAll()
+                session.pendingTaggedFileAttachments.removeAll()
+            }
         }
 
         if session.activeAgentSessionID != nil, !session.hasLoadedPersistedState {
