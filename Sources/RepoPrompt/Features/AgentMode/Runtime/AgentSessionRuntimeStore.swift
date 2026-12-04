@@ -193,6 +193,13 @@ final class AgentSessionRuntimeStore {
 
     private var scopes: [UUID: WeakScope] = [:]
 
+    private struct ComputerUseVetoKey: Hashable {
+        let workspaceID: UUID
+        let sessionID: UUID
+    }
+
+    private var computerUseRestoreVetos: Set<ComputerUseVetoKey> = []
+
     /// Retain the executable owner, not merely the weak writer census, through recovery.
     private var drainingHosts: [UUID: AgentSessionHostDrainRuntime] = [:]
 
@@ -378,6 +385,19 @@ final class AgentSessionRuntimeStore {
             store.acknowledgeDrain(for: self)
         }
 
+        func setComputerUseRestoreVeto(_ vetoed: Bool, sessionID: UUID, workspaceID: UUID) {
+            let key = ComputerUseVetoKey(workspaceID: workspaceID, sessionID: sessionID)
+            if vetoed {
+                store.computerUseRestoreVetos.insert(key)
+            } else {
+                store.computerUseRestoreVetos.remove(key)
+            }
+        }
+
+        func hasComputerUseRestoreVeto(for writer: WriterIdentity) -> Bool {
+            store.computerUseRestoreVetos.contains(.init(workspaceID: writer.workspaceID, sessionID: writer.sessionID))
+        }
+
         func resolveWriter(sessionID: UUID, expectedWorkspaceID: UUID? = nil) -> WriterResolution {
             store.resolveWriter(sessionID: sessionID, expectedWorkspaceID: expectedWorkspaceID)
         }
@@ -526,7 +546,20 @@ final class AgentSessionRuntimeStore {
         private(set) var isAwaitingWorkspaceAdoption = false
 
         func setWorkspaceAdoptionPending(_ pending: Bool) {
+            guard isAwaitingWorkspaceAdoption != pending else { return }
+            if pending {
+                for session in sessions.values {
+                    session.captureComputerUseForRetirement()
+                }
+            }
             isAwaitingWorkspaceAdoption = pending
+            for session in sessions.values {
+                if pending {
+                    fenceComputerUseOnWriterLoss(session)
+                } else if !isRetiring {
+                    session.forgetRetiringComputerUseIntent()
+                }
+            }
         }
 
         private(set) var isRetiring = false
@@ -534,7 +567,21 @@ final class AgentSessionRuntimeStore {
 
         /// Called before yielding to teardown. This does not invalidate originating IO tokens.
         func beginRetirement() {
+            guard !isRetiring else { return }
+            for session in sessions.values {
+                session.captureComputerUseForRetirement()
+            }
             isRetiring = true
+            for session in sessions.values {
+                fenceComputerUseOnWriterLoss(session)
+            }
+        }
+
+        private func fenceComputerUseOnWriterLoss(_ session: AgentTabSession) {
+            if session.codexControllerFeatureState?.computerUseEnabled == true || session.pendingCodexComputerUseActivation != nil {
+                session.codexController?.revokeComputerUseAutoApproval()
+            }
+            session.invalidateComputerUseParent()
         }
 
         /// Legacy prepared-owner compatibility. Its existing callers have not installed the
@@ -578,7 +625,11 @@ final class AgentSessionRuntimeStore {
         private(set) var sessions: [UUID: AgentTabSession] = [:]
         private var releasedSessionTabIDs: Set<UUID> = []
         fileprivate struct LiveClaim {
-            let sessionID: UUID?
+            let binding: AgentPersistentSessionBindingIdentity?
+            var sessionID: UUID? {
+                binding?.sessionID
+            }
+
             let incarnationID = UUID()
         }
 
@@ -592,7 +643,11 @@ final class AgentSessionRuntimeStore {
         func replaceSessions(_ replacement: [UUID: AgentTabSession]) {
             guard !hasReleasedWriterClaims || replacement.isEmpty else { return }
             let previous = sessions
-            sessions = replacement.filter { !releasedSessionTabIDs.contains($0.key) }
+            let admitted = replacement.filter { !releasedSessionTabIDs.contains($0.key) }
+            for (tabID, session) in previous where admitted[tabID] !== session {
+                fenceComputerUseOnWriterLoss(session)
+            }
+            sessions = admitted
             for (tabID, session) in previous where sessions[tabID] !== session {
                 store.refreshBindingObservation(for: session)
                 updateLiveSessionBindingIndex(tabID: tabID)
@@ -642,19 +697,32 @@ final class AgentSessionRuntimeStore {
         }
 
         fileprivate func updateLiveSessionBindingIndex(tabID: UUID) {
-            if let previous = liveClaimByTabID.removeValue(forKey: tabID)?.sessionID {
-                liveTabIDsBySessionID[previous]?.remove(tabID)
-                if liveTabIDsBySessionID[previous]?.isEmpty == true {
-                    liveTabIDsBySessionID.removeValue(forKey: previous)
+            let previous = liveClaimByTabID.removeValue(forKey: tabID)?.binding
+            if let sessionID = previous?.sessionID {
+                liveTabIDsBySessionID[sessionID]?.remove(tabID)
+                if liveTabIDsBySessionID[sessionID]?.isEmpty == true {
+                    liveTabIDsBySessionID.removeValue(forKey: sessionID)
                 }
             }
             if let session = sessions[tabID] {
                 // Unbound members need the same ABA fence as persistent writers. They never
                 // enter the reverse session-ID index or resolve as a persistent Writer.
-                let current = session.activeAgentSessionID
-                liveClaimByTabID[tabID] = LiveClaim(sessionID: current)
+                let binding = session.persistentSessionBindingIdentity
+                if previous != nil, previous != binding { fenceComputerUseOnWriterLoss(session) }
+                liveClaimByTabID[tabID] = LiveClaim(binding: binding)
+                if let current = binding?.sessionID {
+                    liveTabIDsBySessionID[current, default: []].insert(tabID)
+                    if store.hasOtherClaim(sessionID: current, scope: self, session: session) {
+                        // Replies already admitted by either holder may be queued at the transport.
+                        for reference in store.scopes.values {
+                            guard let scope = reference.value else { continue }
+                            for claimantTabID in scope.liveSessionTabIDs(for: current) {
+                                if let claimant = scope.sessions[claimantTabID] { scope.fenceComputerUseOnWriterLoss(claimant) }
+                            }
+                        }
+                    }
+                }
                 noteSettlementChanged()
-                if let current { liveTabIDsBySessionID[current, default: []].insert(tabID) }
                 if session.pendingHandoff.providerSwitchAcceptedID != nil {
                     linkExecution?.providerSwitchReconcileConfirmation(for: session)
                 }

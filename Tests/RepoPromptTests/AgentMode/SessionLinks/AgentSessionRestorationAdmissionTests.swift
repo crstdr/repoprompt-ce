@@ -42,6 +42,170 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         XCTAssertTrue(reopened.providerRequests.events.isEmpty, "Opening an empty session must not start a provider")
     }
 
+    func testComputerUseOffBeforeHydrationClearsSavedIntentWithoutLosingTranscript() async throws {
+        let fixture = try await makeFixture()
+        let created = await fixture.vm.createAndActivateSessionTab()
+        let tabID = try XCTUnwrap(created)
+        let sessionID = try XCTUnwrap(fixture.vm.sessions[tabID]?.activeAgentSessionID)
+        let workspace = try await persistCarrier(fixture)
+        await disposeForFreshRuntimeReopen(fixture)
+        let url = sessionFile(root: fixture.root, sessionID: sessionID)
+        var saved = try JSONDecoder().decode(AgentSession.self, from: Data(contentsOf: url))
+        saved.agentKind = AgentProviderKind.codexExec.rawValue
+        saved.computerUseIntent = .codexPromptingOnly
+        saved.transcript = AgentTranscriptIO.importLegacyItems([.user("Keep this history")], terminalState: .completed)
+        _ = try await fixture.writer.saveAgentSession(saved, for: workspace)
+        let reopened = try await makeFixture(root: fixture.root, workspace: workspace)
+        let unhydrated = reopened.vm.session(for: tabID)
+        unhydrated.selectedAgent = .codexExec
+        XCTAssertFalse(unhydrated.qualifiedRestorationReadiness.isAuthoritative)
+        XCTAssertEqual(reopened.vm.submitUserTurn(text: "/computer-use off", tabID: tabID), .submitted)
+        XCTAssertFalse(unhydrated.qualifiedRestorationReadiness.isAuthoritative)
+        let untouched = try JSONDecoder().decode(AgentSession.self, from: Data(contentsOf: url))
+        XCTAssertEqual(untouched.computerUseIntent, .codexPromptingOnly)
+        reopened.vm.test_removeSession(tabID: tabID)
+        let hydrated = await reopened.vm.ensureSessionReady(tabID: tabID)
+        XCTAssertFalse(hydrated === unhydrated, "A replacement writer must inherit the in-memory veto")
+        XCTAssertTrue(hydrated.qualifiedRestorationReadiness.isAuthoritative)
+        XCTAssertFalse(hydrated.isCodexComputerUseArmed)
+        try await AsyncTestWait.waitUntil("Hydration saves the cleared intent", timeout: 4) {
+            guard let bytes = try? Data(contentsOf: url), let payload = try? JSONDecoder().decode(AgentSession.self, from: bytes) else { return false }
+            return payload.computerUseIntent == nil
+        }
+        let disk = try JSONDecoder().decode(AgentSession.self, from: Data(contentsOf: url))
+        XCTAssertNil(disk.computerUseIntent)
+        XCTAssertTrue(disk.toLiveItems().contains { $0.text == "Keep this history" })
+        XCTAssertFalse(unhydrated.isCodexComputerUseArmed)
+        XCTAssertTrue(reopened.providerRequests.events.isEmpty)
+    }
+
+    func testComposerComputerUseOffVetoSurvivesWriterReplacement() async throws {
+        let settings = GlobalSettingsStore.shared
+        let original = settings.scalarPreferences
+        defer { settings.scalarPreferences = original }
+        settings.updateAgentModeScalar(commit: false) {
+            $0.computerUseMasterEnabled = true
+            $0.codexComputerUseEnabled = true
+            $0.computerUseSubagentEnabled = true
+        }
+        for provider: AgentProviderKind in [.codexExec, .claudeCode] {
+            let root = try makeRoot()
+            let tabID = UUID()
+            let sessionID = UUID()
+            let workspace = makeWorkspace(root: root, tabID: tabID, sessionID: sessionID)
+            let fixture = try await makeFixture(root: root, workspace: workspace, computerUsePreflight: { nil })
+            var saved = AgentSession(id: sessionID, workspaceID: workspace.id, composeTabID: tabID, name: "Saved chat", agentKind: provider.rawValue)
+            _ = try await fixture.writer.saveAgentSession(saved, for: workspace)
+            let session = await fixture.vm.ensureSessionReady(tabID: tabID)
+            session.selectedAgent = provider
+            session.permissionProfile = .providerOverride(.codex(.autoReview))
+            fixture.vm.test_setCurrentTabIDOverride(tabID)
+            saved.agentModel = session.selectedModelRaw
+            if provider == .codexExec {
+                saved.computerUseIntent = .codexPromptingOnly
+                session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date(), rememberable: true)
+            } else {
+                saved.computerUseIntent = .helperPromptingOnly
+                saved.computerUseHelperConsentID = settings.computerUseHelperConsentID
+                let parent = try XCTUnwrap(session.computerUseParentIdentity)
+                session.computerUseParentGrant = AppDomainRuntimeComposition.computerUseHelper.issueGrant(for: parent)
+            }
+            let url = try await fixture.writer.saveAgentSession(saved, for: workspace)
+            XCTAssertTrue(fixture.vm.computerUseComposerProps(session: session).isOn)
+            await fixture.vm.toggleComputerUse(tabID: tabID, expectedSessionIdentity: ObjectIdentifier(session))
+            fixture.vm.test_removeSession(tabID: tabID)
+            let replacement = await fixture.vm.ensureSessionReady(tabID: tabID)
+            XCTAssertFalse(replacement === session)
+            XCTAssertFalse(fixture.vm.computerUseComposerProps(session: replacement).isOn)
+            try await AsyncTestWait.waitUntil("Replacement saves revoked intent", timeout: 4) {
+                guard let bytes = try? Data(contentsOf: url), let payload = try? JSONDecoder().decode(AgentSession.self, from: bytes) else { return false }
+                return payload.computerUseIntent == nil
+            }
+        }
+    }
+
+    func testRoutedHydrationRejectsStorageExpiredDuringComputerUsePreflight() async throws {
+        let root = try makeRoot()
+        let tabID = UUID()
+        let sessionID = UUID()
+        let workspace = makeWorkspace(root: root, tabID: tabID, sessionID: sessionID)
+        let settings = GlobalSettingsStore.shared
+        let original = settings.scalarPreferences
+        defer { settings.scalarPreferences = original }
+        settings.updateAgentModeScalar(commit: false) {
+            $0.computerUseMasterEnabled = true
+            $0.codexComputerUseEnabled = true
+        }
+        var expireRoute: (() async -> Void)?
+        let fixture = try await makeFixture(root: root, workspace: workspace, computerUsePreflight: {
+            await expireRoute?()
+            return nil
+        })
+        var saved = AgentSession(id: sessionID, workspaceID: workspace.id, composeTabID: tabID, name: "Routed chat", agentKind: AgentProviderKind.codexExec.rawValue)
+        saved.computerUseIntent = .codexPromptingOnly
+        _ = try await fixture.writer.saveAgentSession(saved, for: workspace)
+        let session = fixture.vm.session(for: tabID)
+        session.permissionProfile = .providerOverride(.codex(.autoReview))
+        var expired = false
+        expireRoute = { [manager = fixture.manager, weak vm = fixture.vm] in
+            expired = true
+            XCTAssertFalse(session.qualifiedRestorationReadiness.isAuthoritative, "Preflight must not publish authority")
+            XCTAssertFalse(session.permitsBoundOperationAndSave)
+            var moved = workspace
+            moved.customStoragePath = root.appendingPathComponent("moved")
+            manager.workspaces = [moved]
+            let concurrent = await vm?.activateRoutedAgentSession(tabID: tabID, sessionID: sessionID, workspace: moved, workspaceLink: true)
+            XCTAssertNotEqual(concurrent, .ready, "Another caller cannot admit the old payload while preflight is suspended")
+        }
+        let result = await fixture.vm.activateRoutedAgentSession(tabID: tabID, sessionID: sessionID, workspace: workspace, workspaceLink: true)
+        XCTAssertTrue(expired, "The test must reach the restore preflight")
+        XCTAssertEqual(result, .sessionNotFound)
+        XCTAssertFalse(session.isCodexComputerUseArmed)
+        XCTAssertFalse(session.qualifiedRestorationReadiness.isAuthoritative)
+        let moved = try XCTUnwrap(fixture.manager.workspace(withID: workspace.id))
+        let retry = await fixture.vm.activateRoutedAgentSession(tabID: tabID, sessionID: sessionID, workspace: moved, workspaceLink: true)
+        XCTAssertEqual(retry, .sessionNotFound, "An empty successor location cannot reuse the old payload")
+        XCTAssertTrue(fixture.providerRequests.events.isEmpty)
+    }
+
+    func testOrdinaryHydrationWithdrawsReadinessWhenStorageExpiresDuringComputerUsePreflight() async throws {
+        let root = try makeRoot()
+        let tabID = UUID()
+        let sessionID = UUID()
+        let workspace = makeWorkspace(root: root, tabID: tabID, sessionID: sessionID)
+        let settings = GlobalSettingsStore.shared
+        let original = settings.scalarPreferences
+        defer { settings.scalarPreferences = original }
+        settings.updateAgentModeScalar(commit: false) {
+            $0.computerUseMasterEnabled = true
+            $0.codexComputerUseEnabled = true
+        }
+        var expireStorage: (() -> Void)?
+        let fixture = try await makeFixture(root: root, workspace: workspace, computerUsePreflight: {
+            await Task.yield()
+            expireStorage?()
+            return nil
+        })
+        var saved = AgentSession(id: sessionID, workspaceID: workspace.id, composeTabID: tabID, name: "Saved chat", agentKind: AgentProviderKind.codexExec.rawValue)
+        saved.computerUseIntent = .codexPromptingOnly
+        _ = try await fixture.writer.saveAgentSession(saved, for: workspace)
+        let session = fixture.vm.session(for: tabID)
+        session.permissionProfile = .providerOverride(.codex(.autoReview))
+        var expired = false
+        expireStorage = { [manager = fixture.manager] in
+            expired = true
+            var moved = workspace
+            moved.customStoragePath = root.appendingPathComponent("moved")
+            manager.workspaces = [moved]
+            manager.activeWorkspace = moved
+        }
+        let restored = await fixture.vm.ensureSessionReady(tabID: tabID)
+        XCTAssertTrue(expired, "The test must reach the restore preflight")
+        XCTAssertFalse(restored.isCodexComputerUseArmed)
+        XCTAssertFalse(restored.qualifiedRestorationReadiness.isAuthoritative)
+        XCTAssertTrue(fixture.providerRequests.events.isEmpty)
+    }
+
     /// A restart after Save A has no in-memory record or carrying run. Hydration alone must take
     /// the durable accepted marker to the provider-free Save B without any provider call.
     func testRestartWithDurableAcceptedHandoverFinishesConfirmationWithoutProvider() async throws {
@@ -1864,7 +2028,10 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         )
     }
 
-    private func makeFixture(root suppliedRoot: URL? = nil, workspace suppliedWorkspace: WorkspaceModel? = nil) async throws -> Fixture {
+    private func makeFixture(
+        root suppliedRoot: URL? = nil, workspace suppliedWorkspace: WorkspaceModel? = nil,
+        computerUsePreflight: (() async -> String?)? = nil
+    ) async throws -> Fixture {
         let root = try suppliedRoot ?? makeRoot()
         let workspace = suppliedWorkspace ?? makeWorkspace(root: root)
         let files = WorkspaceFilesViewModel()
@@ -1898,7 +2065,8 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
                 throw CocoaError(.featureUnsupported)
             },
             connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
-            mcpServerEnabler: { false }
+            mcpServerEnabler: { false }, testCodexComputerUseRuntimePreflight: computerUsePreflight,
+            testCodexComputerUseCompanionReady: { computerUsePreflight != nil }, testCodexComputerUseReservedEntryExists: { false }
         )
         vm.workspaceManager = manager
         vm.promptManager = prompt

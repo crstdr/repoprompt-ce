@@ -66,12 +66,14 @@ final class ComputerUseHelperCoordinator {
     final class Grant {
         let parent: Parent
         fileprivate let policyEpoch: UUID
+        fileprivate let remainsCurrent: (() -> Bool)?
         fileprivate var revoked = false
         fileprivate var noticePending = true
 
-        fileprivate init(parent: Parent, policyEpoch: UUID) {
+        fileprivate init(parent: Parent, policyEpoch: UUID, remainsCurrent: (() -> Bool)?) {
             self.parent = parent
             self.policyEpoch = policyEpoch
+            self.remainsCurrent = remainsCurrent
         }
     }
 
@@ -102,12 +104,12 @@ final class ComputerUseHelperCoordinator {
         holder?.phase
     }
 
-    func issueGrant(for parent: Parent) -> Grant {
-        Grant(parent: parent, policyEpoch: policyEpoch)
+    func issueGrant(for parent: Parent, remainsCurrent: (() -> Bool)? = nil) -> Grant {
+        Grant(parent: parent, policyEpoch: policyEpoch, remainsCurrent: remainsCurrent)
     }
 
     func allows(_ grant: Grant, parent: Parent) -> Bool {
-        grant.policyEpoch == policyEpoch && !grant.revoked && grant.parent == parent
+        grant.policyEpoch == policyEpoch && !grant.revoked && grant.parent == parent && grant.remainsCurrent?() != false
     }
 
     func takeNotice(for grant: Grant, parent: Parent) -> String? {

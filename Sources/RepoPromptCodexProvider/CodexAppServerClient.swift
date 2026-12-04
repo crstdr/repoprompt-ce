@@ -1368,7 +1368,8 @@ package actor CodexAppServerClient {
         params: [String: Any]?,
         timeout: TimeInterval?,
         useDefaultTimeout: Bool,
-        onMutationUnsettled: (@Sendable (_ generation: UInt64) -> Void)? = nil
+        onMutationUnsettled: (@Sendable (_ generation: UInt64) -> Void)? = nil,
+        writeAdmission: (@Sendable () -> Bool)? = nil
     ) async throws -> [String: Any] {
         try await request(
             method: method,
@@ -1376,7 +1377,8 @@ package actor CodexAppServerClient {
             timeout: timeout,
             useDefaultTimeout: useDefaultTimeout,
             onMutationUnsettled: onMutationUnsettled,
-            fence: .standalone
+            fence: .standalone,
+            writeAdmission: writeAdmission
         )
     }
 
@@ -1398,7 +1400,8 @@ package actor CodexAppServerClient {
         timeout: TimeInterval?,
         useDefaultTimeout: Bool,
         onMutationUnsettled: (@Sendable (_ generation: UInt64) -> Void)?,
-        fence: WriteFence
+        fence: WriteFence,
+        writeAdmission: (@Sendable () -> Bool)? = nil
     ) async throws -> [String: Any] {
         try Task.checkCancellation()
         guard let activeTransport, !didTerminateTransport else {
@@ -1438,7 +1441,7 @@ package actor CodexAppServerClient {
                     return
                 }
                 do {
-                    try sendJSONLine(payload, method: method)
+                    try sendJSONLine(payload, method: method, writeAdmission: writeAdmission)
                 } catch {
                     failPendingRequestIfPresent(id: requestID, error: error)
                 }
@@ -1449,13 +1452,15 @@ package actor CodexAppServerClient {
     }
 
     /// A normal return acknowledges a write to the originating transport, not provider action.
-    package func respondToServerRequest(receipt: CodexServerRequestReceipt, result: [String: Any]) throws {
+    package func respondToServerRequest(
+        receipt: CodexServerRequestReceipt, result: [String: Any], writeAdmission: (@Sendable () -> Bool)? = nil
+    ) throws {
         try validateServerRequestOrigin(receipt)
         let payload: [String: Any] = [
             "id": receipt.requestID.jsonValue,
             "result": result
         ]
-        try sendJSONLine(payload, method: nil)
+        try sendJSONLine(payload, method: nil, writeAdmission: writeAdmission)
     }
 
     package func respondToServerRequestError(
@@ -2221,7 +2226,7 @@ package actor CodexAppServerClient {
     ///
     /// Related:
     /// - ClaudeNativeProcessSessionController.sendLine (reference atomic write pattern)
-    private func sendJSONLine(_ payload: [String: Any], method: String?) throws {
+    private func sendJSONLine(_ payload: [String: Any], method: String?, writeAdmission: (@Sendable () -> Bool)? = nil) throws {
         guard let activeTransport, !didTerminateTransport else {
             throw lastTransportFailure ?? ClientError.processNotRunning
         }
@@ -2238,6 +2243,11 @@ package actor CodexAppServerClient {
         var frame = data
         frame.append(0x0A)
         let generation = activeTransport.generation
+        // Admit the completed frame on the transport actor, not on a caller that can
+        // be suspended in its mailbox. Nothing can suspend before handing it to the writer.
+        if let writeAdmission {
+            guard !Task.isCancelled, writeAdmission() else { throw CancellationError() }
+        }
         do {
             try writeFrameHandler(stdinDescriptor, frame)
         } catch let error as FDWriteError {

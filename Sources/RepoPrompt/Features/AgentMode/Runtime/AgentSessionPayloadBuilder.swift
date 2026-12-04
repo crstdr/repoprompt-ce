@@ -3,6 +3,7 @@ import Foundation
 import MCP
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
 
 /// Frozen payload construction and configured-creation stamps. Provider coordinators and
 /// presentation objects do not participate in serializing a session's owned state.
@@ -65,6 +66,9 @@ enum AgentSessionPayloadBuilder {
             worktreeMergeOperations: session.worktreeMergeOperations
         )
         applyCodexPersistence(from: session, to: &agentSession)
+        if session.activeAgentSessionID == sessionID, session.persistentSessionBindingIdentity?.workspaceID == workspaceID {
+            applyComputerUseIntent(from: session, to: &agentSession)
+        }
         return agentSession
     }
 
@@ -118,6 +122,7 @@ enum AgentSessionPayloadBuilder {
         payload.periodicIdleWakeIntervalSeconds = AgentSessionLinkPeriodicWakeInterval.normalized(session.oversight.periodicIdleWakeIntervalSeconds)
         payload.parentSessionID = session.parentSessionID
         payload.purpose = session.purpose
+        applyComputerUseIntent(from: session, to: &payload)
         payload.createdByOverseerSessionID = session.createdByOverseerSessionID
         payload.ownedSubagentOf = session.ownedSubagentOf
         payload.organizationalParentID = session.organizationalParentID
@@ -134,6 +139,13 @@ enum AgentSessionPayloadBuilder {
         payload.pendingHandoffDefersProviderLockUntilSend = session.pendingHandoff.defersProviderLockUntilSend
         payload.pendingHandoffExecutionLocationFailure = session.pendingHandoff.executionLocationFailure
         applyCodexPersistence(from: session, to: &payload)
+    }
+
+    private static func applyComputerUseIntent(from session: AgentTabSession, to payload: inout AgentSession) {
+        let intent = session.rememberedComputerUseIntent
+        let helperConsentID = intent == .helperPromptingOnly ? GlobalSettingsStore.shared.computerUseHelperConsentID : nil
+        payload.computerUseIntent = intent == .helperPromptingOnly && helperConsentID == nil ? nil : intent
+        payload.computerUseHelperConsentID = helperConsentID
     }
 
     static func applyCodexPersistence(

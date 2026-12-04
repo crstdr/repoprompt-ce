@@ -504,6 +504,20 @@ extension AgentModeViewModel {
     struct CodexComputerUseActivation: Equatable {
         let id: UUID
         let createdAt: Date
+        let rememberable: Bool
+        let restoredWriter: AgentSessionRuntimeStore.WriterIdentity?
+        let restoredPreferenceRevision: UInt64?
+
+        init(
+            id: UUID, createdAt: Date, rememberable: Bool = false,
+            restoredWriter: AgentSessionRuntimeStore.WriterIdentity? = nil, restoredPreferenceRevision: UInt64? = nil
+        ) {
+            self.id = id
+            self.createdAt = createdAt
+            self.rememberable = rememberable
+            self.restoredWriter = restoredWriter
+            self.restoredPreferenceRevision = restoredPreferenceRevision
+        }
     }
 
     struct NativeSlashPreparedUserTurn: Equatable {

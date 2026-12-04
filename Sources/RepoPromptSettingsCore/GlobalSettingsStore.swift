@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import os
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptFoundation
@@ -89,6 +90,31 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         ComputerUseHelperPolicy(agentMode: scalarPreferences.agentMode)
     }
 
+    /// Saved helper intent references this revision rather than a live grant. A policy toggle
+    /// invalidates dormant chats without rewriting every session document.
+    package var computerUseHelperConsentID: UUID? {
+        computerUseHelperPolicy.enabled ? scalarPreferences.agentMode?.computerUseHelperConsentID : nil
+    }
+
+    package func initializeComputerUseHelperConsentID() {
+        guard computerUseHelperPolicy.enabled, computerUseHelperConsentID == nil else { return }
+        updateAgentModeScalar(commit: true) { $0.computerUseHelperConsentID = UUID() }
+    }
+
+    /// Start-up loads the last committed consent unchanged; a running store must not
+    /// install older consent from a reloaded, imported, or recovered document.
+    private func installReloadedScalarPreferences(_ loaded: GlobalScalarPreferences) -> Bool {
+        var installed = loaded
+        let helper = ComputerUseHelperPolicy(agentMode: loaded.agentMode)
+        if !helper.enabled || !computerUseHelperPolicy.enabled
+            || loaded.agentMode?.computerUseHelperConsentID != computerUseHelperConsentID
+        {
+            installed.agentMode?.computerUseHelperConsentID = nil
+        }
+        scalarPreferences = installed
+        return installed != loaded
+    }
+
     private let computerUseHelperPolicySubject = PassthroughSubject<ComputerUseHelperPolicy, Never>()
     package var computerUseHelperPolicyChanges: AnyPublisher<ComputerUseHelperPolicy, Never> {
         computerUseHelperPolicySubject.eraseToAnyPublisher()
@@ -99,6 +125,17 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         computerUseMasterSubject.eraseToAnyPublisher()
     }
 
+    /// Process-local fence for Computer Use intent being rehydrated across an await.
+    private nonisolated let computerUsePreferenceRevisionLock = OSAllocatedUnfairLock(initialState: UInt64(0))
+
+    package nonisolated var computerUsePreferenceRevision: UInt64 {
+        computerUsePreferenceRevisionLock.withLock { $0 }
+    }
+
+    package nonisolated func makeComputerUsePreferenceRevisionReader() -> @Sendable () -> UInt64 {
+        { [computerUsePreferenceRevisionLock] in computerUsePreferenceRevisionLock.withLock { $0 } }
+    }
+
     package var scalarPreferences = GlobalScalarPreferences() {
         didSet {
             let paused = automaticWakesPaused()
@@ -107,11 +144,18 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
             }
             // Settings installation and UI updates both revoke live authority on master-off.
             let masterEnabled = computerUseMasterEnabled
-            if masterEnabled != (oldValue.agentMode?.computerUseMasterEnabled ?? true) {
+            let masterChanged = masterEnabled != (oldValue.agentMode?.computerUseMasterEnabled ?? true)
+            if masterChanged || scalarPreferences.agentMode?.codexComputerUseEnabled != oldValue.agentMode?.codexComputerUseEnabled {
+                computerUsePreferenceRevisionLock.withLock { $0 &+= 1 }
+            }
+            if masterChanged {
                 computerUseMasterSubject.send(masterEnabled)
             }
             let helper = computerUseHelperPolicy
-            if helper != ComputerUseHelperPolicy(agentMode: oldValue.agentMode) {
+            let previousHelperConsentID = oldValue.agentMode?.computerUseHelperConsentID
+            if helper != ComputerUseHelperPolicy(agentMode: oldValue.agentMode)
+                || (previousHelperConsentID != nil && previousHelperConsentID != computerUseHelperConsentID)
+            {
                 computerUseHelperPolicySubject.send(helper)
             }
         }
@@ -1682,7 +1726,12 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
     ) {
         updateScalarPreferences(commit: commit) { preferences in
             var settings = preferences.agentMode ?? GlobalScalarPreferences.AgentModeSettings()
+            let wasEnabled = ComputerUseHelperPolicy(agentMode: settings).enabled
             mutation(&settings)
+            let isEnabled = ComputerUseHelperPolicy(agentMode: settings).enabled
+            if wasEnabled != isEnabled {
+                settings.computerUseHelperConsentID = isEnabled ? UUID() : nil
+            }
             preferences.agentMode = settings
         }
     }
@@ -2290,7 +2339,13 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         chatSettings = migratedContextBuilderState.chatSettings
         agentModelsSettingsByWorkspaceID = document.agentModelsSettings
         globalDefaults = migratedContextBuilderState.globalDefaults
-        scalarPreferences = migratedContextBuilderState.scalarPreferences
+        let repairedComputerUseConsent: Bool
+        if notifyAgentModelsChanges {
+            repairedComputerUseConsent = installReloadedScalarPreferences(migratedContextBuilderState.scalarPreferences)
+        } else {
+            scalarPreferences = migratedContextBuilderState.scalarPreferences
+            repairedComputerUseConsent = false
+        }
         let seededFileSystemDefaults = Self.seedFileSystemGlobalIgnoreDefaults(in: &scalarPreferences)
         let disabledInvalidSync = disableInvalidLoadedAgentModelsSyncState()
         if shouldSyncTelemetryMirror {
@@ -2301,6 +2356,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         persistenceBlockReason = fileStore.blockReason
         if persistenceBlockReason == nil,
            migratedContextBuilderState.didChange
+           || repairedComputerUseConsent
            || seededFileSystemDefaults
            || disabledInvalidSync
            || needsSchemaVersionUpgrade
@@ -2406,27 +2462,30 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
             chatSettings = migratedContextBuilderState.chatSettings
             agentModelsSettingsByWorkspaceID = document.agentModelsSettings
             globalDefaults = migratedContextBuilderState.globalDefaults
-            scalarPreferences = migratedContextBuilderState.scalarPreferences
+            let repairedComputerUseConsent = installReloadedScalarPreferences(migratedContextBuilderState.scalarPreferences)
             let seededFileSystemDefaults = Self.seedFileSystemGlobalIgnoreDefaults(in: &scalarPreferences)
             let disabledInvalidSync = disableInvalidLoadedAgentModelsSyncState()
             syncTelemetryMirrorFromLoadedSettings(scalarPreferences)
             codeMapsGloballyDisabled = globalDefaults.codeMapsGloballyDisabled ?? false
             nonGitCodeMapsEnabled = globalDefaults.nonGitCodeMapsEnabled ?? false
             persistenceBlockReason = fileStore.blockReason
+            var repairSaveSucceeded = true
             if persistenceBlockReason == nil,
                migratedContextBuilderState.didChange
+               || repairedComputerUseConsent
                || seededFileSystemDefaults
                || disabledInvalidSync
                || needsSchemaVersionUpgrade
             {
-                saveStartupMigration(includeModelSelectionRepair: disabledInvalidSync)
+                let saved = saveStartupMigration(includeModelSelectionRepair: disabledInvalidSync)
+                if repairedComputerUseConsent { repairSaveSucceeded = saved }
             }
             postInstalledAgentModelsChanges(
                 oldGlobalProfile: oldGlobalProfile,
                 oldWorkspaceSettings: oldWorkspaceSettings
             )
             emit(.settingsInstalled)
-            return true
+            return repairSaveSucceeded
         } catch {
             persistenceBlockReason = fileStore.blockReason
             print("⚠️ Failed to reload global settings JSON at \(fileStore.fileURL.path): \(error)")

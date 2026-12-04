@@ -166,6 +166,13 @@ extension AgentSavedSessionTargetLoader {
             }
         }
         guard let payload else { return failLoading(.lookup(.missing)) }
+        let codex = scope.executableHost?.codexCoordinator
+        let preflight: AgentSessionHydrationRuntime.ComputerUseRestorePreflight? = if let codex {
+            await AgentSessionHydrationRuntime.preflightComputerUseRestore(for: payload.persistedSession, workspace: workspace, codex: codex)
+        } else { nil }
+        guard !Task.isCancelled, hydration.isCurrent, isStillAuthorized(), available(), !storage.isSuppressed(),
+              catalog.isCurrent(target), let current = storage.workspace, sameStorage(current, workspace)
+        else { return failLoading(.lookup(.changed)) }
         // The earlier disk metadata is not a newer placement authority than this payload. Only
         // freshly sampled catalog metadata may override payload placement at this commit point.
         let currentMetadata = catalog.currentMetadata(sessionID, workspace.id)?.entry
@@ -181,6 +188,11 @@ extension AgentSavedSessionTargetLoader {
             return .failure(.init(reason: .lookup(.changed), effects: .hydratedClaimRetained))
         }
         scope.attachments.repairRetainedAttachmentPathsAfterHydration(session, sessionID: sessionID)
+        if let codex {
+            AgentSessionHydrationRuntime.restoreComputerUse(
+                from: payload.persistedSession, preflight: preflight, attempt: hydration, workspace: workspace, codex: codex
+            )
+        }
         switch writer.admitCommand() {
         case let .failure(reason): return .failure(.init(reason: .commandRejected(reason), effects: .loadingClaimRetained))
         case .success:

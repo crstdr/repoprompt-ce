@@ -83,6 +83,91 @@ final class GlobalSettingsPersistenceSafetyTests: XCTestCase {
         XCTAssertFalse(owner.allows(newest, parent: identity))
     }
 
+    func testSettingsReloadCannotReinstateAnOldHelperConsentID() throws {
+        let root = try makeTemporaryRoot()
+        let suite = "ComputerUseReload.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let fileStore = GlobalSettingsFileStore(fileURL: root.appendingPathComponent("settings.json"))
+        let settings = GlobalSettingsStore(defaults: defaults, fileStore: fileStore)
+        settings.updateAgentModeScalar(commit: true) { $0.computerUseSubagentEnabled = true }
+        let enabledDocument = try fileStore.load()
+        let oldConsent = try XCTUnwrap(settings.computerUseHelperConsentID)
+        var disabledDocument = enabledDocument
+        disabledDocument.scalarPreferences?.agentMode?.computerUseMasterEnabled = false
+        try fileStore.save(disabledDocument)
+        XCTAssertTrue(settings.reloadFromDisk())
+        XCTAssertNil(settings.computerUseHelperConsentID)
+        try fileStore.save(enabledDocument)
+        XCTAssertTrue(settings.reloadFromDisk())
+        XCTAssertNil(settings.computerUseHelperConsentID)
+        settings.initializeComputerUseHelperConsentID()
+        let newConsent = try XCTUnwrap(settings.computerUseHelperConsentID)
+        XCTAssertNotEqual(newConsent, oldConsent)
+
+        let secondFileStore = GlobalSettingsFileStore(fileURL: fileStore.fileURL)
+        let otherStore = GlobalSettingsStore(defaults: defaults, fileStore: secondFileStore)
+        otherStore.setComputerUseMasterEnabled(false)
+        otherStore.setComputerUseMasterEnabled(true)
+        XCTAssertNotNil(otherStore.computerUseHelperConsentID)
+        XCTAssertTrue(settings.reloadFromDisk())
+        XCTAssertNil(settings.computerUseHelperConsentID, "An unseen disable must invalidate dormant grants")
+        let repairedBytes = try Data(contentsOf: fileStore.fileURL)
+        XCTAssertTrue(otherStore.reloadFromDisk())
+        XCTAssertNil(otherStore.computerUseHelperConsentID)
+        XCTAssertTrue(settings.reloadFromDisk())
+        XCTAssertNil(settings.computerUseHelperConsentID)
+        XCTAssertEqual(try Data(contentsOf: fileStore.fileURL), repairedBytes, "Both stores converge without a second write")
+    }
+
+    func testFailedComputerUseConsentRepairStillNotifiesSettingsAndModelObservers() throws {
+        let root = try makeTemporaryRoot()
+        let suite = "ComputerUseReloadFailure.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let fileURL = root.appendingPathComponent("settings.json")
+        let writer = GlobalSettingsFileStore(fileURL: fileURL)
+        let workspaceID = UUID()
+        try writer.save(makeDocument())
+        var rejectedWrites = 0
+        let settings = GlobalSettingsStore(defaults: defaults, fileStore: GlobalSettingsFileStore(
+            fileURL: fileURL,
+            startupMigrationAtomicWriter: { _, _ in
+                rejectedWrites += 1
+                throw CocoaError(.fileWriteNoPermission)
+            }
+        ))
+        let attemptsBeforeReload = rejectedWrites
+        var updated = makeDocument(workspaceID: workspaceID, includeAgentModelsProfile: true)
+        updated.scalarPreferences?.agentMode = .init(computerUseSubagentEnabled: true)
+        updated.scalarPreferences?.agentMode?.computerUseHelperConsentID = UUID()
+        try writer.save(updated)
+        var settingsInstalled = 0
+        var notifiedModelChange = false
+        settings.eventHandler = { event, _ in
+            switch event {
+            case .agentModelsSettingsChanged(scope: .workspace(workspaceID)):
+                notifiedModelChange = true
+            case .settingsInstalled:
+                settingsInstalled += 1
+            default:
+                break
+            }
+        }
+
+        XCTAssertFalse(settings.reloadFromDisk())
+        XCTAssertEqual(rejectedWrites, attemptsBeforeReload + 1)
+        XCTAssertNil(settings.computerUseHelperConsentID)
+        XCTAssertTrue(notifiedModelChange)
+        XCTAssertEqual(settingsInstalled, 1)
+    }
+
     func testComputerUseMasterVetoOutranksLegacyEnvironmentAndDebugOverrides() {
         let environment = ["RP_CODEX_COMPUTER_USE": "true"]
         XCTAssertTrue(CodexComputerUseWorkflow.isEnabled(persistedValue: false, environment: environment))

@@ -282,6 +282,15 @@ struct AgentSession: Codable, Identifiable {
     /// Restricted launch provenance, independent of any live consent.
     var purpose: String?
 
+    enum ComputerUseIntent: String, Codable {
+        case codexPromptingOnly
+        case helperPromptingOnly
+    }
+
+    /// Remembered intent is not a live grant or an authorization to skip review.
+    var computerUseIntent: ComputerUseIntent?
+    var computerUseHelperConsentID: UUID?
+
     /// Immutable creation provenance for an overseer-created top-level lane.
     var createdByOverseerSessionID: UUID?
     var ownedSubagentOf: UUID?
@@ -431,6 +440,7 @@ struct AgentSession: Codable, Identifiable {
         self.claudeWakeCompactionSpentConversation = claudeWakeCompactionSpentConversation
         self.parentSessionID = parentSessionID
         self.purpose = purpose
+        computerUseIntent = nil
         self.createdByOverseerSessionID = createdByOverseerSessionID
         self.ownedSubagentOf = ownedSubagentOf
         self.organizationalParentID = organizationalParentID
@@ -490,6 +500,8 @@ struct AgentSession: Codable, Identifiable {
         case claudeWakeCompactionSpentConversation
         case parentSessionID
         case purpose
+        case computerUseIntent
+        case computerUseHelperConsentID
         case createdByOverseerSessionID
         case ownedSubagentOf
         case organizationalParentID
@@ -559,6 +571,8 @@ struct AgentSession: Codable, Identifiable {
         claudeWakeCompactionSpentConversation = try? container.decodeIfPresent(String.self, forKey: .claudeWakeCompactionSpentConversation)
         parentSessionID = try container.decodeIfPresent(UUID.self, forKey: .parentSessionID)
         purpose = try container.decodeIfPresent(String.self, forKey: .purpose)
+        computerUseIntent = try? container.decodeIfPresent(ComputerUseIntent.self, forKey: .computerUseIntent)
+        computerUseHelperConsentID = try? container.decodeIfPresent(UUID.self, forKey: .computerUseHelperConsentID)
         createdByOverseerSessionID = try container.decodeIfPresent(UUID.self, forKey: .createdByOverseerSessionID)
         ownedSubagentOf = try container.decodeIfPresent(UUID.self, forKey: .ownedSubagentOf)
         organizationalParentID = try container.decodeIfPresent(UUID.self, forKey: .organizationalParentID)

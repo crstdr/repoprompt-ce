@@ -49,7 +49,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             shouldManageCodexTooling: shouldManageCodexTooling,
             codexControllerFactory: { runID, _, _, _, _, _ in factory.make(runID: runID) },
             codexControllerFactoryWithComputerUse: { runID, _, _, _, _, _, enabled, _, _ in
-                factory.make(runID: runID, computerUseEnabled: enabled)
+                factory.make(runID: runID, computerUseEnabled: enabled.isEnabled)
             },
             mcpServerEnabler: mcpServerEnabler,
             testCodexManagedAuthRecovery: authRecovery,
@@ -131,7 +131,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             runtimeWorkspacePathsProvider: { _ in .uniform(nil) },
             codexControllerFactory: { runID, _, _, _, _, _, enabled, _, selection in
                 received.append(selection)
-                return factory.make(runID: runID, computerUseEnabled: enabled)
+                return factory.make(runID: runID, computerUseEnabled: enabled.isEnabled)
             },
             connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
             routeOwnerValidator: { _, _, _, _ in true },
@@ -164,7 +164,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             runtimeWorkspacePathsProvider: { _ in .uniform(nil) },
             codexControllerFactory: { runID, _, _, _, _, _, enabled, _, selection in
                 received.append(selection)
-                return factory.make(runID: runID, computerUseEnabled: enabled)
+                return factory.make(runID: runID, computerUseEnabled: enabled.isEnabled)
             },
             connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
             routeOwnerValidator: { _, _, _, _ in true },
@@ -1492,6 +1492,21 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         }
     }
 
+    func testComputerUseWriterLossRevokesBeforeAsyncCleanup() {
+        for adoptingWorkspace in [false, true] {
+            let store = AgentSessionRuntimeStore()
+            let scope = store.makeScope()
+            let session = AgentTabSession(tabID: UUID())
+            let controller = WedgeFakeCodexController(runID: UUID(), responses: [])
+            session.codexController = controller
+            session.codexControllerFeatureState = .init(computerUseEnabled: true, goalSupportEnabled: false, reasoningSummariesEnabled: false, memoriesEnabled: false)
+            scope.replaceSessions([session.tabID: session])
+            XCTAssertFalse(controller.computerUseAutoApprovalRevoked)
+            if adoptingWorkspace { scope.setWorkspaceAdoptionPending(true) } else { scope.replaceSessions([:]) }
+            XCTAssertTrue(controller.computerUseAutoApprovalRevoked, "The displaced controller must reject queued writes before cleanup starts")
+        }
+    }
+
     func testComputerUseProviderSwitchRevokesApprovalBeforeAsyncRetirement() async {
         let fixture = makeFixture([])
         let session = fixture.session
@@ -1822,7 +1837,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     ) -> CodexAgentModeCoordinator {
         let coordinator = CodexAgentModeCoordinator(
             windowID: 1, runtimeWorkspacePathsProvider: { _ in .uniform(nil) },
-            codexControllerFactory: { runID, _, _, _, _, _, enabled, _, _ in factory(runID, enabled) },
+            codexControllerFactory: { runID, _, _, _, _, _, enabled, _, _ in factory(runID, enabled.isEnabled) },
             connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
             shouldManageCodexTooling: false, computerUseRuntimeUnavailableMessage: { nil }, computerUseCompanionReady: { true },
             computerUseReservedEntryExists: { false },

@@ -450,7 +450,7 @@ final class AgentSessionPersistenceRuntime {
         // Build the persisted session only for the binding generation captured below.
         let canonicalItemCount = persistableSnapshot.canonicalVisibleRowCount
         let sessionName = composition?.displayName(tabID) ?? AgentSessionRestoreSupport.normalizedSessionTitle(nil)
-        let agentSession = AgentSessionPayloadBuilder.makePayload(
+        var agentSession = AgentSessionPayloadBuilder.makePayload(
             session: session, sessionID: sessionID, workspaceID: workspace.id,
             name: sessionName, snapshot: persistableSnapshot
         )
@@ -477,6 +477,10 @@ final class AgentSessionPersistenceRuntime {
             else {
                 return .deferred("The originating writer changed before persistence could commit.")
             }
+        }
+        if writer.scope.hasComputerUseRestoreVeto(for: writer.identity) {
+            agentSession.computerUseIntent = nil
+            agentSession.computerUseHelperConsentID = nil
         }
         let preparedWrite: AgentSessionSaveRuntime.PreparedWrite
         do {
@@ -521,6 +525,9 @@ final class AgentSessionPersistenceRuntime {
             }
             guard permits(expectation, tabID: tabID) else {
                 return .deferred("The originating writer changed after persistence committed.")
+            }
+            if receipt.payload.computerUseIntent == nil {
+                writer.scope.setComputerUseRestoreVeto(false, sessionID: sessionID, workspaceID: workspace.id)
             }
             presentation?.didCommit(session, receipt, canonicalItemCount)
             #if DEBUG
@@ -643,7 +650,7 @@ final class AgentSessionPersistenceRuntime {
         // Project after the last suspension, with no await before the commit token and prepared
         // write capture the source revision: rows added during the workspace read are then part
         // of the payload instead of being overwritten by its receipt.
-        let projectedPayload: AgentSession
+        var projectedPayload: AgentSession
         if let rebuildPayload {
             guard let rebuilt = rebuildPayload() else {
                 return .failure(.init(operation: .save, tabID: session.tabID, message: "The provider-switch confirmation projection is stale."))
@@ -652,6 +659,8 @@ final class AgentSessionPersistenceRuntime {
         } else {
             projectedPayload = payload
         }
+        projectedPayload.computerUseIntent = nil
+        projectedPayload.computerUseHelperConsentID = nil
         let projectedItemCount = rebuildPayload == nil ? canonicalItemCount : projectedPayload.effectiveCanonicalItemCount
         guard let token = makeSaveCommitToken(for: session, workspace: workspace),
               token.binding == writer.binding,

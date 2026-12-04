@@ -10,6 +10,107 @@ import XCTest
 
 @MainActor
 final class CodexIntegratedRunExecutionAdapterTests: XCTestCase {
+    func testRestoredComputerUseReplyRefusesFullAccessBeforeWireWrite() async throws {
+        let sandbox = OSAllocatedUnfairLock(initialState: CodexAgentToolPreferences.SandboxMode.readOnly)
+        let options = CodexNativeSessionController.Options.agentModeDefault(
+            sandboxModeProvider: { sandbox.withLock { $0 } }, computerUseEnabledProvider: { true },
+            restoredComputerUseAdmission: { true },
+            restoredComputerUseWriteAdmission: {
+                sandbox.withLock { $0 = .dangerFullAccess }
+                return true
+            }
+        )
+        try await assertRestoredComputerUseReplyRefused(options: options)
+    }
+
+    func testRestoredComputerUseReplyRefusesCompetingWriterBeforeWireWrite() async throws {
+        let store = AgentSessionRuntimeStore()
+        let original = store.makeScope()
+        let competitor = store.makeScope()
+        let session = AgentTabSession(tabID: UUID())
+        let challenger = AgentTabSession(tabID: UUID())
+        let workspaceID = UUID()
+        let sessionID = UUID()
+        session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: sessionID, workspaceID: workspaceID))
+        challenger.installPersistentSessionBinding(.init(tabID: challenger.tabID, sessionID: sessionID, workspaceID: workspaceID))
+        original.replaceSessions([session.tabID: session])
+        session.codexControllerFeatureState = .init(
+            computerUseEnabled: true, computerUsePromptingOnly: true,
+            goalSupportEnabled: false, reasoningSummariesEnabled: false, memoriesEnabled: false
+        )
+        let options = CodexNativeSessionController.Options.agentModeDefault(
+            sandboxModeProvider: { .readOnly }, computerUseEnabledProvider: { true },
+            restoredComputerUseAdmission: {
+                competitor.replaceSessions([challenger.tabID: challenger])
+                return true
+            },
+            restoredComputerUseWriteAdmission: { true }
+        )
+        try await assertRestoredComputerUseReplyRefused(options: options) { session.codexController = $0 }
+    }
+
+    func testRestoredComputerUseReplyRefusesMCPControlBeforeWireWrite() async throws {
+        for installsContext in [false, true] {
+            let scope = AgentSessionRuntimeStore().makeScope()
+            let session = AgentTabSession(tabID: UUID())
+            let sessionID = UUID()
+            let workspaceID = UUID()
+            session.selectedAgent = .codexExec
+            session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: sessionID, workspaceID: workspaceID))
+            scope.replaceSessions([session.tabID: session])
+            guard case let .unique(writer) = scope.resolveWriter(workspaceID: workspaceID, sessionID: sessionID) else {
+                return XCTFail("Expected a unique writer before MCP activation")
+            }
+            let context = AgentMCPControlContext(
+                sessionID: sessionID, activationID: UUID(), writerIdentity: writer.identity,
+                registration: .init(runtimeID: UUID(), runtimeGeneration: 1, sessionID: sessionID, generation: 1),
+                currentEpoch: nil, preparedEpoch: nil, pendingEpochTransition: nil, originatingConnectionID: nil,
+                interactionTransport: .mcp(sessionID: sessionID, originatingConnectionID: nil), suppressUserNotifications: true,
+                forceAutoEditEnabled: false, autoEditEnabledBeforeOverride: false, taskLabelKind: .pair, autoEditOverride: nil
+            )
+            session.codexControllerFeatureState = .init(
+                computerUseEnabled: true, computerUsePromptingOnly: true,
+                goalSupportEnabled: false, reasoningSummariesEnabled: false, memoriesEnabled: false
+            )
+            let options = CodexNativeSessionController.Options.agentModeDefault(
+                sandboxModeProvider: { .readOnly }, computerUseEnabledProvider: { true },
+                restoredComputerUseAdmission: {
+                    XCTAssertFalse(session.isMCPRelated)
+                    if installsContext {
+                        session.mcpControlContext = context
+                    } else {
+                        session.mcpControlActivationGeneration &+= 1
+                    }
+                    XCTAssertTrue(session.isMCPRelated)
+                    return true
+                },
+                restoredComputerUseWriteAdmission: { true }
+            )
+            try await assertRestoredComputerUseReplyRefused(options: options) { session.codexController = $0 }
+            session.codexController = nil
+        }
+    }
+
+    private func assertRestoredComputerUseReplyRefused(
+        options: CodexNativeSessionController.Options,
+        install: (CodexNativeSessionController) -> Void = { _ in }
+    ) async throws {
+        let frames = OSAllocatedUnfairLock(initialState: [Data]())
+        let client = CodexAppServerClient(writeFrameHandler: { _, frame in frames.withLock { $0.append(frame) } })
+        await client.debugInstallTestTransport()
+        let generation = await client.debugTransportGeneration()
+        var requests = await client.subscribeServerRequests().makeAsyncIterator()
+        await client.debugIngestStdoutChunk(Data("{\"id\":22,\"method\":\"mcpServer/elicitation/request\",\"params\":{}}\n".utf8), generation: generation)
+        let request = await requests.next()
+        let receipt = try XCTUnwrap(request).receipt
+        let controller = CodexNativeSessionController(client: client, runID: UUID(), tabID: UUID(), windowID: -1, workspacePaths: .uniform(nil), options: options)
+        install(controller)
+        let response = await controller.respondToServerRequest(receipt: receipt, result: ["action": "accept"])
+        XCTAssertEqual(response, .refused)
+        XCTAssertTrue(frames.withLock { $0.isEmpty })
+        await controller.shutdown()
+    }
+
     func testDeferredAuthRefreshAndErrorRepliesKeepIngressTransport() async throws {
         let frames = OSAllocatedUnfairLock(initialState: [Data]())
         let client = CodexAppServerClient(writeFrameHandler: { _, frame in frames.withLock { $0.append(frame) } })
@@ -504,7 +605,7 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
         """
         try script.write(to: executable, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
-        let cases: [(Bool, String?, String, Bool, Bool, Bool)] = [
+        let freshCases: [(Bool, String?, String, Bool, Bool, Bool)] = [
             (true, "RepoPromptCE", "apply_edits", true, true, false),
             (false, "RepoPromptCE", "apply_edits", true, true, false),
             (true, "computer-use", "apply_edits", true, true, false),
@@ -516,7 +617,14 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
             (true, nil, "apply_edits", false, true, false),
             (true, "RepoPromptCE", "mcp__OtherServer__apply_edits", false, true, false)
         ]
-        for (enabled, server, tool, autoApproved, fullAccess, revoked) in cases {
+        let restoredCases: [(Bool, String?, String, Bool, Bool, Bool)] = [
+            (true, "computer-use", "apply_edits", false, false, false),
+            (true, "computer-use", "apply_edits", false, true, false),
+            (true, "RepoPromptCE", "apply_edits", false, true, false)
+        ]
+        for (index, testCase) in (freshCases + restoredCases).enumerated() {
+            let (enabled, server, tool, autoApproved, fullAccess, revoked) = testCase
+            let restored = index >= freshCases.count
             let recorder = MCPApprovalWireRecorder()
             let environment = ["HOME": root.path, "PATH": "/usr/bin:/bin"]
             let client = CodexAppServerClient(
@@ -533,10 +641,32 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
             await client.updateProcessLaunchPolicy(featurePolicy: .defaultDisabled, modelReasoningSummary: nil)
             try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) { try await client.startIfNeeded() }
             var armed = enabled
-            let controller = CodexNativeSessionController(client: client, runID: UUID(), tabID: UUID(), windowID: 1, workspacePaths: .uniform(nil), options: .agentModeDefault(approvalPolicyProvider: { fullAccess ? .never : .onRequest }, sandboxModeProvider: { .dangerFullAccess }, computerUseEnabledProvider: { armed }, computerUseClientPathProvider: { "/fake/SkyComputerUseClient" }, mcpServerEntriesProvider: { [] }))
+            let sandboxMode = OSAllocatedUnfairLock(initialState: restored && !fullAccess ? CodexAgentToolPreferences.SandboxMode.readOnly : .dangerFullAccess)
+            var options = CodexNativeSessionController.Options.agentModeDefault(
+                approvalPolicyProvider: { fullAccess ? .never : .onRequest },
+                sandboxModeProvider: { sandboxMode.withLock { $0 } },
+                computerUseEnabledProvider: { armed },
+                computerUseClientPathProvider: { "/fake/SkyComputerUseClient" }, mcpServerEntriesProvider: { [] }
+            )
+            let settings = GlobalSettingsStore.shared
+            let originalSettings = settings.scalarPreferences
+            defer { settings.scalarPreferences = originalSettings }
+            var changeRevisionBeforeWrite = false
+            if restored {
+                let revision = settings.computerUsePreferenceRevision
+                let readRevision = settings.makeComputerUsePreferenceRevisionReader()
+                options.restoredComputerUseAdmission = {
+                    if changeRevisionBeforeWrite {
+                        settings.setCodexComputerUseEnabled(settings.scalarPreferences.agentMode?.codexComputerUseEnabled != true, commit: false)
+                    }
+                    return true
+                }
+                options.restoredComputerUseWriteAdmission = { readRevision() == revision }
+            }
+            let controller = CodexNativeSessionController(client: client, runID: UUID(), tabID: UUID(), windowID: 1, workspacePaths: .uniform(nil), options: options)
             _ = try await controller.test_computerUseApprovalPolicy()
             try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) { try await client.startIfNeeded() }
-            armed = false
+            if !restored || fullAccess { armed = false }
             if revoked { controller.revokeComputerUseAutoApproval() }
             var params: [String: CodexJSONValue] = ["toolName": .string(tool), "threadId": .string("thread"), "turnId": .string("turn"), "message": .string("Approve app tool call?"), "requestedSchema": .object(["type": .string("object"), "properties": .object([:])])]
             if let server { params["serverName"] = .string(server) }
@@ -548,6 +678,27 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
             await controller.test_handleServerRequest(receipt: .fixture(.int(43), generation: client.debugTransportGeneration(), clientID: client.instanceID), method: "item/permissions/requestApproval", params: permissionParams)
             let hostTypedAutoApproved = server == "RepoPromptCE" && autoApproved
             XCTAssertEqual(recorder.permissionScopes, autoApproved && !hostTypedAutoApproved ? ["turn"] : [], "Typed companion grants must follow the same policy without remembered consent")
+            if restored, !fullAccess {
+                guard recorder.actions.isEmpty else {
+                    await controller.shutdown()
+                    return XCTFail("A restored eligible controller must wait for the user")
+                }
+                var events = controller.events.makeAsyncIterator()
+                guard case let .mcpElicitationRequest(request) = await events.next() else {
+                    await controller.shutdown()
+                    return XCTFail("Expected a prompt from a restored eligible controller")
+                }
+                let delivery = await controller.respondToServerRequest(receipt: request.receipt, result: ["action": "accept"])
+                XCTAssertEqual(delivery, .written)
+                XCTAssertEqual(recorder.actions, ["accept"])
+                changeRevisionBeforeWrite = true
+                let nextReceipt = await CodexServerRequestReceipt.fixture(.int(44), generation: client.debugTransportGeneration(), clientID: client.instanceID)
+                let refused = await controller.respondToServerRequest(receipt: nextReceipt, result: ["action": "accept"])
+                XCTAssertEqual(refused, .refused)
+                XCTAssertEqual(recorder.actions, ["accept"], "The queued approval must not write after the preference revision changes")
+                await controller.shutdown()
+                continue
+            }
             await controller.shutdown()
             if autoApproved {
                 XCTAssertEqual(recorder.actions, hostTypedAutoApproved ? ["accept", "accept"] : ["accept"], "Genuine host typed permissions must match the unarmed base response while armed")
