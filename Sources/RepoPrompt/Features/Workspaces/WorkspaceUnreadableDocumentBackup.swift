@@ -125,16 +125,10 @@ enum WorkspaceUnreadableDocumentBackup {
             try data.write(to: url, options: .atomic)
             return
         }
-        try withDocumentLock(at: url) {
-            try replaceWorkspaceDocument(data, at: url)
-        }
-    }
-
-    static func withDocumentLock(at url: URL, _ action: () throws -> Void) rethrows {
         let documentLock = lock(for: url)
         documentLock.lock()
         defer { documentLock.unlock() }
-        try action()
+        try replaceWorkspaceDocument(data, at: url)
     }
 
     private static func replaceWorkspaceDocument(_ data: Data, at url: URL) throws {

@@ -17222,14 +17222,11 @@ class WorkspaceManagerViewModel: ObservableObject {
                 let chatsDir = workspaceDir.appendingPathComponent("Chats", isDirectory: true)
                 let fm = FileManager.default
 
-                if let registeredDocument = current.legacyDocumentURL {
-                    guard Self.workspaceDocumentExists(at: registeredDocument) else { throw CocoaError(.fileNoSuchFile) }
-                    if !fm.fileExists(atPath: chatsDir.path) {
-                        try fm.createDirectory(at: chatsDir, withIntermediateDirectories: false)
-                    }
-                } else {
-                    try fm.createDirectory(at: chatsDir, withIntermediateDirectories: true)
+                let registeredDocument = current.legacyDocumentURL
+                if let registeredDocument, !Self.workspaceDocumentExists(at: registeredDocument) {
+                    throw CocoaError(.fileNoSuchFile, userInfo: [NSURLErrorKey: registeredDocument])
                 }
+                try Self.ensureSidecarDirectory(chatsDir, createIntermediates: registeredDocument == nil)
 
                 let diskWorkspace: WorkspaceModel? = if fm.fileExists(atPath: fileURL.path) {
                     try? Self.loadWorkspaceFromFile(at: fileURL, scheduleNormalizationWriteback: false)
@@ -18577,26 +18574,36 @@ class WorkspaceManagerViewModel: ObservableObject {
     }
 
     nonisolated static func writeSessionSidecar(
-        _ data: Data, to file: URL, registeredDocument: URL?, createFolder: Bool
+        _ data: Data, to file: URL, registeredDocument: URL?, createFolder: Bool, fileManager: FileManager = .default
     ) throws {
-        func write() throws {
-            let locations = AppProfileLocations.current
-            try locations.validateMetadataFile(file)
-            if createFolder {
-                let folder = file.deletingLastPathComponent()
-                try locations.validateMetadataFile(folder.deletingLastPathComponent())
-                try locations.validateMetadataFile(folder)
-                if !FileManager.default.fileExists(atPath: folder.path) {
-                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: registeredDocument == nil)
-                }
-            }
-            try data.write(to: file, options: .atomic)
-        }
-        guard let registeredDocument else { return try write() }
-        guard workspaceDocumentExists(at: registeredDocument) else {
+        let locations = AppProfileLocations.current
+        try locations.validateMetadataFile(file)
+        if let registeredDocument, !workspaceDocumentExists(at: registeredDocument) {
             throw CocoaError(.fileNoSuchFile, userInfo: [NSURLErrorKey: registeredDocument])
         }
-        try write()
+        if createFolder {
+            let folder = file.deletingLastPathComponent()
+            try locations.validateMetadataFile(folder.deletingLastPathComponent())
+            try locations.validateMetadataFile(folder)
+            try ensureSidecarDirectory(folder, createIntermediates: registeredDocument == nil, fileManager: fileManager)
+        }
+        try data.write(to: file, options: .atomic)
+    }
+
+    private nonisolated static func ensureSidecarDirectory(
+        _ directory: URL, createIntermediates: Bool, fileManager: FileManager = .default
+    ) throws {
+        var isDirectory: ObjCBool = false
+        if fileManager.fileExists(atPath: directory.path, isDirectory: &isDirectory), isDirectory.boolValue {
+            return
+        }
+        do {
+            try fileManager.createDirectory(at: directory, withIntermediateDirectories: createIntermediates)
+        } catch let error as CocoaError where error.code == .fileWriteFileExists {
+            // A session writer and workspace save may both try to create Chats for the first time.
+            guard fileManager.fileExists(atPath: directory.path, isDirectory: &isDirectory),
+                  isDirectory.boolValue else { throw error }
+        }
     }
 
     private static func sharedCustomStorageURL() -> URL? {

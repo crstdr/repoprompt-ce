@@ -214,7 +214,7 @@ package struct GitDiffSnapshotStore {
         return nil
     }
 
-    /// Point to an existing snapshot without rebuilding storage if maintenance races a workspace move.
+    /// Point to an existing snapshot without recreating storage if it has been removed.
     package func writeCurrentSnapshotID(_ snapshotID: String, workspaceDirectory: URL, repoKey: String) throws {
         let pointerURL = currentPointerURL(workspaceDirectory: workspaceDirectory, repoKey: repoKey)
         let fileManager = FileManager.default

@@ -1733,6 +1733,53 @@ import XCTest
 
 #if DEBUG
     final class WorkspaceRegisteredSidecarTests: XCTestCase {
+        func testLegacySidecarSaveAcceptsAConcurrentDirectoryButNotAFile() throws {
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            defer { try? fm.removeItem(at: root) }
+            try fm.createDirectory(at: root, withIntermediateDirectories: true)
+            let document = root.appendingPathComponent("workspace.json")
+            try JSONEncoder().encode(WorkspaceModel(name: "Registered", repoPaths: [])).write(to: document)
+            let data = Data("session".utf8)
+            let agentFile = root.appendingPathComponent("AgentSessions/session.json")
+
+            try WorkspaceManagerViewModel.writeSessionSidecar(
+                data, to: agentFile, registeredDocument: document, createFolder: true,
+                fileManager: CompetingSidecarFileManager(createDirectory: true)
+            )
+            XCTAssertEqual(try Data(contentsOf: agentFile), data)
+
+            let chatFile = root.appendingPathComponent("Chats/session.json")
+            XCTAssertThrowsError(try WorkspaceManagerViewModel.writeSessionSidecar(
+                data, to: chatFile, registeredDocument: document, createFolder: true,
+                fileManager: CompetingSidecarFileManager(createDirectory: false)
+            )) {
+                XCTAssertEqual(($0 as? CocoaError)?.code, .fileWriteFileExists)
+            }
+            XCTAssertFalse(fm.fileExists(atPath: chatFile.path))
+        }
+
+        private final class CompetingSidecarFileManager: FileManager, @unchecked Sendable {
+            private let createDirectory: Bool
+
+            init(createDirectory: Bool) {
+                self.createDirectory = createDirectory
+                super.init()
+            }
+
+            override func createDirectory(
+                at url: URL, withIntermediateDirectories createIntermediates: Bool, attributes: [FileAttributeKey: Any]?
+            ) throws {
+                XCTAssertFalse(createIntermediates, "A legacy sidecar cannot recreate the workspace directory")
+                if createDirectory {
+                    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+                } else {
+                    try Data().write(to: url)
+                }
+                try super.createDirectory(at: url, withIntermediateDirectories: createIntermediates, attributes: attributes)
+            }
+        }
+
         func testUnavailableRegistrationDoesNotFallBackToNameBasedPath() async throws {
             let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
             defer { try? FileManager.default.removeItem(at: root) }
