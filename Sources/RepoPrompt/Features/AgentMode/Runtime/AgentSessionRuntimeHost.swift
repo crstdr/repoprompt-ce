@@ -177,7 +177,7 @@ final class AgentSessionRuntimeHost {
             windowID: routeID,
             routingOwner: route.identity.kind == .independent ? route : nil,
             runtimeWorkspacePathsProvider: runtimeWorkspacePaths,
-            codexControllerFactory: { runID, tabID, routeID, workspacePaths, permissionProfile, _, computerUseEnabled, capabilities, contextWindowSelection in
+            codexControllerFactory: { runID, tabID, routeID, workspacePaths, permissionProfile, _, computerUse, capabilities, contextWindowSelection in
                 let client = CodexAppServerClient(provisionsRepoPromptMCPOnStart: false)
                 let options = CodexNativeSessionController.Options.agentModeDefault(
                     approvalPolicyProvider: { permissionProfile.codexApprovalPolicy },
@@ -189,7 +189,9 @@ final class AgentSessionRuntimeHost {
                     goalSupportEnabledProvider: { CodexGoalSupport.isEnabled },
                     reasoningSummariesEnabledProvider: { CodexReasoningSummaries.isEnabled },
                     memoriesEnabledProvider: { CodexMemories.isEnabled },
-                    computerUseEnabledProvider: { computerUseEnabled },
+                    computerUseEnabledProvider: { computerUse.isEnabled },
+                    restoredComputerUseAdmission: computerUse.restoredAdmission,
+                    restoredComputerUseWriteAdmission: computerUse.restoredWriteAdmission,
                     computerUseMasterEnabledProvider: { CodexComputerUseWorkflow.masterEnabled },
                     contextWindowSelection: contextWindowSelection
                 )

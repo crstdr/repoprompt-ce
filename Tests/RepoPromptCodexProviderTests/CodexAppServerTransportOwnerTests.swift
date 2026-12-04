@@ -317,6 +317,33 @@ final class CodexAppServerTransportOwnerTests: XCTestCase {
         await client.stop()
     }
 
+    func testRevokedWriteAdmissionRefusesFrameWithoutRetiringTransport() async throws {
+        let frames = OSAllocatedUnfairLock(initialState: 0)
+        let admission = OSAllocatedUnfairLock(initialState: true)
+        let host = FixtureCodexLaunchHost(root: FileManager.default.temporaryDirectory, executable: URL(fileURLWithPath: "/unused"))
+        let client = CodexAppServerClient(launchHost: host, writeFrameHandler: { _, _ in
+            frames.withLock { $0 += 1 }
+        }, expectedAgentPIDRegistrar: .init(register: { _, _, _ in XCTFail("Unexpected PID registration") }, clear: { _, _, _ in XCTFail("Unexpected PID clearance") }))
+        await client.debugInstallTestTransport()
+        let generation = await client.debugTransportGeneration()
+        var requests = await client.subscribeServerRequests().makeAsyncIterator()
+        let incoming = Data("{\"id\":7,\"method\":\"item/tool/requestUserInput\",\"params\":{}}\n".utf8)
+        await client.debugIngestStdoutChunk(incoming, generation: generation)
+        let request = await requests.next()
+        let receipt = try XCTUnwrap(request?.receipt)
+        let queuedAdmission: @Sendable () -> Bool = { admission.withLock { $0 } }
+        XCTAssertTrue(queuedAdmission())
+        admission.withLock { $0 = false }
+        do {
+            try await client.respondToServerRequest(receipt: receipt, result: ["accepted": true], writeAdmission: queuedAdmission)
+            XCTFail("A response admitted by the caller before revocation must not reach the wire")
+        } catch is CancellationError {}
+        XCTAssertEqual(frames.withLock { $0 }, 0)
+        try await client.respondToServerRequest(receipt: receipt, result: ["accepted": false])
+        XCTAssertEqual(frames.withLock { $0 }, 1, "A refused frame must not poison the transport")
+        await client.stop()
+    }
+
     func testServerResponseAndCancelFollowUpCannotCrossTransportOrClient() async throws {
         let frames = OSAllocatedUnfairLock(initialState: [Data]())
         let sent = AsyncStream<Data>.makeStream()

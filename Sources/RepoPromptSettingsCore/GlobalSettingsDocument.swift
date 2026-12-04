@@ -1152,6 +1152,7 @@ package struct GlobalScalarPreferences: Codable, Equatable {
         package var codexComputerUseEnabled: Bool?
         package var computerUseMasterEnabled: Bool?
         package var computerUseSubagentEnabled: Bool?
+        package var computerUseHelperConsentID: UUID?
         package var computerUseModel: String?
         package var codexReasoningSummariesEnabled: Bool?
         package var autoWorkflowEnabled: Bool?

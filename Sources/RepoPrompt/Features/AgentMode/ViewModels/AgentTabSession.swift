@@ -614,9 +614,9 @@ final class AgentTabSession: ObservableObject {
     /// exact session may act as an oversight observer.
     var mcpControlContext: AgentMCPControlContext? {
         didSet {
+            fenceComputerUseIfIneligible()
             if mcpControlContext != nil {
                 oversight.overseerActivation = nil
-                invalidateComputerUseParent()
             }
             guard oldValue?.taskLabelKind != mcpControlContext?.taskLabelKind
                 || (oldValue == nil) != (mcpControlContext == nil)
@@ -629,8 +629,14 @@ final class AgentTabSession: ObservableObject {
 
     var mcpStateObservationCancellable: AnyCancellable?
     var mcpControlCleanupTask: Task<Void, Never>?
-    var mcpControlActivationGeneration: UInt64 = 0
-    private(set) var codexComputerUseOwnershipTransitionHolds: Set<UUID> = []
+    var mcpControlActivationGeneration: UInt64 = 0 {
+        didSet { fenceComputerUseIfIneligible() }
+    }
+
+    private(set) var codexComputerUseOwnershipTransitionHolds: Set<UUID> = [] {
+        didSet { fenceComputerUseIfIneligible() }
+    }
+
     var codexComputerUseRevocationDepth = 0
 
     /// A scoped eligibility fence, not link authority. Independent ownership transitions cannot
@@ -658,9 +664,9 @@ final class AgentTabSession: ObservableObject {
     /// Whether this session was originally created by an MCP client.
     var isMCPOriginated: Bool = false {
         didSet {
+            fenceComputerUseIfIneligible()
             if isMCPOriginated {
                 oversight.overseerActivation = nil
-                invalidateComputerUseParent()
             }
             if oldValue != isMCPOriginated { AgentSessionLinkCandidateReadinessSignal.didChange() }
         }
@@ -689,7 +695,9 @@ final class AgentTabSession: ObservableObject {
     var worktreeMergeOperations: [AgentSessionWorktreeMergeOperation] = []
     /// Permission profile for the current session. Set to `.mcpSafeDefaults`
     /// when MCP control is active, `.userConfigured` otherwise.
-    var permissionProfile: AgentModeViewModel.AgentPermissionProfile = .userConfigured
+    var permissionProfile: AgentModeViewModel.AgentPermissionProfile = .userConfigured {
+        didSet { fenceComputerUseIfIneligible() }
+    }
 
     typealias PendingInstruction = AgentRunPendingInstruction
 
@@ -1047,6 +1055,7 @@ final class AgentTabSession: ObservableObject {
         didSet {
             // Usage recorded under another provider must never be reported as this provider's load.
             if selectedAgent != oldValue {
+                fenceComputerUseIfIneligible()
                 invalidateComputerUseParent()
                 computerUseHelperAttempt?.revoke()
                 selectedClaudeEffortRaw = nil
@@ -1651,6 +1660,7 @@ final class AgentTabSession: ObservableObject {
     var codexControllerWorkspacePaths: CodexRuntimeWorkspacePaths?
     struct CodexControllerFeatureState: Equatable {
         var computerUseEnabled: Bool
+        var computerUsePromptingOnly = false
         var goalSupportEnabled: Bool
         var reasoningSummariesEnabled: Bool
         var memoriesEnabled: Bool
@@ -1660,7 +1670,14 @@ final class AgentTabSession: ObservableObject {
     // In-memory authority for this chat, never written to AgentSession persistence. Runtime
     // reconnects and ownership transitions may reuse it; session shutdown and explicit off revoke it.
     var codexComputerUseArmingRequestID: UUID?
-    var pendingCodexComputerUseActivation: AgentModeViewModel.CodexComputerUseActivation?
+    var pendingCodexComputerUseActivation: AgentModeViewModel.CodexComputerUseActivation? {
+        didSet {
+            if oldValue?.restoredWriter != nil, oldValue?.id != pendingCodexComputerUseActivation?.id {
+                codexController?.revokeComputerUseAutoApproval()
+            }
+        }
+    }
+
     var codexControllerFeatureState: CodexControllerFeatureState?
     var isCodexComputerUseArmed: Bool {
         pendingCodexComputerUseActivation != nil
@@ -1731,7 +1748,10 @@ final class AgentTabSession: ObservableObject {
 
     var pendingHandoff: AgentPendingHandoffState = .init() {
         didSet {
-            if oldValue != pendingHandoff { pendingHandoffRevision &+= 1 }
+            if oldValue != pendingHandoff {
+                fenceComputerUseIfIneligible()
+                pendingHandoffRevision &+= 1
+            }
             if oldValue.executionLocationFailure != pendingHandoff.executionLocationFailure
                 || oldValue.providerSwitchDelivery != pendingHandoff.providerSwitchDelivery
                 || oldValue.providerSwitchAcceptedID != pendingHandoff.providerSwitchAcceptedID
@@ -1816,6 +1836,7 @@ final class AgentTabSession: ObservableObject {
     private(set) var bindingTransitionInProgress: Bool = false {
         didSet {
             if oldValue != bindingTransitionInProgress {
+                fenceComputerUseIfIneligible()
                 noteMonitorObservationInputsChanged()
                 AgentSessionLinkCandidateReadinessSignal.didChange()
                 if !bindingTransitionInProgress { onBindingTransitionSettled?(self) }
@@ -1826,12 +1847,94 @@ final class AgentTabSession: ObservableObject {
     private(set) var persistenceMutationGeneration: UInt64 = 0
     var saveRequestGeneration: UInt64 = 0
     var purpose: String? {
-        didSet { if purpose != nil { invalidateComputerUseParent() } }
+        didSet { fenceComputerUseIfIneligible() }
     }
 
     var computerUseHelperAttempt: ComputerUseHelperAttempt?
     var computerUseParentGrant: ComputerUseHelperCoordinator.Grant?
     var computerUseParentRequestID: UUID?
+    var computerUseRestoreDecision: AgentSessionRuntimeStore.WriterIdentity?
+    weak var restoredComputerUseScope: AgentSessionRuntimeStore.Scope?
+    private struct RetiringComputerUseIntent {
+        let binding: AgentSessionRestorationBindingToken
+        let provider: AgentProviderKind
+        let intent: AgentSession.ComputerUseIntent
+        let preferenceRevision: UInt64
+        let helperEpoch: UUID
+    }
+
+    private var retiringComputerUseIntent: RetiringComputerUseIntent?
+
+    func captureComputerUseForRetirement() {
+        guard retiringComputerUseIntent == nil, let binding = currentRestorationBindingToken,
+              let intent = rememberedComputerUseIntent else { return }
+        retiringComputerUseIntent = .init(
+            binding: binding, provider: selectedAgent, intent: intent,
+            preferenceRevision: GlobalSettingsStore.shared.computerUsePreferenceRevision,
+            helperEpoch: AppDomainRuntimeComposition.computerUseHelper.policyEpoch
+        )
+    }
+
+    func forgetRetiringComputerUseIntent() {
+        retiringComputerUseIntent = nil
+    }
+
+    private var allowsRememberingComputerUse: Bool {
+        purpose == nil && ownedSubagentOf == nil && createdByOverseerSessionID == nil && !isMCPRelated
+            && pendingHandoff.providerSwitchDelivery == nil && pendingHandoff.providerSwitchAcceptedID == nil
+            && CodexComputerUseWorkflow.masterEnabled
+    }
+
+    var canRememberComputerUse: Bool {
+        allowsRememberingComputerUse && !bindingTransitionInProgress && !isAwaitingWorkspaceAdoption
+    }
+
+    private var directComputerUseStillPrompts: Bool {
+        selectedAgent == .codexExec && CodexComputerUseWorkflow.isEnabled
+            && permissionProfile.codexSandboxMode != .dangerFullAccess
+    }
+
+    var canRememberDirectComputerUse: Bool {
+        canRememberComputerUse && directComputerUseStillPrompts
+    }
+
+    var restoredDirectComputerUseIsCurrent: Bool {
+        guard let activation = pendingCodexComputerUseActivation, let identity = activation.restoredWriter else { return true }
+        guard canRememberDirectComputerUse,
+              activation.restoredPreferenceRevision == GlobalSettingsStore.shared.computerUsePreferenceRevision,
+              case let .unique(writer)? = restoredComputerUseScope?.resolveWriter(
+                  sessionID: identity.sessionID, expectedWorkspaceID: identity.workspaceID
+              )
+        else { return false }
+        guard writer.identity == identity, writer.session === self,
+              case .success = writer.admitCommand() else { return false }
+        return true
+    }
+
+    var rememberedComputerUseIntent: AgentSession.ComputerUseIntent? {
+        guard allowsRememberingComputerUse else { return nil }
+        if let retiringComputerUseIntent, retiringComputerUseIntent.binding == currentRestorationBindingToken,
+           retiringComputerUseIntent.provider == selectedAgent,
+           retiringComputerUseIntent.preferenceRevision == GlobalSettingsStore.shared.computerUsePreferenceRevision
+        {
+            if retiringComputerUseIntent.intent == .codexPromptingOnly {
+                return directComputerUseStillPrompts ? .codexPromptingOnly : nil
+            }
+            return GlobalSettingsStore.shared.computerUseHelperPolicy.enabled
+                && retiringComputerUseIntent.helperEpoch == AppDomainRuntimeComposition.computerUseHelper.policyEpoch ? .helperPromptingOnly : nil
+        }
+        guard canRememberComputerUse else { return nil }
+        if selectedAgent == .codexExec {
+            return canRememberDirectComputerUse && restoredDirectComputerUseIsCurrent
+                && pendingCodexComputerUseActivation?.rememberable == true ? .codexPromptingOnly : nil
+        }
+        guard GlobalSettingsStore.shared.computerUseHelperPolicy.enabled,
+              let parent = computerUseParentIdentity, let grant = computerUseParentGrant,
+              AppDomainRuntimeComposition.computerUseHelper.allows(grant, parent: parent)
+        else { return nil }
+        return .helperPromptingOnly
+    }
+
     private var computerUseProviderBinding = UUID()
 
     var canOfferComputerUseHelper: Bool {
@@ -1850,6 +1953,18 @@ final class AgentTabSession: ObservableObject {
         )
     }
 
+    /// Main-actor eligibility can disappear after a reply enters the transport queue.
+    private func fenceComputerUseIfIneligible() {
+        if computerUseParentGrant != nil || computerUseParentRequestID != nil, !canRememberComputerUse {
+            invalidateComputerUseParent()
+        }
+        if pendingCodexComputerUseActivation?.restoredWriter != nil || codexControllerFeatureState?.computerUsePromptingOnly == true,
+           !codexComputerUseOwnershipTransitionHolds.isEmpty || !canRememberDirectComputerUse
+        {
+            codexController?.revokeComputerUseAutoApproval()
+        }
+    }
+
     func invalidateComputerUseParent() {
         guard computerUseParentRequestID != nil || computerUseParentGrant != nil else { return }
         let grant = computerUseParentGrant
@@ -1861,15 +1976,17 @@ final class AgentTabSession: ObservableObject {
 
     var parentSessionID: UUID? {
         didSet {
+            fenceComputerUseIfIneligible()
             if parentSessionID != nil {
-                invalidateComputerUseParent()
                 oversight.overseerActivation = nil
             }
             if (oldValue == nil) != (parentSessionID == nil) { AgentSessionLinkCandidateReadinessSignal.didChange() }
         }
     }
 
-    var ownedSubagentOf: UUID?
+    var ownedSubagentOf: UUID? {
+        didSet { fenceComputerUseIfIneligible() }
+    }
 
     var blocksOwnedSubagentCleanup: Bool {
         runState.isActive || activeRunOwnership != nil || mcpFollowUpRunPending || isComposerSubmissionInFlight
@@ -1882,6 +1999,7 @@ final class AgentTabSession: ObservableObject {
     var createdByOverseerSessionID: UUID? {
         willSet { if createdByOverseerSessionID != newValue { ServerNetworkManager.catalogAdvertisementDidChange() } }
         didSet {
+            fenceComputerUseIfIneligible()
             if createdByOverseerSessionID != nil { oversight.overseerActivation = nil }
         }
     }
@@ -2108,6 +2226,9 @@ final class AgentTabSession: ObservableObject {
 
     @discardableResult
     func beginPersistentBindingTransition() -> UInt64 {
+        if codexControllerFeatureState?.computerUseEnabled == true || pendingCodexComputerUseActivation != nil {
+            codexController?.revokeComputerUseAutoApproval()
+        }
         invalidateComputerUseParent()
         computerUseHelperAttempt?.revoke()
         // The existing full endpoint is retired by this generation change. No saved verdicts.

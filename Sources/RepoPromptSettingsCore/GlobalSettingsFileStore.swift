@@ -581,6 +581,13 @@ package final class GlobalSettingsFileStore: GlobalSettingsFileStoring {
             }
             rawScalarPreferences["modelSelection"] = rawModelSelection
         }
+        // Settings installation can revoke dormant helper consent. Preserve unknown fields
+        // around this one known key when publishing that revocation back to the document.
+        let helperConsentID = documentToWrite.scalarPreferences?.agentMode?.computerUseHelperConsentID
+        if var rawAgentMode = rawScalarPreferences["agentMode"] as? [String: Any] {
+            rawAgentMode["computerUseHelperConsentID"] = helperConsentID?.uuidString
+            rawScalarPreferences["agentMode"] = rawAgentMode
+        }
         rawRoot["scalarPreferences"] = rawScalarPreferences
 
         let knownAgentModels = knownRoot["agentModelsSettingsByWorkspaceID"] as? [String: Any] ?? [:]

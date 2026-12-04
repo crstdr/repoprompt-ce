@@ -13,6 +13,12 @@ import RepoPromptSettingsCore
 
 @MainActor
 final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
+    struct ControllerComputerUse {
+        let isEnabled: Bool
+        let restoredAdmission: (@MainActor () -> Bool)?
+        let restoredWriteAdmission: (@Sendable () -> Bool)?
+    }
+
     typealias CodexControllerFactory = (
         _ runID: UUID,
         _ tabID: UUID,
@@ -20,7 +26,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         _ workspacePaths: CodexRuntimeWorkspacePaths,
         _ permissionProfile: AgentModeViewModel.AgentPermissionProfile,
         _ taskLabelKind: AgentModelCatalog.TaskLabelKind?,
-        _ computerUseEnabled: Bool,
+        _ computerUse: ControllerComputerUse,
         _ capabilities: CodexCapabilitySettings,
         _ contextWindowSelection: CodexContextWindowPreferences.Selection
     ) -> any CodexSessionControlling
@@ -2006,11 +2012,14 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         await computerUseRuntimePreflight()
     }
 
-    private func computerUseAdmissionMessage(session: AgentTabSession, checkRuntime: Bool = true) -> String? {
+    private func computerUseAdmissionMessage(
+        session: AgentTabSession, checkRuntime: Bool = true, requiresPresentation: Bool = true
+    ) -> String? {
         guard CodexComputerUseWorkflow.masterEnabled else { return CodexComputerUseWorkflow.masterDisabledMessage }
         guard CodexComputerUseWorkflow.isEnabled else { return CodexComputerUseWorkflow.disabledMessage }
         guard session.selectedAgent == .codexExec, session.parentSessionID == nil,
-              presentationOwner?.sessions[session.tabID] === session,
+              !requiresPresentation || presentationOwner?.sessions[session.tabID] === session,
+              session.restoredDirectComputerUseIsCurrent,
               session.codexComputerUseOwnershipTransitionHolds.isEmpty,
               codexControllerRetirementTaskByTabID[session.tabID]?.includesComputerUse != true else { return CodexComputerUseWorkflow.ineligibleMessage }
         if checkRuntime, let message = computerUseRuntimeUnavailableMessage() { return message }
@@ -2037,6 +2046,8 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             throw CodexAppServerClient.ClientError.executableUnavailable(runtimeMessage ?? computerUseAdmissionMessage(session: session) ?? CodexComputerUseWorkflow.ineligibleMessage)
         }
         _ = stageCodexComputerUseActivationIfNeeded(session: session)
+        session.isDirty = true
+        persistenceRuntime?.scheduleSave(for: session)
         cancelCodexIdleShutdown(for: session.tabID)
         presentationRuntime.requestUIRefresh(for: session, urgent: true)
     }
@@ -2044,9 +2055,25 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     @discardableResult
     private func stageCodexComputerUseActivationIfNeeded(session: AgentTabSession) -> UUID? {
         guard session.pendingCodexComputerUseActivation == nil else { return nil }
-        let activation = AgentModeViewModel.CodexComputerUseActivation(id: UUID(), createdAt: Date())
+        let activation = AgentModeViewModel.CodexComputerUseActivation(
+            id: UUID(), createdAt: Date(), rememberable: session.canRememberDirectComputerUse
+        )
         session.pendingCodexComputerUseActivation = activation
         return activation.id
+    }
+
+    func restorePromptingComputerUse(for writer: AgentSessionRuntimeStore.Writer) -> Bool {
+        let session = writer.session
+        guard writer.isCurrent, session.canRememberDirectComputerUse,
+              session.pendingCodexComputerUseActivation == nil,
+              computerUseAdmissionMessage(session: session, requiresPresentation: false) == nil
+        else { return false }
+        session.restoredComputerUseScope = writer.scope
+        session.pendingCodexComputerUseActivation = .init(
+            id: UUID(), createdAt: Date(), rememberable: true, restoredWriter: writer.identity,
+            restoredPreferenceRevision: GlobalSettingsStore.shared.computerUsePreferenceRevision
+        )
+        return true
     }
 
     #if DEBUG
@@ -2059,6 +2086,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     func revokeCodexComputerUse(session: AgentTabSession, reason: String) async {
         session.codexController?.revokeComputerUseAutoApproval()
         session.codexComputerUseArmingRequestID = nil
+        session.forgetRetiringComputerUseIntent()
         guard session.pendingCodexComputerUseActivation != nil
             || session.codexControllerFeatureState?.computerUseEnabled == true
         else {
@@ -2079,6 +2107,10 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         let hadActiveOperation = session.runState.isActive || hasCodexStartupClaim(for: session)
         let target = captureCodexCancellationTarget(session, expectedRunID: runID)
         session.pendingCodexComputerUseActivation = nil
+        if reason == "user-off" || reason == "eligibility-drift" || reason == "setting-off" {
+            session.isDirty = true
+            persistenceRuntime?.scheduleSave(for: session)
+        }
         clearCodexPendingAuthRetryTurn(session)
         drainCodexTerminalBuffersForCancellation(session)
         _ = invalidateCodexControllerForReconnect(
@@ -6174,6 +6206,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         if previous.computerUseEnabled != desired.computerUseEnabled {
             return desired.computerUseEnabled ? "computer-use-enabled" : "computer-use-disabled"
         }
+        if previous.computerUsePromptingOnly != desired.computerUsePromptingOnly { return "computer-use-review-mode-changed" }
         if previous.goalSupportEnabled != desired.goalSupportEnabled {
             return desired.goalSupportEnabled ? "goal-support-enabled" : "goal-support-disabled"
         }
@@ -6826,6 +6859,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
               providerLaunchInput?.isCurrent(for: session) != false else { return }
         var desiredFeatureState = AgentTabSession.CodexControllerFeatureState(
             computerUseEnabled: wantsComputerUse,
+            computerUsePromptingOnly: wantsComputerUse && session.pendingCodexComputerUseActivation?.restoredWriter != nil,
             goalSupportEnabled: wantsGoalSupport,
             reasoningSummariesEnabled: wantsReasoningSummaries,
             memoriesEnabled: wantsMemories,
@@ -6975,6 +7009,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                   startupRouting?.stopFence.permitsStart(of: session) != false else { return nil }
             let refreshedFeatureState = AgentTabSession.CodexControllerFeatureState(
                 computerUseEnabled: refreshedWantsComputerUse,
+                computerUsePromptingOnly: refreshedWantsComputerUse && session.pendingCodexComputerUseActivation?.restoredWriter != nil,
                 goalSupportEnabled: CodexGoalSupport.isEnabled,
                 reasoningSummariesEnabled: CodexReasoningSummaries.isEnabled,
                 memoriesEnabled: CodexMemories.isEnabled,
@@ -7013,6 +7048,22 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                     ) else { return nil }
                     controller = sealed
                 } else {
+                    let restoredAdmission: (@MainActor () -> Bool)? = if desiredFeatureState.computerUsePromptingOnly {
+                        { [weak self, weak session] in
+                            guard let self, let session, let computerUseActivationID,
+                                  session.pendingCodexComputerUseActivation?.id == computerUseActivationID
+                            else { return false }
+                            return computerUseAdmissionMessage(session: session) == nil
+                        }
+                    } else { nil }
+                    let restoredWriteAdmission: (@Sendable () -> Bool)?
+                    if desiredFeatureState.computerUsePromptingOnly {
+                        let expected = session.pendingCodexComputerUseActivation?.restoredPreferenceRevision
+                        let read = GlobalSettingsStore.shared.makeComputerUsePreferenceRevisionReader()
+                        restoredWriteAdmission = { expected.map { $0 == read() } == true }
+                    } else {
+                        restoredWriteAdmission = nil
+                    }
                     controller = codexControllerFactory(
                         runID,
                         session.tabID,
@@ -7020,7 +7071,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                         runtimeWorkspacePaths,
                         controllerPermissionProfile,
                         currentTaskLabelKind,
-                        wantsComputerUse,
+                        .init(isEnabled: wantsComputerUse, restoredAdmission: restoredAdmission, restoredWriteAdmission: restoredWriteAdmission),
                         desiredFeatureState.capabilities,
                         contextWindowSelection
                     )
@@ -10182,6 +10233,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                 sandboxMode: session.permissionProfile.codexSandboxMode
             )
             if session.purpose == nil, computerUseArmed,
+               session.codexControllerFeatureState?.computerUsePromptingOnly != true,
                let response = request.repoPromptOneShotAutoApprovalResponse
                ?? (autoApproveCompanion ? request.companionOneShotAutoApprovalResponse : nil),
                let controller = session.codexController

@@ -2,6 +2,7 @@ import Foundation
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
 
 struct AgentPersistentBindingTransitionToken: Equatable {
     let tabID: UUID
@@ -138,6 +139,91 @@ enum AgentSessionHydrationRuntime {
                 runtime.agentSessionLinkReconcilePeriodicWake(for: endpoint)
             }
             return true
+        }
+    }
+
+    struct ComputerUseRestorePreflight {
+        let intent: AgentSession.ComputerUseIntent
+        let epoch: UUID
+        let preferenceRevision: UInt64
+        let passed: Bool
+    }
+
+    static func preflightComputerUseRestore(
+        for persisted: AgentSession, workspace: WorkspaceModel, codex: CodexAgentModeCoordinator
+    ) async -> ComputerUseRestorePreflight? {
+        guard let intent = persisted.computerUseIntent, !Task.isCancelled, !workspace.isSystemWorkspace,
+              CodexComputerUseWorkflow.masterEnabled, persisted.purpose == nil, persisted.parentSessionID == nil,
+              persisted.ownedSubagentOf == nil, persisted.createdByOverseerSessionID == nil, !persisted.isMCPOriginated
+        else { return nil }
+        let settings = GlobalSettingsStore.shared
+        let epoch = AppDomainRuntimeComposition.computerUseHelper.policyEpoch
+        let revision = settings.computerUsePreferenceRevision
+        switch intent {
+        case .codexPromptingOnly:
+            guard CodexComputerUseWorkflow.isEnabled else { return nil }
+        case .helperPromptingOnly:
+            guard settings.computerUseHelperPolicy.enabled, let consent = persisted.computerUseHelperConsentID,
+                  consent == settings.computerUseHelperConsentID else { return nil }
+        }
+        var passed = await codex.computerUseRuntimeRequirementMessage() == nil
+        if passed, intent == .helperPromptingOnly, !Task.isCancelled {
+            passed = await AgentSessionDataService.shared.prepareRestrictedChildLookup(for: workspace)
+        }
+        return .init(intent: intent, epoch: epoch, preferenceRevision: revision, passed: passed)
+    }
+
+    /// Called with no suspension after the exact payload earns restoration readiness.
+    static func restoreComputerUse(
+        from persisted: AgentSession, preflight: ComputerUseRestorePreflight?,
+        attempt: Attempt, workspace: WorkspaceModel, codex: CodexAgentModeCoordinator
+    ) {
+        guard let intent = persisted.computerUseIntent, !Task.isCancelled, attempt.ownsBinding,
+              workspace.id == attempt.writer.identity.workspaceID, persisted.id == attempt.writer.identity.sessionID
+        else { return }
+        let writer = attempt.writer
+        let session = writer.session
+        guard session.computerUseRestoreDecision != writer.identity,
+              session.codexComputerUseArmingRequestID == nil, session.computerUseParentRequestID == nil else { return }
+        let helper = AppDomainRuntimeComposition.computerUseHelper
+        defer {
+            session.computerUseRestoreDecision = writer.identity
+            session.isDirty = true
+            writer.scope.persistence.scheduleSave(for: session)
+            writer.scope.presentation.requestUIRefresh(for: session, urgent: true)
+        }
+        let parent = session.computerUseParentIdentity
+        let isDirect = intent == .codexPromptingOnly
+        func eligible() -> Bool {
+            guard let preflight, preflight.intent == intent, preflight.passed,
+                  case .success = writer.admitCommand(),
+                  !writer.scope.hasComputerUseRestoreVeto(for: writer.identity),
+                  session.qualifiedRestorationReadiness.isAuthoritative, session.canRememberComputerUse,
+                  helper.policyEpoch == preflight.epoch,
+                  GlobalSettingsStore.shared.computerUsePreferenceRevision == preflight.preferenceRevision,
+                  persisted.agentKind == session.selectedAgent.rawValue,
+                  session.pendingCodexComputerUseActivation == nil, session.computerUseParentGrant == nil,
+                  !session.runState.isActive, session.operationAdmissionFailureMessage == nil
+            else { return false }
+            if isDirect { return session.canRememberDirectComputerUse }
+            return GlobalSettingsStore.shared.computerUseHelperPolicy.enabled && parent != nil
+                && persisted.computerUseHelperConsentID != nil
+                && persisted.computerUseHelperConsentID == GlobalSettingsStore.shared.computerUseHelperConsentID
+                && persisted.agentModel == session.selectedModelRaw
+        }
+        guard eligible() else { return }
+        if isDirect {
+            _ = codex.restorePromptingComputerUse(for: writer)
+        } else if let parent {
+            let identity = writer.identity
+            session.computerUseParentGrant = helper.issueGrant(for: parent) { [weak scope = writer.scope, weak session] in
+                guard let session, session.canRememberComputerUse,
+                      case let .unique(current)? = scope?.resolveWriter(sessionID: identity.sessionID, expectedWorkspaceID: identity.workspaceID)
+                else { return false }
+                guard current.identity == identity, current.session === session,
+                      case .success = current.admitCommand() else { return false }
+                return true
+            }
         }
     }
 

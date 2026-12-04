@@ -1,10 +1,158 @@
 import Foundation
+import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
 import XCTest
 
 @MainActor
 final class AgentSessionPayloadWriterTests: XCTestCase {
+    func testComputerUseIntentRoundTripsAndUnknownValuesAreDropped() throws {
+        let payload = AgentSession(id: UUID(), workspaceID: UUID(), composeTabID: UUID(), name: "Computer Use")
+        let legacy = try JSONEncoder().encode(payload)
+        let legacyObject = try XCTUnwrap(JSONSerialization.jsonObject(with: legacy) as? [String: Any])
+        XCTAssertNil(legacyObject["computerUseIntent"])
+        for value in ["codexPromptingOnly", "helperPromptingOnly", "futureValue", NSNull(), true] as [Any] {
+            var object = legacyObject
+            object["computerUseIntent"] = value
+            let input = try JSONSerialization.data(withJSONObject: object)
+            let decoded = try JSONDecoder().decode(AgentSession.self, from: input)
+            let encoded = try JSONEncoder().encode(decoded)
+            let output = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+            let expected = (value as? String).flatMap { ["codexPromptingOnly", "helperPromptingOnly"].contains($0) ? $0 : nil }
+            XCTAssertEqual(output["computerUseIntent"] as? String, expected)
+        }
+    }
+
+    func testCanonicalPayloadOmitsDirectIntentAfterSwitchToFullAccess() throws {
+        let fixture = try Fixture()
+        let settings = GlobalSettingsStore.shared
+        let originalSettings = settings.scalarPreferences
+        defer {
+            fixture.cleanUp()
+            CodexComputerUseWorkflow.setEnabledForTesting(nil)
+            settings.scalarPreferences = originalSettings
+        }
+        settings.setComputerUseMasterEnabled(true, commit: false)
+        CodexComputerUseWorkflow.setEnabledForTesting(true)
+        let session = fixture.session
+        session.selectedAgent = .codexExec
+        session.permissionProfile = .providerOverride(.codex(.autoReview))
+        session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date(), rememberable: true)
+        func intent() -> AgentSession.ComputerUseIntent? {
+            var payload = fixture.payload
+            AgentSessionPayloadBuilder.refreshCreationConfiguration(from: session, name: payload.name, payload: &payload)
+            return payload.computerUseIntent
+        }
+        XCTAssertEqual(intent(), .codexPromptingOnly)
+        session.permissionProfile = .providerOverride(.codex(.fullAccess))
+        XCTAssertNil(intent())
+        session.permissionProfile = .providerOverride(.codex(.autoReview))
+        session.purpose = "restricted-child"
+        XCTAssertNil(intent())
+        session.purpose = nil
+        session.isMCPOriginated = true
+        XCTAssertNil(intent())
+        session.isMCPOriginated = false
+        settings.setComputerUseMasterEnabled(false, commit: false)
+        XCTAssertNil(intent())
+    }
+
+    func testRememberedComputerUseRestorationQualifiesTheNewWriterAndCurrentPolicy() async throws {
+        enum Scenario: CaseIterable {
+            case promptingCodex, fullAccessCodex, helper, helperDisabled, masterDisabled, restrictedChild, providerChanged
+            case helperDisabledThenReenabled, masterDisabledThenReenabled
+        }
+        let settings = GlobalSettingsStore.shared
+        let original = settings.scalarPreferences
+        CodexComputerUseWorkflow.setEnabledForTesting(true)
+        defer {
+            CodexComputerUseWorkflow.setEnabledForTesting(nil)
+            settings.scalarPreferences = original
+        }
+        let codex = CodexAgentModeCoordinator(
+            windowID: 1, runtimeWorkspacePathsProvider: { _ in .uniform(nil) },
+            codexControllerFactory: { _, _, _, _, _, _, _, _, _ in fatalError("Restoring intent must not launch Codex") },
+            connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
+            shouldManageCodexTooling: false, computerUseRuntimeUnavailableMessage: { nil },
+            computerUseCompanionReady: { true }, computerUseReservedEntryExists: { false }, codexHookApprovalSettings: settings
+        )
+        for scenario in Scenario.allCases {
+            let fixture = try Fixture()
+            defer { fixture.cleanUp() }
+            settings.updateAgentModeScalar(commit: false) {
+                $0.computerUseMasterEnabled = scenario != .masterDisabled
+                $0.computerUseSubagentEnabled = scenario != .helperDisabled
+            }
+            let session = fixture.session
+            let usesHelper = [.helper, .helperDisabled, .helperDisabledThenReenabled, .masterDisabledThenReenabled].contains(scenario)
+            session.selectedAgent = usesHelper ? .claudeCode : .codexExec
+            session.runState = .idle
+            session.permissionProfile = .providerOverride(.codex(scenario == .fullAccessCodex ? .fullAccess : .autoReview))
+            if scenario == .restrictedChild { session.purpose = "restricted-child" }
+            var saved = fixture.payload
+            saved.agentKind = scenario == .providerChanged ? AgentProviderKind.claudeCode.rawValue : session.selectedAgent.rawValue
+            saved.agentModel = session.selectedModelRaw
+            saved.computerUseIntent = usesHelper || scenario == .providerChanged ? .helperPromptingOnly : .codexPromptingOnly
+            if usesHelper, scenario != .helperDisabled {
+                let parent = try XCTUnwrap(session.computerUseParentIdentity)
+                session.computerUseParentGrant = AppDomainRuntimeComposition.computerUseHelper.issueGrant(for: parent)
+                AgentSessionPayloadBuilder.refreshCreationConfiguration(from: session, name: saved.name, payload: &saved)
+                session.invalidateComputerUseParent()
+            }
+            var history = AgentTranscriptIO.importLegacyItems([.user("Earlier request"), .error("Earlier failure", sequenceIndex: 1)], terminalState: .failed)
+            history.turns[0].retentionTier = .summary
+            saved.transcript = AgentTranscriptCompactor.compact(history)
+            let service = AgentSessionDataService()
+            let url = try await service.saveAgentSession(saved, for: fixture.workspace)
+            let loaded = try await service.loadAgentSession(from: url)
+            XCTAssertEqual(loaded.transcript?.turns.first?.retentionTier, .summary)
+            if scenario == .helperDisabledThenReenabled {
+                settings.updateAgentModeScalar(commit: false) { $0.computerUseSubagentEnabled = false }
+                settings.updateAgentModeScalar(commit: false) { $0.computerUseSubagentEnabled = true }
+            } else if scenario == .masterDisabledThenReenabled {
+                settings.setComputerUseMasterEnabled(false, commit: false)
+                settings.setComputerUseMasterEnabled(true, commit: false)
+            }
+            if scenario == .helperDisabledThenReenabled || scenario == .masterDisabledThenReenabled {
+                let encoded = try JSONEncoder().encode(settings.scalarPreferences)
+                settings.scalarPreferences = try JSONDecoder().decode(GlobalScalarPreferences.self, from: encoded)
+                XCTAssertNotEqual(loaded.computerUseHelperConsentID, settings.computerUseHelperConsentID)
+            }
+            let attempt = try XCTUnwrap(AgentSessionHydrationRuntime.Attempt.capture(
+                session, in: fixture.scope, transition: session.persistentBindingTransitionToken()
+            ))
+            let preflight = await AgentSessionHydrationRuntime.preflightComputerUseRestore(for: loaded, workspace: fixture.workspace, codex: codex)
+            XCTAssertTrue(attempt.isCurrent)
+            AgentSessionHydrationRuntime.restoreComputerUse(from: loaded, preflight: preflight, attempt: attempt, workspace: fixture.workspace, codex: codex)
+            XCTAssertEqual(session.isCodexComputerUseArmed, scenario == .promptingCodex, "\(scenario)")
+            XCTAssertEqual(session.computerUseParentGrant != nil, scenario == .helper, "\(scenario)")
+            XCTAssertNil(session.codexController)
+            if scenario == .promptingCodex {
+                XCTAssertEqual(session.pendingCodexComputerUseActivation?.restoredWriter, fixture.writer.identity)
+                XCTAssertTrue(session.restoredDirectComputerUseIsCurrent)
+                fixture.scope.beginRetirement()
+                XCTAssertFalse(session.restoredDirectComputerUseIsCurrent, "A writer retained for final saves cannot admit desktop actions")
+                XCTAssertEqual(session.rememberedComputerUseIntent, .codexPromptingOnly, "Fallback close must keep eligible intent for its final save")
+                session.permissionProfile = .providerOverride(.codex(.fullAccess))
+                XCTAssertNil(session.rememberedComputerUseIntent)
+                XCTAssertFalse(session.restoredDirectComputerUseIsCurrent)
+            }
+            if scenario == .helper {
+                let grant = try XCTUnwrap(session.computerUseParentGrant)
+                let parent = try XCTUnwrap(session.computerUseParentIdentity)
+                XCTAssertTrue(AppDomainRuntimeComposition.computerUseHelper.allows(grant, parent: parent))
+                fixture.scope.beginRetirement()
+                XCTAssertFalse(AppDomainRuntimeComposition.computerUseHelper.allows(grant, parent: parent))
+                XCTAssertEqual(session.rememberedComputerUseIntent, .helperPromptingOnly)
+                session.invalidateComputerUseParent()
+                AgentSessionHydrationRuntime.restoreComputerUse(from: loaded, preflight: preflight, attempt: attempt, workspace: fixture.workspace, codex: codex)
+                XCTAssertNil(session.computerUseParentGrant, "Readiness cannot replay a consumed intent")
+            }
+            session.saveDebounceTask?.cancel()
+        }
+    }
+
     func testPayloadPersistsWithoutPresentationAndDoesNotInventAcknowledgment() async throws {
         let fixture = try Fixture()
         defer { fixture.cleanUp() }

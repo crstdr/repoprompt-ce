@@ -1,4 +1,5 @@
 import Foundation
+import os
 import OSLog
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
@@ -331,7 +332,7 @@ final class CodexNativeSessionController {
     private static let computerUseMCPServerName = MCPIntegrationHelper.computerUseMCPServerName
     // Controller-scoped: never follows a live settings toggle while requests are outstanding.
     private var computerUseRequiresUserReview = false
-    private var computerUseAutoApprovalRevoked = false
+    private let computerUseWriteRevoked = OSAllocatedUnfairLock(initialState: false)
     private var computerUseScopePrepared = false
     private var computerUseAcceptedClientPath: String?
     private var effectiveComputerUseServerNames: [String] = []
@@ -762,7 +763,7 @@ final class CodexNativeSessionController {
         var exactResponseUsageEnabled = false
         var configOverridesProvider: () async -> [String: Any]
         var approvalPolicyProvider: () -> CodexAgentToolPreferences.ApprovalPolicy
-        var sandboxModeProvider: () -> CodexAgentToolPreferences.SandboxMode
+        var sandboxModeProvider: @Sendable () -> CodexAgentToolPreferences.SandboxMode
         var approvalReviewerProvider: () -> CodexAgentToolPreferences.ApprovalReviewer = { CodexAgentToolPreferences.approvalReviewer() }
         var authTokensRefreshHandler: ChatgptAuthTokensRefreshHandler?
         /// Process-level reasoning summary override for app-server launch.
@@ -774,6 +775,8 @@ final class CodexNativeSessionController {
         var reasoningSummariesEnabledProvider: @MainActor () -> Bool = { false }
         var memoriesEnabledProvider: (@MainActor () -> Bool)?
         var computerUseEnabledProvider: @MainActor () -> Bool = { false }
+        var restoredComputerUseAdmission: (@MainActor () -> Bool)?
+        var restoredComputerUseWriteAdmission: (@Sendable () -> Bool)?
         var computerUseMasterEnabledProvider: @MainActor () -> Bool = { true }
         var computerUseClientPathProvider: () -> String? = { CodexNativeSessionController.computerUseClientPath() }
         var mcpServerEntriesProvider: () -> [MCPIntegrationHelper.CodexServerEntry] = { MCPIntegrationHelper.codexMCPServerEntries() }
@@ -800,7 +803,7 @@ final class CodexNativeSessionController {
 
         static func agentModeDefault(
             approvalPolicyProvider: @escaping () -> CodexAgentToolPreferences.ApprovalPolicy = { CodexAgentToolPreferences.approvalPolicy() },
-            sandboxModeProvider: @escaping () -> CodexAgentToolPreferences.SandboxMode = { CodexAgentToolPreferences.sandboxMode() },
+            sandboxModeProvider: @escaping @Sendable () -> CodexAgentToolPreferences.SandboxMode = { CodexAgentToolPreferences.sandboxMode() },
             approvalReviewerProvider: @escaping () -> CodexAgentToolPreferences.ApprovalReviewer = { CodexAgentToolPreferences.approvalReviewer() },
             shellToolEnabled: Bool? = nil,
             suppressThirdPartyMCPServers: Bool = false,
@@ -809,6 +812,8 @@ final class CodexNativeSessionController {
             reasoningSummariesEnabledProvider: @escaping @MainActor () -> Bool = { false },
             memoriesEnabledProvider: @escaping @MainActor () -> Bool = { false },
             computerUseEnabledProvider: @escaping @MainActor () -> Bool = { false },
+            restoredComputerUseAdmission: (@MainActor () -> Bool)? = nil,
+            restoredComputerUseWriteAdmission: (@Sendable () -> Bool)? = nil,
             computerUseMasterEnabledProvider: @escaping @MainActor () -> Bool = { true },
             computerUseClientPathProvider: @escaping () -> String? = { CodexNativeSessionController.computerUseClientPath() },
             mcpServerEntriesProvider: @escaping () -> [MCPIntegrationHelper.CodexServerEntry] = { MCPIntegrationHelper.codexMCPServerEntries() },
@@ -849,6 +854,8 @@ final class CodexNativeSessionController {
                 reasoningSummariesEnabledProvider: reasoningSummariesEnabledProvider,
                 memoriesEnabledProvider: memoriesEnabledProvider,
                 computerUseEnabledProvider: computerUseEnabledProvider,
+                restoredComputerUseAdmission: restoredComputerUseAdmission,
+                restoredComputerUseWriteAdmission: restoredComputerUseWriteAdmission,
                 computerUseMasterEnabledProvider: computerUseMasterEnabledProvider,
                 computerUseClientPathProvider: computerUseClientPathProvider,
                 mcpServerEntriesProvider: mcpServerEntriesProvider,
@@ -1154,14 +1161,26 @@ final class CodexNativeSessionController {
         timeout: TimeInterval?,
         useDefaultTimeout: Bool = true
     ) async throws -> [String: Any] {
+        let isBindingOrTurn = ["thread/start", "thread/resume", "turn/start", "turn/steer"].contains(method)
+        if let isAdmitted = options.restoredComputerUseAdmission, isBindingOrTurn {
+            let sandboxPolicy = params?["sandboxPolicy"] as? [String: Any]
+            let sandbox = params?["sandbox"] as? String
+            guard sandboxPolicy?["type"] as? String != "dangerFullAccess",
+                  sandbox != "danger-full-access", sandbox != "dangerFullAccess",
+                  await isAdmitted(), !Task.isCancelled,
+                  effectiveSandboxMode != .dangerFullAccess else { throw CancellationError() }
+        }
+        let admission = isBindingOrTurn ? computerUseWriteAdmission : nil
         if let requestExecutor {
+            guard admission?() != false else { throw CancellationError() }
             return try await requestExecutor(method, params, timeout)
         }
         return try await client.request(
             method: method,
             params: params,
             timeout: timeout,
-            useDefaultTimeout: useDefaultTimeout
+            useDefaultTimeout: useDefaultTimeout,
+            writeAdmission: admission
         )
     }
 
@@ -2981,7 +3000,7 @@ final class CodexNativeSessionController {
     }
 
     func revokeComputerUseAutoApproval() {
-        withEventsStateLock { computerUseAutoApprovalRevoked = true }
+        computerUseWriteRevoked.withLock { $0 = true }
     }
 
     func routingProcessRegistration() async -> MCPRunRoutingProcessRegistration? {
@@ -3032,7 +3051,7 @@ final class CodexNativeSessionController {
     func shutdown() async {
         let claim = withEventsStateLock { () -> (task: Task<Void, Never>, isOwner: Bool) in
             if let shutdownTask { return (shutdownTask, false) }
-            computerUseAutoApprovalRevoked = true
+            computerUseWriteRevoked.withLock { $0 = true }
             if lifecycleState != .terminated {
                 lifecycleState = .shuttingDown
             }
@@ -3400,8 +3419,19 @@ final class CodexNativeSessionController {
         )
     }
 
+    private var computerUseWriteAdmission: (@Sendable () -> Bool)? {
+        guard computerUseRequiresUserReview || computerUseHumanOnly else { return nil }
+        let requiresRestoredAdmission = options.restoredComputerUseAdmission != nil
+        let restoredAdmission = options.restoredComputerUseWriteAdmission
+        let sandboxMode = options.sandboxModeProvider
+        return { [computerUseWriteRevoked] in
+            guard !requiresRestoredAdmission || (restoredAdmission?() == true && sandboxMode() != .dangerFullAccess) else { return false }
+            return !computerUseWriteRevoked.withLock { $0 }
+        }
+    }
+
     private var computerUseHumanOnly: Bool {
-        options.computerUseHelperProfile != nil
+        options.computerUseHelperProfile != nil || options.restoredComputerUseAdmission != nil
     }
 
     private var effectiveSandboxMode: CodexAgentToolPreferences.SandboxMode {
@@ -5646,7 +5676,7 @@ final class CodexNativeSessionController {
                 return
             }
             let autoApproveCompanion = shouldAutoApproveComputerUseCompanion(params: params)
-            let hostApprovalResult = Self.repoPromptPermissionsAutoApprovalResult(params: params)
+            let hostApprovalResult = computerUseHumanOnly ? nil : Self.repoPromptPermissionsAutoApprovalResult(params: params)
             if autoApproveCompanion,
                let permission = Self.parsePermissionsRequest(
                    receipt: request.receipt,
@@ -5720,9 +5750,12 @@ final class CodexNativeSessionController {
     @discardableResult
     func respondToServerRequest(receipt: CodexServerRequestReceipt, result: [String: Any]) async -> CodexServerResponseDelivery {
         if computerUseHumanOnly {
-            guard !Task.isCancelled, await MainActor.run(body: {
+            guard await MainActor.run(body: {
                 options.computerUseMasterEnabledProvider() && options.computerUseEnabledProvider()
-            }) else { return .refused }
+                    && options.restoredComputerUseAdmission?() != false
+            }), !Task.isCancelled,
+            options.restoredComputerUseAdmission == nil || effectiveSandboxMode != .dangerFullAccess
+            else { return .refused }
         }
         #if DEBUG
             writeRawEventLogRecord(
@@ -5734,12 +5767,16 @@ final class CodexNativeSessionController {
             )
         #endif
         do {
+            let admission = computerUseWriteAdmission
             if let serverRequestResponseExecutor {
+                guard admission?() != false else { return .refused }
                 try await serverRequestResponseExecutor(receipt, result)
             } else {
-                try await client.respondToServerRequest(receipt: receipt, result: result)
+                try await client.respondToServerRequest(receipt: receipt, result: result, writeAdmission: admission)
             }
             return .written
+        } catch is CancellationError {
+            return .refused
         } catch let error as CodexAppServerClient.ClientError {
             if logStaleServerResponseRefusal(error, receipt: receipt) { return .refused }
             await emit(.error("Codex server request response failed: \(error.localizedDescription)"))
@@ -5834,7 +5871,7 @@ final class CodexNativeSessionController {
 
     private func shouldAutoApproveComputerUseCompanion(params: [String: Any]) -> Bool {
         !computerUseHumanOnly
-            && !withEventsStateLock { computerUseAutoApprovalRevoked }
+            && !computerUseWriteRevoked.withLock { $0 }
             && computerUseScopePrepared && computerUseAcceptedClientPath != nil
             && CodexComputerUseWorkflow.automaticallyApprovesCompanion(
                 armed: computerUseRequiresUserReview,

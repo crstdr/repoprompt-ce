@@ -3622,13 +3622,18 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
               currentTabID == tabID, computerUseComposerProps(session: session).isVisible else { return }
         if session.selectedAgent != .codexExec {
             if computerUseComposerProps(session: session).isOn {
+                setComputerUseRestoreVeto(true, for: session)
+                session.forgetRetiringComputerUseIntent()
                 session.invalidateComputerUseParent()
+                session.isDirty = true
+                persistenceRuntime.scheduleSave(for: session)
             } else if let message = await armComputerUseHelperForLocalUser(session), !message.isEmpty,
                       sessions[tabID] === session
             {
                 session.appendItem(.error(message, sequenceIndex: session.nextSequenceIndex))
             }
         } else if session.isCodexComputerUseArmed {
+            setComputerUseRestoreVeto(true, for: session)
             await codexCoordinator.revokeCodexComputerUse(session: session, reason: "user-off")
         } else if let message = await armComputerUseForLocalUser(session: session), !message.isEmpty {
             guard sessions[tabID] === session else { return }
@@ -3702,6 +3707,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
               session.operationAdmissionFailureMessage == nil else { return CodexComputerUseWorkflow.ineligibleMessage }
         do {
             try await codexCoordinator.armCodexComputerUse(session: session, requestID: requestID)
+            setComputerUseRestoreVeto(false, for: session)
             return nil
         } catch { return error.localizedDescription }
     }
@@ -3747,9 +3753,21 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         let lookupReady = await AgentSessionDataService.shared.prepareRestrictedChildLookup(for: workspace)
         guard current() else { return ComputerUseHelperCoordinator.withdrawnMessage }
         guard lookupReady else { return ComputerUseHelperCoordinator.unavailableMessage }
+        settings.initializeComputerUseHelperConsentID()
+        guard current() else { return ComputerUseHelperCoordinator.withdrawnMessage }
         if let oldGrant = session.computerUseParentGrant { coordinator.revoke(oldGrant) }
         session.computerUseParentGrant = coordinator.issueGrant(for: identity)
+        setComputerUseRestoreVeto(false, for: session)
+        session.isDirty = true
+        persistenceRuntime.scheduleSave(for: session)
         return nil
+    }
+
+    private func setComputerUseRestoreVeto(_ vetoed: Bool, for session: TabSession) {
+        guard let sessionID = session.activeAgentSessionID ?? boundSessionID(for: session.tabID),
+              let workspaceID = session.persistentSessionBindingIdentity?.workspaceID
+              ?? workspaceManager?.activeWorkspaceID ?? lastKnownWorkspaceSnapshot?.id else { return }
+        runtimeSessionStore.setComputerUseRestoreVeto(vetoed, sessionID: sessionID, workspaceID: workspaceID)
     }
 
     private func presentComputerUseOptIn(forHelper: Bool = false) async -> Bool {
@@ -4866,6 +4884,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     private func prepareSessionForWindowClose(_ session: TabSession) async {
+        session.captureComputerUseForRetirement()
         session.invalidateComputerUseParent()
         session.computerUseHelperAttempt?.revoke()
         if let drain = runtimeSessionStore.interactions(routeID: windowID, approvalStore: applyEditsApprovalStore).closeOracleBackground(for: session), !OracleBackgroundInvocationRegistry.shared.isShuttingDown {
@@ -7046,14 +7065,18 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         #if DEBUG
             let prepareStartMS = restorePerfRecorder.timestampMSIfEnabled()
         #endif
-        let outcome = await AgentSessionHydrationRuntime.read(request, attempt: hydration, dataService: dataService)
-        let workspaceAfterRead = if let workspaceManager {
-            workspaceManager.activeWorkspace
-        } else {
-            lastKnownWorkspaceSnapshot
+        func storageIsCurrent() -> Bool {
+            let current: WorkspaceModel?
+            if let workspaceManager {
+                guard workspaceManager.activeWorkspaceID == workspace.id else { return false }
+                current = workspaceManager.workspace(withID: workspace.id)
+            } else {
+                current = lastKnownWorkspaceSnapshot
+            }
+            return current.map { AgentSavedSessionTargetLoader.sameStorage(workspace, $0) } == true
         }
-        guard let workspaceAfterRead,
-              AgentSavedSessionTargetLoader.sameStorage(workspace, workspaceAfterRead)
+        let outcome = await AgentSessionHydrationRuntime.read(request, attempt: hydration, dataService: dataService)
+        guard storageIsCurrent()
         else {
             if hydration.isCurrent {
                 settlePersistedLoadAttempt(attempt, exit: .cancelled)
@@ -7152,6 +7175,17 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 return
             }
 
+            guard !Task.isCancelled, hydration.isCurrent, storageIsCurrent() else {
+                settlePersistedLoadAttempt(attempt, exit: .cancelled)
+                return
+            }
+            let preflight = await AgentSessionHydrationRuntime.preflightComputerUseRestore(
+                for: payload.persistedSession, workspace: workspace, codex: codexCoordinator
+            )
+            guard !Task.isCancelled, hydration.isCurrent, storageIsCurrent() else {
+                settlePersistedLoadAttempt(attempt, exit: .cancelled)
+                return
+            }
             #if DEBUG
                 let applyStartMS = restorePerfRecorder.timestampMSIfEnabled()
             #endif
@@ -7161,6 +7195,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 #endif
                 return
             }
+            AgentSessionHydrationRuntime.restoreComputerUse(
+                from: payload.persistedSession, preflight: preflight, attempt: hydration, workspace: workspace, codex: codexCoordinator
+            )
             settlePersistedLoadAttempt(attempt, exit: .payloadApplied)
             #if DEBUG
                 if let applyStartMS {
@@ -7559,6 +7596,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             return .sessionTabMismatch
         }
 
+        guard !Task.isCancelled, visitIsCurrent(), routeStorageIsCurrent(),
+              persistentBindingTransitionIsCurrent(transitionToken), bindingCommitIsCurrent?() != false else { return .sessionNotFound }
+        let preflight = await AgentSessionHydrationRuntime.preflightComputerUseRestore(
+            for: persistedSession, workspace: storageWorkspace, codex: codexCoordinator
+        )
+        guard !Task.isCancelled, visitIsCurrent(), routeStorageIsCurrent(),
+              persistentBindingTransitionIsCurrent(transitionToken), bindingCommitIsCurrent?() != false else { return .sessionNotFound }
         do {
             _ = try await rebindPersistentSession(
                 sessionID,
@@ -7598,12 +7642,15 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             commitToken: hydrationToken,
             sourceItemsRevision: session.sourceItemsRevision
         )
-        guard routeStorageIsCurrent(),
+        guard !Task.isCancelled, visitIsCurrent(), routeStorageIsCurrent(), bindingCommitIsCurrent?() != false,
               applyPersistedHydration(payload, to: session, token: hydrationToken, hydration: hydration)
         else {
             settlePersistedLoadAttempt(routeAttempt, exit: .cancelled)
             return .sessionNotFound
         }
+        AgentSessionHydrationRuntime.restoreComputerUse(
+            from: payload.persistedSession, preflight: preflight, attempt: hydration, workspace: storageWorkspace, codex: codexCoordinator
+        )
         settlePersistedLoadAttempt(routeAttempt, exit: .payloadApplied)
         if workspaceLink { return finishWorkspaceLink(session) }
         let hydrated = await ensureSessionReady(tabID: tabID, reconnectActiveProviders: true, visitIntent: intent)
@@ -13243,6 +13290,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         _ session: TabSession,
         reason: String
     ) -> WorkspaceSwitchSessionDiscardContext {
+        session.captureComputerUseForRetirement()
         let context = WorkspaceSwitchSessionDiscardContext(
             tabID: session.tabID,
             session: session,
@@ -15334,17 +15382,23 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             guard attachmentsToSend.isEmpty, taggedFilesToSend.isEmpty else {
                 return .blocked(message: "/computer-use off does not accept attachments or tagged files.")
             }
+            let sessionID = session.activeAgentSessionID ?? boundSessionID(for: tabID)
+            setComputerUseRestoreVeto(true, for: session)
+            session.codexComputerUseArmingRequestID = nil
             session.codexController?.revokeComputerUseAutoApproval()
-            // Off is local control: no hydration, provider input, or companion availability
-            // is required. Fence immediately, including while native startup is suspended.
+            session.invalidateComputerUseParent()
+            session.forgetRetiringComputerUseIntent()
+            // An unhydrated writer must not save an empty transcript. Its normal hydration
+            // consumes the veto and schedules the cleared snapshot if the chat is opened.
             let releaseAdmission = session.holdCodexComputerUseAdmission()
             Task { @MainActor [weak self] in
                 defer { releaseAdmission() }
                 guard let self else { return }
                 await codexCoordinator.revokeCodexComputerUse(session: session, reason: "user-off")
-                guard sessions[tabID] === session,
+                guard sessions[tabID] === session, session.activeAgentSessionID == sessionID || sessionID == nil,
                       session.operationAdmissionFailureMessage == nil else { return }
                 session.appendItem(AgentChatItem.system("Computer Use is off for this chat.", sequenceIndex: session.nextSequenceIndex))
+                session.isDirty = true
                 requestUIRefresh(tabID: tabID, urgent: true)
                 persistenceRuntime.scheduleSave(for: tabID)
             }
