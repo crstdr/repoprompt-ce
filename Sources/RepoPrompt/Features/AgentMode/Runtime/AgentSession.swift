@@ -182,6 +182,7 @@ struct AgentContextWindowCapacity: Codable, Equatable {
 
 /// Persisted agent mode session containing the chat transcript and configuration
 struct AgentSession: Codable, Identifiable {
+    static let computerUsePurpose = "computerUse"
     // 9 adds the granular observer-session Auto-wake target UUID set.
     //
     // Organizational placement (`organizationalParentID`, `delegationScopeID`) is additive and
@@ -278,6 +279,8 @@ struct AgentSession: Codable, Identifiable {
 
     /// Parent session ID for thread nesting (child sessions spawned from another session)
     var parentSessionID: UUID?
+    /// Restricted launch provenance, independent of any live consent.
+    var purpose: String?
 
     /// Immutable creation provenance for an overseer-created top-level lane.
     var createdByOverseerSessionID: UUID?
@@ -370,6 +373,7 @@ struct AgentSession: Codable, Identifiable {
         contextWindowCapacity: AgentContextWindowCapacity? = nil,
         claudeWakeCompactionSpentConversation: String? = nil,
         parentSessionID: UUID? = nil,
+        purpose: String? = nil,
         createdByOverseerSessionID: UUID? = nil,
         ownedSubagentOf: UUID? = nil,
         organizationalParentID: UUID? = nil,
@@ -426,6 +430,7 @@ struct AgentSession: Codable, Identifiable {
         self.contextWindowCapacity = contextWindowCapacity
         self.claudeWakeCompactionSpentConversation = claudeWakeCompactionSpentConversation
         self.parentSessionID = parentSessionID
+        self.purpose = purpose
         self.createdByOverseerSessionID = createdByOverseerSessionID
         self.ownedSubagentOf = ownedSubagentOf
         self.organizationalParentID = organizationalParentID
@@ -484,6 +489,7 @@ struct AgentSession: Codable, Identifiable {
         case contextWindowCapacity
         case claudeWakeCompactionSpentConversation
         case parentSessionID
+        case purpose
         case createdByOverseerSessionID
         case ownedSubagentOf
         case organizationalParentID
@@ -552,6 +558,7 @@ struct AgentSession: Codable, Identifiable {
         contextWindowCapacity = try? container.decodeIfPresent(AgentContextWindowCapacity.self, forKey: .contextWindowCapacity)
         claudeWakeCompactionSpentConversation = try? container.decodeIfPresent(String.self, forKey: .claudeWakeCompactionSpentConversation)
         parentSessionID = try container.decodeIfPresent(UUID.self, forKey: .parentSessionID)
+        purpose = try container.decodeIfPresent(String.self, forKey: .purpose)
         createdByOverseerSessionID = try container.decodeIfPresent(UUID.self, forKey: .createdByOverseerSessionID)
         ownedSubagentOf = try container.decodeIfPresent(UUID.self, forKey: .ownedSubagentOf)
         organizationalParentID = try container.decodeIfPresent(UUID.self, forKey: .organizationalParentID)

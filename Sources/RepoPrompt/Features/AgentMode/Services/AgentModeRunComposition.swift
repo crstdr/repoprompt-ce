@@ -34,7 +34,8 @@ final class AgentModeRunComposition {
         stopFence: AgentRunStartStopFence? = nil,
         localComposerCandidate: UUID? = nil,
         initialUserItemID: UUID? = nil,
-        preparedClaudeEvents: ClaudeAttemptEventReservation? = nil
+        preparedClaudeEvents: ClaudeAttemptEventReservation? = nil,
+        computerUseAttempt: ComputerUseHelperAttempt? = nil
     ) async -> CodexAgentModeCoordinator.NativeSendOutcome? {
         switch await execution.prepareRun(
             tabID: tabID,
@@ -53,7 +54,8 @@ final class AgentModeRunComposition {
             stopFence: stopFence,
             localComposerCandidate: localComposerCandidate,
             initialUserItemID: initialUserItemID,
-            preparedClaudeEvents: preparedClaudeEvents
+            preparedClaudeEvents: preparedClaudeEvents,
+            computerUseAttempt: computerUseAttempt
         ) {
         case let .completed(outcome):
             return outcome

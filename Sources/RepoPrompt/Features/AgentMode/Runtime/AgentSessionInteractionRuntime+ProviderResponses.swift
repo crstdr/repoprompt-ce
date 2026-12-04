@@ -14,20 +14,19 @@ extension AgentSessionInteractionRuntime {
         rememberExplicitSessionApproval: Bool = false
     ) -> Bool {
         let session = command.writer.session
-        guard command.writer.scope === scope, command.isCurrent,
+        guard session.purpose == nil, command.writer.scope === scope, command.isCurrent,
               let request = session.pendingApproval, request.id == requestID else { return false }
         let usesSafeDefaults = session.permissionProfile == .mcpSafeDefaults
-        let providerDecision: AgentApprovalDecision
-        if usesSafeDefaults {
+        let providerDecision: AgentApprovalDecision = if usesSafeDefaults {
             switch (request.requestID, decision) {
             case (.claudeControl, .acceptForSession), (.claudeControl, .acceptWithExecpolicyAmendment),
                  (.acp, .acceptForSession), (.acp, .acceptWithExecpolicyAmendment):
-                providerDecision = .accept
+                .accept
             default:
-                providerDecision = decision
+                decision
             }
         } else {
-            providerDecision = decision
+            decision
         }
         guard providerDecision != .accept || request.supportsPlainApprove else { return false }
         let rememberApproval = rememberExplicitSessionApproval && !usesSafeDefaults
@@ -79,7 +78,7 @@ extension AgentSessionInteractionRuntime {
     @discardableResult
     func submitPermissionsDecision(command: AgentSessionRuntimeStore.Command, requestID: UUID, decision: AgentApprovalDecision) -> Bool {
         let session = command.writer.session
-        guard command.writer.scope === scope, command.isCurrent,
+        guard session.purpose == nil, command.writer.scope === scope, command.isCurrent,
               let request = session.pendingPermissionsRequest, request.id == requestID,
               let controller = session.codexController,
               CodexAgentModeCoordinator.computerUseAllowsDecision(decision, session: session) else { return false }
@@ -101,8 +100,13 @@ extension AgentSessionInteractionRuntime {
     }
 
     @discardableResult
-    func submitMCPElicitationResponse(command: AgentSessionRuntimeStore.Command, requestID: UUID, response: AgentMCPElicitationResponse) -> Bool {
+    func submitMCPElicitationResponse(
+        command: AgentSessionRuntimeStore.Command, requestID: UUID, response: AgentMCPElicitationResponse,
+        isLocalUserAction: Bool = false
+    ) -> Bool {
         let session = command.writer.session
+        let helper = session.computerUseHelperAttempt
+        guard session.purpose == nil || (isLocalUserAction && helper?.permitsExecution(on: session) == true) else { return false }
         guard command.writer.scope === scope, command.isCurrent,
               let request = session.pendingMCPElicitationRequest, request.id == requestID,
               let controller = session.codexController else { return false }
@@ -116,6 +120,7 @@ extension AgentSessionInteractionRuntime {
         scope?.presentation.makeRunHooks().requestUIRefresh(session, true)
         scope?.mcp.handleObservedMCPStateChange(for: session)
         performEffect(for: session) {
+            guard helper == nil || helper?.permitsExecution(on: session) == true else { return }
             let delivery = await controller.respondToServerRequest(receipt: request.receipt, result: response.jsonObject)
             if response.action == .cancel, delivery == .written, let turn {
                 _ = try? await controller.interruptUserTurn(expectedThreadID: turn.threadID, expectedTurnID: turn.turnID, answering: request.receipt)
@@ -125,8 +130,13 @@ extension AgentSessionInteractionRuntime {
     }
 
     @discardableResult
-    func submitUserInputResponse(command: AgentSessionRuntimeStore.Command, requestID: UUID, response: AgentRequestUserInputResponse) -> Bool {
+    func submitUserInputResponse(
+        command: AgentSessionRuntimeStore.Command, requestID: UUID, response: AgentRequestUserInputResponse,
+        isLocalUserAction: Bool = false
+    ) -> Bool {
         let session = command.writer.session
+        let helper = session.computerUseHelperAttempt
+        guard session.purpose == nil || (isLocalUserAction && helper?.permitsExecution(on: session) == true) else { return false }
         guard command.writer.scope === scope, command.isCurrent,
               let request = session.pendingUserInputRequest, request.id == requestID else { return false }
         if session.codexControllerFeatureState?.computerUseEnabled == true,
@@ -140,6 +150,7 @@ extension AgentSessionInteractionRuntime {
         scope?.presentation.bindingChanged(session)
         scope?.presentation.makeRunHooks().requestUIRefresh(session, true)
         performEffect(for: session) {
+            guard helper == nil || helper?.permitsExecution(on: session) == true else { return }
             await controller?.respondToServerRequest(receipt: request.receipt, result: response.jsonObject)
         }
         return true

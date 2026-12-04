@@ -1,9 +1,149 @@
 import Foundation
 import MCP
+import RepoPromptAIContracts
 @testable import RepoPromptApp
+import RepoPromptDomainRuntime
+import RepoPromptMCPServer
 import RepoPromptSecureStorage
 @testable import RepoPromptWorkspaceContext
 import XCTest
+
+@MainActor
+final class ComputerUseHelperRoutingTests: XCTestCase {
+    func testCurrentHostAndTransportCanBeConsumedOnlyOnce() {
+        let candidate = makeCandidate { true }
+        XCTAssertFalse(candidate.accept { XCTFail("Unqualified route admitted")
+            return true
+        })
+        XCTAssertTrue(candidate.arm())
+        var accepted = 0
+        XCTAssertTrue(candidate.accept { accepted += 1
+            return true
+        })
+        XCTAssertFalse(candidate.accept { accepted += 1
+            return true
+        })
+        XCTAssertEqual(accepted, 1)
+        XCTAssertTrue(candidate.mayReadResult)
+        candidate.invalidate()
+        XCTAssertFalse(candidate.mayReadResult, "Transport withdrawal also fences the accepted call's result")
+    }
+
+    func testOwnerClosureAndTransportWithdrawalCannotBeUndone() {
+        final class Owner { var isCurrent = true }
+        let owner = Owner()
+        let candidate = makeCandidate { owner.isCurrent }
+        XCTAssertTrue(candidate.arm())
+        owner.isCurrent = false
+        XCTAssertFalse(candidate.accept { XCTFail("Closed route admitted")
+            return true
+        })
+        owner.isCurrent = true
+        XCTAssertFalse(candidate.arm())
+        XCTAssertFalse(candidate.accept { XCTFail("Old route resurrected")
+            return true
+        })
+
+        let duringQualification = makeCandidate { true }
+        duringQualification.invalidate()
+        XCTAssertFalse(duringQualification.arm())
+        XCTAssertFalse(duringQualification.accept { true })
+    }
+
+    func testAcceptedResultRemainsWithdrawnAfterHostReturns() {
+        final class Owner { var isCurrent = true }
+        let owner = Owner()
+        let candidate = makeCandidate { owner.isCurrent }
+        XCTAssertTrue(candidate.arm())
+        XCTAssertTrue(candidate.accept { true })
+        owner.isCurrent = false
+        XCTAssertFalse(candidate.mayReadResult)
+        owner.isCurrent = true
+        XCTAssertFalse(candidate.mayReadResult)
+    }
+
+    func testProviderParentsUseExactBindingAndNeverAllowSubagents() throws {
+        for provider: AgentProviderKind in [.claudeCode, .cursor, .antigravity, .openCode] {
+            let session = AgentTabSession(tabID: UUID())
+            session.selectedAgent = provider
+            let binding = AgentPersistentSessionBindingIdentity(tabID: session.tabID, sessionID: UUID(), workspaceID: UUID())
+            session.installPersistentSessionBinding(binding)
+            let eligible = try XCTUnwrap(session.computerUseParentIdentity, provider.rawValue)
+            XCTAssertEqual(eligible.persistentBindingGeneration, binding.generation)
+            session.parentSessionID = UUID()
+            XCTAssertNil(session.computerUseParentIdentity, provider.rawValue)
+            session.parentSessionID = nil
+            session.selectedAgent = .codexExec
+            XCTAssertNil(session.computerUseParentIdentity)
+        }
+    }
+
+    func testTeardownAndMCPOriginDriftPermanentlyRevokeTheParentGrant() throws {
+        let session = AgentTabSession(tabID: UUID())
+        session.selectedAgent = .antigravity
+        session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: UUID(), workspaceID: UUID()))
+        let coordinator = AppDomainRuntimeComposition.computerUseHelper
+        let beforeDrift = try XCTUnwrap(session.computerUseParentIdentity)
+        let driftGrant = coordinator.issueGrant(for: beforeDrift)
+        session.computerUseParentGrant = driftGrant
+        session.isMCPOriginated = true
+        session.isMCPOriginated = false
+        XCTAssertNil(session.computerUseParentGrant)
+        XCTAssertFalse(coordinator.allows(driftGrant, parent: beforeDrift))
+
+        let beforeTeardown = try XCTUnwrap(session.computerUseParentIdentity)
+        let teardownGrant = coordinator.issueGrant(for: beforeTeardown)
+        session.computerUseParentGrant = teardownGrant
+        session.cancelEphemeralRuntimeState()
+        XCTAssertNil(session.computerUseParentGrant)
+        XCTAssertFalse(coordinator.allows(teardownGrant, parent: beforeTeardown))
+    }
+
+    func testHelperRefusalBeforeProviderRunWakesTheExactCursorAndPollIsTerminal() async throws {
+        let fixture = try await AgentRunMCPControlledSessionContext.make(
+            workspaceNamePrefix: "Computer Use refusal", workspaceSwitchReason: "computerUseRefusalTests",
+            clientName: "computer-use-refusal-tests", unusedStartRunMessage: "No provider starts"
+        )
+        addTeardownBlock { @MainActor in await fixture.cleanup() }
+        let owner = fixture.window.agentModeViewModel
+        let session = fixture.session
+        session.purpose = AgentSession.computerUsePurpose
+        let context = try XCTUnwrap(session.mcpControlContext)
+        let cursor = try XCTUnwrap(owner.mcpRuntime.waitCursor(sessionID: fixture.sessionID))
+        XCTAssertNil(session.activeRunOwnership)
+        session.mcpFollowUpRunPending = false
+        session.runState = .completed
+        XCTAssertTrue(AgentRunMCPToolService.startExpirySnapshot(
+            sessionID: fixture.sessionID, agentModeVM: owner
+        ).isStartupPendingForMCPWait, "An old completion is not the accepted helper's result")
+        session.mcpFollowUpRunPending = true
+        await owner.mcpRuntime.settleComputerUseStart(
+            for: session, activationID: context.activationID, didStart: false, cancelled: false
+        )
+        let result = await AgentRunSessionStore.shared.waitUntilInteresting(cursor: cursor, timeoutSeconds: 1)
+        guard case let .snapshotReady(snapshot) = result else { return XCTFail("Startup refusal was not published to the waiter") }
+        XCTAssertEqual(snapshot.status, .failed)
+        XCTAssertEqual(AgentRunMCPToolService.startExpirySnapshot(sessionID: fixture.sessionID, agentModeVM: owner).status, .failed)
+    }
+
+    func testRestrictedPurposeDoesNotAuthorizeEvenAdministrativeIngress() {
+        let id = UUID()
+        for operation in DomainAgentSessionTargetOperation.allCases {
+            XCTAssertFalse(OverseerAuthorizationEngine.current.authorizesTargetOperation(
+                operation, caller: .administrativePrincipal, provenance: .restricted(targetSessionID: id)
+            ), operation.rawValue)
+        }
+    }
+
+    private func makeCandidate(host: @escaping @MainActor @Sendable () -> Bool) -> MCPComputerUseRouteCandidate {
+        .init(invocationID: UUID(), route: .init(
+            runID: UUID(), observerEndpoint: .init(
+                windowID: 42, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
+                persistentBindingGeneration: UUID(), bindingTransitionGeneration: 10
+            ), connectionID: UUID(), routingAuthorityGeneration: 12, connectionLifecycleGeneration: 14
+        ), hostIsCurrent: host)
+    }
+}
 
 @MainActor
 final class AgentRunMCPToolServiceStartDefaultTests: XCTestCase {

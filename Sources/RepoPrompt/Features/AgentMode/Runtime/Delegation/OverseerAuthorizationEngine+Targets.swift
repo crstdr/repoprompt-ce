@@ -18,6 +18,7 @@ extension OverseerAuthorizationEngine {
         caller: DomainAgentSessionCallerIdentity,
         provenance: DomainAgentSessionTargetProvenance
     ) -> Bool {
+        guard !provenance.isRestricted else { return false }
         if waivesTargetOwnership(.directChildOrCreatorOwnership, caller: caller, targetSessionID: provenance.targetSessionID) {
             return true
         }

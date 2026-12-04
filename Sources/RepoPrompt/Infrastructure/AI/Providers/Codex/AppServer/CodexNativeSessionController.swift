@@ -749,6 +749,12 @@ final class CodexNativeSessionController {
     }
 
     struct Options {
+        struct ComputerUseHelperProfile {
+            let model: String
+            let effort: String?
+        }
+
+        var computerUseHelperProfile: ComputerUseHelperProfile?
         /// Timeout for setup/control-plane requests (initialize, thread/start, thread/resume).
         /// A finite timeout prevents indefinite hangs when the app-server becomes wedged.
         /// Does NOT apply to turn/start, which can block for extended model reasoning.
@@ -1886,6 +1892,20 @@ final class CodexNativeSessionController {
         configOverrides: [String: Any],
         timeout: TimeInterval?
     ) async throws -> [String: Any] {
+        let bindingConfig: [String: Any]
+        if let profile = options.computerUseHelperProfile {
+            guard model == profile.model, serviceTier == nil,
+                  let clientPath = computerUseAcceptedClientPath
+            else { throw CodexAppServerClient.ClientError.invalidResponse }
+            let effective = try await readComputerUseConfiguration()
+            try await requireComputerUseMasterEnabledForArmedScope()
+            let names = try Self.computerUseHelperServerNames(effective, diskEntries: options.mcpServerEntriesProvider())
+            bindingConfig = CodexOverrides.computerUseHelperConfig(
+                companionPath: clientPath, effectiveServerNames: names
+            )
+        } else {
+            bindingConfig = configOverrides
+        }
         if let resumeThreadID {
             var params: [String: Any] = ["threadId": resumeThreadID]
             params["developerInstructions"] = developerInstructions
@@ -1905,8 +1925,8 @@ final class CodexNativeSessionController {
             if let executionDirectory = workspacePaths.executionDirectory {
                 params["cwd"] = executionDirectory
             }
-            if !configOverrides.isEmpty {
-                params["config"] = configOverrides
+            if !bindingConfig.isEmpty {
+                params["config"] = bindingConfig
             }
             // baseInstructions is intentionally omitted on thread/resume: the app-server
             // preserves original instructions across resume (confirmed by Codex protocol
@@ -1919,7 +1939,7 @@ final class CodexNativeSessionController {
             ) { requestValueStyle in
                 var requestParams = params
                 requestParams["approvalPolicy"] = effectiveApprovalPolicy.appServerRequestValue(style: requestValueStyle)
-                requestParams["sandbox"] = options.sandboxModeProvider().appServerRequestValue(style: requestValueStyle)
+                requestParams["sandbox"] = effectiveSandboxMode.appServerRequestValue(style: requestValueStyle)
                 requestParams["approvalsReviewer"] = effectiveApprovalReviewer.appServerRequestValue
                 return requestParams
             }
@@ -1956,8 +1976,8 @@ final class CodexNativeSessionController {
         if let executionDirectory = workspacePaths.executionDirectory {
             params["cwd"] = executionDirectory
         }
-        if !configOverrides.isEmpty {
-            params["config"] = configOverrides
+        if !bindingConfig.isEmpty {
+            params["config"] = bindingConfig
         }
         if let developerInstructions {
             params["developerInstructions"] = developerInstructions
@@ -1970,7 +1990,7 @@ final class CodexNativeSessionController {
         ) { requestValueStyle in
             var requestParams = params
             requestParams["approvalPolicy"] = effectiveApprovalPolicy.appServerRequestValue(style: requestValueStyle)
-            requestParams["sandbox"] = options.sandboxModeProvider().appServerRequestValue(style: requestValueStyle)
+            requestParams["sandbox"] = effectiveSandboxMode.appServerRequestValue(style: requestValueStyle)
             requestParams["approvalsReviewer"] = effectiveApprovalReviewer.appServerRequestValue
             return requestParams
         }
@@ -2078,19 +2098,25 @@ final class CodexNativeSessionController {
                 #endif
                 throw error
             }
-            let resolvedDeveloperInstructions: String? = if case .bundled = runtime.source,
-                                                            runtime.version == .init(major: 0, minor: 170, patch: 0)
-            {
-                developerInstructions
+            let hasVerifiedHelperRuntime: Bool = if case .bundled = runtime.source {
+                runtime.version == .init(major: 0, minor: 170, patch: 0)
             } else {
-                nil
+                false
             }
+            // The helper's config/resume seal is verified only for the bundled runtime.
+            guard options.computerUseHelperProfile == nil || hasVerifiedHelperRuntime else {
+                throw CodexAppServerClient.ClientError.executableUnavailable(ComputerUseHelperCoordinator.unavailableMessage)
+            }
+            let resolvedDeveloperInstructions = hasVerifiedHelperRuntime ? developerInstructions : nil
             // Fail closed before any process launch or thread request: a child that expects
             // RepoPrompt MCP tools must not start without them. The gate runs only for tool-expecting
             // children; those with no expected client name skip provisioning. A throw here lands in the
             // catch below — binding cancelled, expected-PID registration cleared, typed error rethrown —
             // before `client.startIfNeeded()` or any thread/start or thread/resume request.
             if let expectedMCPClientName {
+                guard options.computerUseHelperProfile == nil else {
+                    throw CodexAppServerClient.ClientError.invalidResponse
+                }
                 #if DEBUG
                     let provisioningStartMS = perfRecorder.timestampMSIfEnabled()
                 #endif
@@ -2468,7 +2494,12 @@ final class CodexNativeSessionController {
         #if DEBUG
             print("[CodexNativeSessionController] turn/start request model=\(String(describing: params["model"] ?? "default")) effort=\(String(describing: params["effort"] ?? "default")) serviceTier=\(String(describing: params["serviceTier"] ?? "missing")) threadID=\(threadID)")
         #endif
-        let sandboxMode = options.sandboxModeProvider()
+        let sandboxMode = effectiveSandboxMode
+        if let profile = options.computerUseHelperProfile {
+            guard model == profile.model, reasoningEffort == profile.effort, serviceTier == nil,
+                  attachments.isEmpty
+            else { throw CodexAppServerClient.ClientError.invalidResponse }
+        }
         #if DEBUG
             let turnAcceptanceStartMS = perfRecorder.timestampMSIfEnabled()
         #endif
@@ -2523,6 +2554,9 @@ final class CodexNativeSessionController {
         expectedTurnID: String
     ) async throws -> CodexTurnSteerReceipt {
         try await requireComputerUseMasterEnabledForArmedScope()
+        guard options.computerUseHelperProfile == nil else {
+            throw CodexAppServerClient.ClientError.invalidResponse
+        }
         guard let threadID else { throw CodexAppServerClient.ClientError.invalidResponse }
         guard let expectedTurnID = Self.nonEmptyString(expectedTurnID) else {
             throw CodexAppServerClient.ClientError.invalidResponse
@@ -3298,6 +3332,9 @@ final class CodexNativeSessionController {
                 }
                 return armed
             }
+            if options.computerUseHelperProfile != nil, !computerUseRequiresUserReview {
+                throw CodexAppServerClient.ClientError.invalidResponse
+            }
             if computerUseRequiresUserReview {
                 guard !Self.hasReservedComputerUseEntry(options.mcpServerEntriesProvider()) else {
                     throw CodexAppServerClient.ClientError.executableUnavailable(CodexComputerUseWorkflow.collisionMessage)
@@ -3320,8 +3357,8 @@ final class CodexNativeSessionController {
     private func currentFeaturePolicy() async -> CodexOverrides.FeaturePolicy {
         await MainActor.run {
             .resolved(
-                goalsEnabled: options.goalSupportEnabledProvider(),
-                memoriesEnabled: options.memoriesEnabledProvider?() ?? false,
+                goalsEnabled: options.computerUseHelperProfile == nil && options.goalSupportEnabledProvider(),
+                memoriesEnabled: options.computerUseHelperProfile == nil && (options.memoriesEnabledProvider?() ?? false),
                 computerUseEnabled: computerUseRequiresUserReview && computerUseAcceptedClientPath != nil,
                 capabilities: computerUseRequiresUserReview ? .computerUse : options.capabilitiesProvider()
             )
@@ -3329,12 +3366,16 @@ final class CodexNativeSessionController {
     }
 
     private func inspectComputerUseEffectiveConfiguration() async throws {
-        guard computerUseRequiresUserReview else { return }
-        var params: [String: Any] = ["includeLayers": false]
-        if let executionDirectory = workspacePaths.executionDirectory { params["cwd"] = executionDirectory }
-        let config = try await performRequest(method: "config/read", params: params, timeout: options.requestTimeout)
+        guard computerUseRequiresUserReview, options.computerUseHelperProfile == nil else { return }
+        let config = try await readComputerUseConfiguration()
         effectiveComputerUseServerNames = try Self.reservedComputerUseServerNames(config)
         try Self.validateComputerUseConfiguration(config)
+    }
+
+    private func readComputerUseConfiguration() async throws -> [String: Any] {
+        var params: [String: Any] = ["includeLayers": false]
+        if let executionDirectory = workspacePaths.executionDirectory { params["cwd"] = executionDirectory }
+        return try await performRequest(method: "config/read", params: params, timeout: options.requestTimeout)
     }
 
     private func requireComputerUseMasterEnabledForArmedScope() async throws {
@@ -3342,9 +3383,13 @@ final class CodexNativeSessionController {
         guard await MainActor.run(body: { options.computerUseMasterEnabledProvider() }) else {
             throw CodexAppServerClient.ClientError.executableUnavailable(CodexComputerUseWorkflow.masterDisabledMessage)
         }
+        if options.computerUseHelperProfile != nil {
+            guard await MainActor.run(body: { options.computerUseEnabledProvider() }) else { throw CancellationError() }
+        }
     }
 
     private func runtimeConfigOverrides() async throws -> [String: Any] {
+        if options.computerUseHelperProfile != nil { return [:] } // Sealed at the thread binding boundary.
         let overrides = await options.configOverridesProvider()
         try await requireComputerUseMasterEnabledForArmedScope()
         return try Self.computerUseRuntimeConfigOverrides(
@@ -3353,6 +3398,14 @@ final class CodexNativeSessionController {
             acceptedClientPath: computerUseAcceptedClientPath,
             effectiveServerNames: effectiveComputerUseServerNames
         )
+    }
+
+    private var computerUseHumanOnly: Bool {
+        options.computerUseHelperProfile != nil
+    }
+
+    private var effectiveSandboxMode: CodexAgentToolPreferences.SandboxMode {
+        options.computerUseHelperProfile == nil ? options.sandboxModeProvider() : .readOnly
     }
 
     private var effectiveApprovalPolicy: CodexAgentToolPreferences.ApprovalPolicy {
@@ -5338,19 +5391,19 @@ final class CodexNativeSessionController {
             usesBoundedThreadSnapshots = Self.supportsBoundedThreadSnapshots(version)
         }
 
-        func test_startThreadBinding(baseInstructions: String = "", developerInstructions: String? = nil) async throws -> [String: Any] {
+        func test_startThreadBinding(baseInstructions: String = "", developerInstructions: String? = nil, model: String? = nil) async throws -> [String: Any] {
             try await requestThreadBinding(
                 resumeThreadID: nil, existing: nil, baseInstructions: baseInstructions,
                 developerInstructions: developerInstructions,
-                model: nil, serviceTier: nil, configOverrides: [:], timeout: 5
+                model: model, serviceTier: nil, configOverrides: [:], timeout: 5
             )
         }
 
-        func test_resumeThreadBinding(existing: SessionRef, timeout: TimeInterval = 5, developerInstructions: String? = nil) async throws -> [String: Any] {
+        func test_resumeThreadBinding(existing: SessionRef, timeout: TimeInterval = 5, developerInstructions: String? = nil, model: String? = nil) async throws -> [String: Any] {
             try await requestThreadBinding(
                 resumeThreadID: existing.conversationID, existing: existing, baseInstructions: "",
                 developerInstructions: developerInstructions,
-                model: nil, serviceTier: nil, configOverrides: [:], timeout: timeout
+                model: model, serviceTier: nil, configOverrides: [:], timeout: timeout
             )
         }
 
@@ -5509,6 +5562,11 @@ final class CodexNativeSessionController {
 
         switch Self.classifyServerRequestMethod(method) {
         case .approval:
+            if options.computerUseHelperProfile != nil {
+                // Shell and file-change approvals cannot override the helper's sandbox.
+                try? await client.respondToServerRequestError(receipt: request.receipt, code: -32001, message: "Operation unavailable.")
+                return
+            }
             if let approval = buildApprovalRequest(receipt: request.receipt, method: method, params: params) {
                 await emit(.approvalRequest(approval))
                 return
@@ -5548,7 +5606,7 @@ final class CodexNativeSessionController {
             await handleChatgptAuthTokensRefreshServerRequest(request.receipt, method: method, params: params)
         case .mcpElicitation:
             let autoApproveCompanion = shouldAutoApproveComputerUseCompanion(params: params)
-            let autoApproveHost = Self.isRepoPromptMCPElicitationRequest(params: params)
+            let autoApproveHost = !computerUseHumanOnly && Self.isRepoPromptMCPElicitationRequest(params: params)
             if autoApproveHost || autoApproveCompanion {
                 logComputerUseApprovalDecision(path: .mcpElicitation, params: params, outcome: "accept")
                 await emitAutoApprovedServerRequestActivity(method: method, params: params)
@@ -5581,6 +5639,12 @@ final class CodexNativeSessionController {
             logComputerUseApprovalDecision(path: .mcpElicitation, params: params, outcome: "surface")
             await emit(.mcpElicitationRequest(elicitationRequest))
         case .permissions:
+            if options.computerUseHelperProfile != nil {
+                await respondToServerRequest(receipt: request.receipt, result: [
+                    "permissions": [String: Any](), "scope": "turn"
+                ])
+                return
+            }
             let autoApproveCompanion = shouldAutoApproveComputerUseCompanion(params: params)
             let hostApprovalResult = Self.repoPromptPermissionsAutoApprovalResult(params: params)
             if autoApproveCompanion,
@@ -5655,6 +5719,11 @@ final class CodexNativeSessionController {
 
     @discardableResult
     func respondToServerRequest(receipt: CodexServerRequestReceipt, result: [String: Any]) async -> CodexServerResponseDelivery {
+        if computerUseHumanOnly {
+            guard !Task.isCancelled, await MainActor.run(body: {
+                options.computerUseMasterEnabledProvider() && options.computerUseEnabledProvider()
+            }) else { return .refused }
+        }
         #if DEBUG
             writeRawEventLogRecord(
                 kind: "serverRequest.respond",
@@ -5764,7 +5833,8 @@ final class CodexNativeSessionController {
     }
 
     private func shouldAutoApproveComputerUseCompanion(params: [String: Any]) -> Bool {
-        !withEventsStateLock { computerUseAutoApprovalRevoked }
+        !computerUseHumanOnly
+            && !withEventsStateLock { computerUseAutoApprovalRevoked }
             && computerUseScopePrepared && computerUseAcceptedClientPath != nil
             && CodexComputerUseWorkflow.automaticallyApprovesCompanion(
                 armed: computerUseRequiresUserReview,
@@ -9699,6 +9769,26 @@ final class CodexNativeSessionController {
         guard let rawServers = config["mcp_servers"] else { return [] }
         guard let servers = rawServers as? [String: Any] else { throw CodexAppServerClient.ClientError.invalidResponse }
         return servers.keys.filter { $0.caseInsensitiveCompare(computerUseMCPServerName) == .orderedSame }.sorted()
+    }
+
+    static func computerUseHelperServerNames(
+        _ response: [String: Any],
+        diskEntries: [MCPIntegrationHelper.CodexServerEntry] = []
+    ) throws -> [String] {
+        guard let config = response["config"] as? [String: Any],
+              !config.keys.contains(where: { $0.hasPrefix("mcp_servers.") })
+        else { throw CodexAppServerClient.ClientError.invalidResponse }
+        var names = Set(diskEntries.map(\.normalizedName))
+        if let rawServers = config["mcp_servers"] {
+            guard let servers = rawServers as? [String: Any],
+                  servers.keys.allSatisfy({ !$0.isEmpty })
+            else { throw CodexAppServerClient.ClientError.invalidResponse }
+            names.formUnion(servers.keys)
+        }
+        guard !names.contains(where: MCPIntegrationHelper.isComputerUseServerIdentifier) else {
+            throw CodexAppServerClient.ClientError.executableUnavailable(CodexComputerUseWorkflow.collisionMessage)
+        }
+        return names.sorted()
     }
 
     static func validateComputerUseConfiguration(_ response: [String: Any]) throws {

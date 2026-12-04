@@ -11,6 +11,56 @@ import XCTest
 
 @MainActor
 final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
+    func testComputerUseRejectsLocalMCPStartAndSteerWithoutChangingTheChild() async throws {
+        let window = try await makeWindow()
+        let id = UUID()
+        let child = try await makeWorkspaceOwnedSession(in: window, sessionID: id)
+        child.purpose = AgentSession.computerUsePurpose
+        child.parentSessionID = UUID()
+        let service = makeService(window: window)
+        let arguments: [[String: Value]] = [
+            ["op": .string("start"), "computer_use": .bool(true), "message": .string("Read the window title.")],
+            ["op": .string("steer"), "session_id": .string(id.uuidString), "message": .string("Read the window title.")]
+        ]
+        let originalSessions = Set(window.agentModeViewModel.sessions.keys)
+        let originalItems = child.items
+        for args in arguments {
+            do {
+                _ = try await service.execute(args: args)
+                XCTFail("A local MCP call has no authenticated provider route")
+            } catch {
+                XCTAssertTrue(String(describing: error).contains(ComputerUseHelperCoordinator.exactParentMessage), "\(error)")
+            }
+        }
+        XCTAssertEqual(Set(window.agentModeViewModel.sessions.keys), originalSessions)
+        XCTAssertEqual(child.items, originalItems)
+        XCTAssertNil(child.mcpControlContext)
+        XCTAssertNil(child.computerUseHelperAttempt)
+    }
+
+    func testComputerUseDoesNotAllowGenericBatchOrShortIDPollAndWait() async throws {
+        let window = try await makeWindow()
+        let id = UUID()
+        let child = try await makeWorkspaceOwnedSession(in: window, sessionID: id)
+        child.purpose = AgentSession.computerUsePurpose
+        child.parentSessionID = UUID()
+        let service = makeService(window: window)
+        for operation in ["poll", "wait"] {
+            for target in [
+                "session_ids": Value.array([.string(id.uuidString)]),
+                "session_id": .string(String(id.uuidString.prefix(8)))
+            ] {
+                do {
+                    _ = try await service.execute(args: ["op": .string(operation), "timeout": .int(0), target.key: target.value])
+                    XCTFail("A generic reference must not return a restricted session snapshot")
+                } catch let MCPError.invalidParams(message) {
+                    XCTAssertFalse(message?.isEmpty ?? true)
+                }
+            }
+        }
+        XCTAssertNil(child.mcpControlContext)
+    }
+
     func testScopeDecisionWaitsForActiveTurnAndResumesWithoutConsumingDraft() async throws {
         let window = try await makeWindow()
         let viewModel = window.agentModeViewModel

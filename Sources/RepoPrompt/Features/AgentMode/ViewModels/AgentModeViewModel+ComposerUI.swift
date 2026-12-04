@@ -61,9 +61,18 @@ extension AgentModeViewModel {
 
     /// Pure presentation: no companion lookup, configuration IO, or permission probing.
     func computerUseComposerProps(session: AgentTabSession?) -> AgentComputerUseComposerProps {
-        guard let session, session.selectedAgent == .codexExec, session.parentSessionID == nil,
-              sessions[session.tabID] === session,
-              !session.bindingTransitionInProgress else { return .hidden }
+        guard let session, sessions[session.tabID] === session,
+              !session.bindingTransitionInProgress, session.purpose == nil else { return .hidden }
+        if let parent = session.computerUseParentIdentity,
+           workspaceManager?.activeWorkspace?.isSystemWorkspace == false,
+           GlobalSettingsStore.shared.computerUseHelperPolicy.enabled
+        {
+            let allowed = session.computerUseParentGrant.map {
+                AppDomainRuntimeComposition.computerUseHelper.allows($0, parent: parent)
+            } ?? false
+            return .init(isVisible: true, isOn: allowed, isBusy: session.computerUseParentRequestID != nil, usesHelper: true)
+        }
+        guard session.selectedAgent == .codexExec, session.parentSessionID == nil else { return .hidden }
         return .init(
             isVisible: true,
             isOn: session.isCodexComputerUseArmed,

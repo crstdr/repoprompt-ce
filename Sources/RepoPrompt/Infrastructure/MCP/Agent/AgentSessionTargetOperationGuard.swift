@@ -163,9 +163,11 @@ enum AgentSessionTargetOperationGuard {
     /// Immutable spawn provenance for an already-loaded session.
     static func provenance(
         for sessionID: UUID,
-        loadedParentSessionID: UUID?
+        loadedParentSessionID: UUID?,
+        purpose: String? = nil
     ) -> DomainAgentSessionTargetProvenance {
-        .known(targetSessionID: sessionID, parentSessionID: loadedParentSessionID)
+        if purpose != nil { return .restricted(targetSessionID: sessionID) }
+        return .known(targetSessionID: sessionID, parentSessionID: loadedParentSessionID)
     }
 
     /// Best-effort provenance lookup for a target the caller has not already loaded.
@@ -177,10 +179,11 @@ enum AgentSessionTargetOperationGuard {
         agentModeVM: AgentModeViewModel,
         workspace: WorkspaceModel?
     ) async -> DomainAgentSessionTargetProvenance {
+        if agentModeVM.sessionIndex[sessionID]?.purpose != nil { return .restricted(targetSessionID: sessionID) }
         if let liveSession = try? agentModeVM.authoritativeLiveSession(for: sessionID),
            liveSession.hasLoadedPersistedState
         {
-            return .known(targetSessionID: sessionID, parentSessionID: liveSession.parentSessionID)
+            return provenance(for: sessionID, loadedParentSessionID: liveSession.parentSessionID, purpose: liveSession.purpose)
         }
         if let entry = agentModeVM.sessionIndex[sessionID] {
             return .known(targetSessionID: sessionID, parentSessionID: entry.parentSessionID)
@@ -190,7 +193,7 @@ enum AgentSessionTargetOperationGuard {
            .metadataRecordForSessionID(sessionID, for: workspace)?
            .agentSessionMeta()
         {
-            return .known(targetSessionID: sessionID, parentSessionID: meta.parentSessionID)
+            return provenance(for: sessionID, loadedParentSessionID: meta.parentSessionID, purpose: meta.purpose)
         }
         return .unknown(targetSessionID: sessionID)
     }
@@ -237,9 +240,11 @@ enum AgentSessionTargetOperationGuard {
             targetWindow: targetWindow,
             resolveSpawnParentSessionID: resolveSpawnParentSessionID
         )
+        let targetProvenance = await resolveTargetProvenance(targetSessionID)
+        guard !targetProvenance.isRestricted else { throw denialError(sessionID: targetSessionID) }
         // Capture independent spawn-parent authority even if full access short-circuits admission.
         let parentSessionID: UUID? = if case let .agentSession(callerSessionID) = caller, callerSessionID != targetSessionID {
-            await resolveTargetProvenance(targetSessionID).parentSessionID
+            targetProvenance.parentSessionID
         } else {
             nil
         }

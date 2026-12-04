@@ -1656,6 +1656,10 @@
             "description" : "[respond] Structured answers keyed by question ID.",
             "type" : "object"
           },
+          "computer_use" : {
+            "description" : "[start] Start a Codex Computer Use helper for this app chat. Requires user consent. Reuse with steer.",
+            "type" : "boolean"
+          },
           "content" : {
             "description" : "[respond] MCP elicitation content object to send with action=accept.",
             "type" : "object"

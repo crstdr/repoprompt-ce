@@ -943,6 +943,7 @@ final class AgentSessionMCPRuntime {
     }
 
     func mcpPendingInteraction(for session: AgentTabSession) -> AgentRunMCPSnapshot.Interaction? {
+        guard session.purpose == nil else { return nil }
         if let request = session.pendingCodexHookReview {
             return mcpCodexHookInteraction(
                 for: request,
@@ -1278,6 +1279,27 @@ final class AgentSessionMCPRuntime {
             session.mcpControlCleanupTask?.cancel()
             session.mcpControlCleanupTask = nil
         }
+    }
+
+    /// The accepted helper settles its own startup mask. A late native RPC result never
+    /// replaces the canonical completion of a turn already owned by the event stream.
+    func settleComputerUseStart(for session: AgentTabSession, activationID: UUID, didStart: Bool, cancelled: Bool) async {
+        guard session.purpose == AgentSession.computerUsePurpose,
+              let context = session.mcpControlContext, context.activationID == activationID,
+              controlledWriter(sessionID: context.sessionID)?.session === session else { return }
+        let hasCanonicalTerminal = context.currentEpoch.map { session.lastTerminalCommitRevision?.ownership.turnEpoch == $0 } == true
+        let refusedBeforeRun = !didStart && !session.runState.isActive && session.activeRunOwnership == nil
+            && !session.terminalCommitInProgress && !hasCanonicalTerminal
+        session.mcpFollowUpRunPending = false
+        guard refusedBeforeRun else {
+            if session.runState.isActive { handleObservedMCPStateChange(for: session) }
+            return
+        }
+        session.runState = cancelled ? .cancelled : .failed
+        guard let snapshot = mcpSnapshot(for: session) else { return }
+        await AgentRunSessionStore.shared.noteSnapshot(
+            snapshot, cursor: .init(registration: context.registration, epoch: context.currentEpoch)
+        )
     }
 
     func makeTerminalPublicationEnvelope(
