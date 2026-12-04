@@ -880,6 +880,7 @@ final class ACPApprovalAvailabilityTests: XCTestCase {
         addTeardownBlock { @MainActor in await context.cleanup() }
         let viewModel = context.window.agentModeViewModel
         let command = try XCTUnwrap(viewModel.runtimeCommand(sessionID: XCTUnwrap(context.session.activeAgentSessionID)))
+        XCTAssertEqual(context.session.permissionProfile, .mcpSafeDefaults)
         for available in [false, true] {
             let request = approval(available: available)
             context.session.pendingApproval = request
@@ -918,7 +919,12 @@ final class ACPApprovalAvailabilityTests: XCTestCase {
             }
             for decision: AgentApprovalDecision in [.acceptForSession, .acceptWithExecpolicyAmendment("remember"), .decline] {
                 context.session.pendingApproval = request
-                XCTAssertTrue(viewModel.interactionRuntime.submitApprovalDecision(command: command, requestID: request.id, decision: decision))
+                let accepted = viewModel.interactionRuntime.submitApprovalDecision(command: command, requestID: request.id, decision: decision)
+                // Safe Managed downgrades scoped approvals to plain approval, never bypassing its availability.
+                XCTAssertEqual(accepted, decision == .decline || available)
+                if !accepted {
+                    XCTAssertEqual(context.session.pendingApproval, request)
+                }
             }
         }
     }
