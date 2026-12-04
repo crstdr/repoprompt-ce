@@ -18,15 +18,20 @@ package enum AgentAttachmentDropClassifier {
 // MARK: - Drop tracking
 
 /// Captures the pane's drag-start tab before asynchronous providers load their attachments.
-package struct AgentAttachmentDropTracker: Sendable, Equatable {
+package struct AgentAttachmentDropTracker: Equatable {
     package private(set) var capturedTabID: UUID?
     package private(set) var acceptsAttachments: Bool?
     private var dragID: String?
 
     package init() {}
 
-    package var isActive: Bool { acceptsAttachments != nil }
-    package var isHighlighted: Bool { acceptsAttachments == true }
+    package var isActive: Bool {
+        acceptsAttachments != nil
+    }
+
+    package var isHighlighted: Bool {
+        acceptsAttachments == true
+    }
 
     package mutating func begin(tabID: UUID?, acceptsAttachments: Bool, dragID: String) {
         // A shared drag pasteboard generation survives pane/editor handoffs. A new drag must
@@ -52,17 +57,14 @@ package struct AgentAttachmentDropTracker: Sendable, Equatable {
 
 // MARK: - Attach guard
 
-package enum AgentImageAttachmentBlockReason: Sendable, Equatable {
+package enum AgentImageAttachmentBlockReason: Equatable {
     case noActiveTab
-    case agentBusy
     case providerUnsupported(providerName: String)
 
     package var message: String {
         switch self {
         case .noActiveTab:
             "Files can't be attached without an active chat."
-        case .agentBusy:
-            "Files can't be attached while the agent is working. Try again when the turn finishes."
         case let .providerUnsupported(providerName):
             "Attachments aren't available for \(providerName) in this composer."
         }
@@ -73,12 +75,10 @@ package enum AgentImageAttachmentBlockReason: Sendable, Equatable {
 package enum AgentImageAttachmentGuard {
     package static func blockReason(
         hasTab: Bool,
-        isAgentBusy: Bool,
         providerSupportsImages: Bool,
         providerName: String
     ) -> AgentImageAttachmentBlockReason? {
         guard hasTab else { return .noActiveTab }
-        guard !isAgentBusy else { return .agentBusy }
         guard providerSupportsImages else { return .providerUnsupported(providerName: providerName) }
         return nil
     }
@@ -88,7 +88,7 @@ package enum AgentImageAttachmentGuard {
 
 /// Cached, off-main `fileExists` lookups for attachment cards, so a redraw never touches the disk.
 package final class AgentImageAttachmentAvailabilityResolver: @unchecked Sendable {
-    package enum Availability: Sendable, Equatable {
+    package enum Availability: Equatable {
         case available
         case missing
     }

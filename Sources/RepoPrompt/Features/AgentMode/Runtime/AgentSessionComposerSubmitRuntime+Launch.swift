@@ -159,18 +159,27 @@ extension AgentSessionComposerSubmitRuntime {
             let result: CodexAgentModeCoordinator.NativeSendOutcome? = if command.isCurrent, isCurrent(claim), session.selectedAgent == agent,
                                                                           stop.permitsStart(of: session), !Task.isCancelled
             {
-                await host.startCanonicalRequest(
-                    command: command, message: turn.message, attachments: turn.attachments,
-                    taggedFileAttachments: turn.providerTaggedFiles, codexFallbackContext: fallback,
-                    autoEffortSelection: turn.autoEffortSelection, options: options, outcome: startupOutcome,
-                    providerSwitchPreparation: turn.providerSwitchPreparation
-                )
+                if !agent.usesClaudeNativeRuntime,
+                   let refusal = AgentSessionAttachmentRuntime.activeSendRefusal(for: session, attachments: turn.attachments)
+                {
+                    .preDispatchRejected(message: refusal)
+                } else {
+                    await host.startCanonicalRequest(
+                        command: command, message: turn.message, attachments: turn.attachments,
+                        taggedFileAttachments: turn.providerTaggedFiles, codexFallbackContext: fallback,
+                        autoEffortSelection: turn.autoEffortSelection, options: options, outcome: startupOutcome,
+                        providerSwitchPreparation: turn.providerSwitchPreparation
+                    )
+                }
             } else {
                 .preDispatchRejected(message: "The originating session changed before provider dispatch.")
             }
-            // Ordinary non-Codex startup keeps its existing retained-row settlement. Codex
-            // refusal owns rollback while still holding the original serial dispatch ticket.
-            if agent == .codexExec {
+            // Pending-start Stop owns recovery before the provider acquires the input.
+            guard !claim.cancellation.isWithdrawn else { return result }
+            // Ordinary non-Codex startup keeps its retained-row settlement. A file-bearing
+            // input explicitly refused before dispatch still owes the composer its input.
+            let filesRefused: Bool = if case .preDispatchRejected? = result { !turn.attachments.isEmpty } else { false }
+            if agent == .codexExec || filesRefused {
                 let message: String? = switch result {
                 case let .preDispatchRejected(message)?: message
                 case .cancelled?: "Codex send was cancelled before provider dispatch."
@@ -179,6 +188,16 @@ extension AgentSessionComposerSubmitRuntime {
                 if let message, owner.membership(of: session)?.identity == membership.identity {
                     if rollbackCanonicalPublication(turn, claim: claim, message: message) {
                         rejectedPresentation?(message)
+                    } else if filesRefused, owner.membership(of: session)?.identity == membership.identity {
+                        // Streaming may invalidate row rollback without taking ownership of unsent files.
+                        let draft = claim.cancellation.didRestoreDraft || session.draftText == turn.draftText
+                            ? "" : (claim.cancellation.takeOwedDraftForRecovery() ?? turn.draftText)
+                        if owner.drafts.restoreRejectedSubmission(
+                            session: session, draftText: draft, attachments: turn.attachments, taggedFiles: turn.taggedFiles,
+                            workflow: turn.workflow, workflowMutationGeneration: turn.workflowMutationGeneration, message: message
+                        ) {
+                            rejectedPresentation?(message)
+                        }
                     }
                 } else if message == nil, owner.membership(of: session)?.identity == membership.identity {
                     session.deferredActiveAgentRunTimerRollback = nil

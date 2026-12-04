@@ -869,8 +869,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         didSet { runtimeSessionStore.attachments.limits = sessionAttachmentLimits }
     }
 
-    /// Latest blocked-attach notice surfaced in the composer instead of a mid-run transcript row.
-    var imageAttachmentNotice: AgentImageAttachmentNoticeProps?
     /// Attachment roots already swept this process (`AgentModeViewModel+DraftsAttachments`).
     static var sweptSessionAttachmentRoots: Set<String> = []
     /// Delay before the startup sweep runs, so it never competes with workspace restore.
@@ -15248,8 +15246,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         if session.purpose != nil { return .blocked(message: ComputerUseHelperCoordinator.exactParentMessage) }
         let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard repromptedText == nil || isLocalComposerInput else { return .blocked(message: "Re-prompt is local composer input only.") }
-        let attachmentsToSend = session.pendingFileAttachments
-        let taggedFilesToSend = session.pendingTaggedFileAttachments
+        // A text-only MCP steer does not own the human composer's staged files.
+        let attachmentsToSend = isLocalComposerInput ? session.pendingFileAttachments : []
+        let taggedFilesToSend = isLocalComposerInput ? session.pendingTaggedFileAttachments : []
         if session.selectedAgent != .codexExec, ["/computer-use", "/computer-use off"].contains(trimmedText.lowercased()) {
             guard isLocalComposerInput, codexAttemptID == nil, currentTabID == tabID,
                   sessions[tabID] === session, session.canOfferComputerUseHelper
@@ -15305,6 +15304,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             return .submitted
         }
         if let message = session.operationAdmissionFailureMessage {
+            return .blocked(message: message)
+        }
+        if let message = AgentSessionAttachmentRuntime.activeSendRefusal(for: session, attachments: attachmentsToSend, allowsClaudeWaitingRestart: true) {
             return .blocked(message: message)
         }
         guard AgentModelCatalog.isAgentAvailable(session.selectedAgent, availability: agentAvailabilityContext) else {
@@ -15412,8 +15414,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         {
             session.selectedWorkflow = nil
             selectedWorkflow = nil
-            session.pendingFileAttachments.removeAll()
-            session.pendingTaggedFileAttachments.removeAll()
+            if isLocalComposerInput {
+                session.pendingFileAttachments.removeAll()
+                session.pendingTaggedFileAttachments.removeAll()
+            }
         }
 
         if session.activeAgentSessionID != nil, !session.hasLoadedPersistedState {
@@ -16118,6 +16122,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         scheduledProviderSwitchSubmission: ((Task<UserTurnSubmissionResult, Never>) -> Void)? = nil
     ) -> UserTurnSubmissionResult {
         guard repromptedText == nil || (isLocalComposerInput && managedTurn == nil) else { return .blocked(message: "Re-prompt is local composer input only.") }
+        if let message = AgentSessionAttachmentRuntime.activeSendRefusal(for: session, attachments: attachmentsToSend, allowsClaudeWaitingRestart: true) {
+            return .blocked(message: message)
+        }
         let trimmedText = repromptedText ?? originalText
         let canonicalHost = runtimeHost.workspaceActivation != nil ? runtimeHost : nil
         let canonicalLocalDispatch = canonicalHost != nil
@@ -16385,7 +16392,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         let turnRuntimeAnchorRollback = recordAgentTurnUserAnchor(for: session, userItem: userItem)
         session.appendItem(userItem)
         if isLocalComposerInput, managedTurn == nil, codexAttemptID == nil {
-            session.composerStartCancellation?.recordOptimisticInput(userItem.id, on: session)
+            session.composerStartCancellation?.recordOptimisticInput(userItem.id, on: session, workflow: restorationSelectedWorkflow)
         }
         // Only the validated composer ingress supplies this positive token. Shared MCP/API
         // defaults and attachment-only synthetic bubble labels never qualify.
@@ -16632,7 +16639,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                             && session.runID == managedSteerRunID
                             && session.activeRunAttemptID == managedSteerAttemptID
                     } ?? true
-                let sendOutcome: CodexAgentModeCoordinator.NativeSendOutcome? = if dispatchIsCurrent {
+                let sendOutcome: CodexAgentModeCoordinator.NativeSendOutcome? = if dispatchIsCurrent,
+                                                                                   let refusal = AgentSessionAttachmentRuntime.activeSendRefusal(for: session, attachments: attachmentsToSend)
+                {
+                    .preDispatchRejected(message: refusal)
+                } else if dispatchIsCurrent {
                     await self.startAgentRun(
                         tabID: tabID,
                         initialMessage: wrappedText,
@@ -16669,6 +16680,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 if let rejectedManualSubmissionMessage,
                    codexAttemptID == nil
                 {
+                    // Only the manual start receipt owns Stop recovery; MCP still settles its ack above/below.
+                    guard composerStart?.isWithdrawn != true else { return }
                     // The dispatch ticket remains held through this synchronous
                     // rollback/restore, so the next queued send cannot observe
                     // partially restored state.
@@ -16744,7 +16757,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                     #if DEBUG
                         defer { test_claudeAttachmentRestartFinished?() }
                     #endif
-                    @MainActor func restoreIfStopped() {
+                    @MainActor func restoreUnsentRestart(message: String = "This scheduled run was cancelled by Stop.") {
                         guard sessions[tabID] === session,
                               session.persistentSessionBindingIdentity == producerStopFence.binding
                         else { return }
@@ -16760,11 +16773,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                             taggedFiles: taggedFilesToSend,
                             selectedWorkflow: restorationSelectedWorkflow,
                             selectedWorkflowMutationGeneration: restorationSelectedWorkflowMutationGeneration,
-                            message: "This scheduled run was cancelled by Stop."
+                            message: message
                         )
                     }
                     guard sessions[tabID] === session, producerStopFence.permitsStart(of: session) else {
-                        restoreIfStopped()
+                        restoreUnsentRestart()
                         return
                     }
                     await cancelAgentRun(tabID: tabID, origin: .internalLifecycle)
@@ -16776,11 +16789,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                           session.persistentSessionBindingIdentity == producerStopFence.binding,
                           session.stopState.cancellationCount == producerStopFence.cancellationCount + 1
                     else {
-                        restoreIfStopped()
+                        restoreUnsentRestart()
                         return
                     }
                     let resumedFence = AgentRunStartStopFence(session: session)
-                    await startAgentRun(
+                    let outcome = await startAgentRun(
                         tabID: tabID,
                         initialMessage: wrappedText,
                         attachments: attachmentsToSend,
@@ -16789,6 +16802,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                         directStartOptions: AgentDirectRunStartOptions(skipsSlashExpansion: providerSkipsSlashExpansion, stopFence: resumedFence, localComposerCandidate: localComposerCandidate, initialUserItemID: userItem.id, restorationDraftText: restorationDraftText),
                         providerSwitchPreparation: acceptedSwitchPreparation
                     )
+                    if case let .preDispatchRejected(message)? = outcome { restoreUnsentRestart(message: message) }
                 }
                 return UserTurnSubmissionResult.submitted
             }
@@ -16827,7 +16841,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             composerStart?.retainProducer()
             Task {
                 defer { composerStart?.releaseProducer() }
-                await startAgentRun(
+                let outcome = await startAgentRun(
                     tabID: tabID,
                     initialMessage: wrappedText,
                     attachments: attachmentsToSend,
@@ -16836,6 +16850,19 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                     directStartOptions: AgentDirectRunStartOptions(skipsSlashExpansion: providerSkipsSlashExpansion, stopFence: producerStopFence, localComposerCandidate: localComposerCandidate, initialUserItemID: userItem.id, restorationDraftText: restorationDraftText),
                     providerSwitchPreparation: acceptedSwitchPreparation
                 )
+                if case let .preDispatchRejected(message)? = outcome, composerStart?.isWithdrawn != true,
+                   isLocalComposerInput, !attachmentsToSend.isEmpty,
+                   sessions[tabID] === session, session.persistentSessionBindingIdentity == producerStopFence.binding
+                {
+                    restoreRejectedManualSubmissionComposerState(
+                        repromptedText: repromptedText, tabID: tabID, session: session,
+                        draftText: composerStart?.didRestoreDraft == true || draftRuntime.text(for: tabID) == restorationDraftText
+                            ? "" : restorationDraftText,
+                        attachments: attachmentsToSend, taggedFiles: taggedFilesToSend,
+                        selectedWorkflow: restorationSelectedWorkflow,
+                        selectedWorkflowMutationGeneration: restorationSelectedWorkflowMutationGeneration, message: message
+                    )
+                }
             }
         } else if let route = activeProviderSteeringRoute(for: session, attachments: attachmentsToSend) {
             let accepted = submitActiveProviderSteering(

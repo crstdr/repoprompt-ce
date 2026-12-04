@@ -43,6 +43,10 @@ final class CodexIntegratedAgentModeRunner {
             }
         }
         guard stopFence?.permitsStart(of: session) ?? true else { return .cancelled }
+        // A previously idle submission can reach the runner after another producer starts a turn.
+        if let refusal = AgentSessionAttachmentRuntime.activeSendRefusal(for: session, attachments: attachments) {
+            return .preDispatchRejected(message: refusal)
+        }
         let ownership: AgentRunOwnership
         let createdOwnership: Bool
         if let activeOwnership = session.activeRunOwnership {

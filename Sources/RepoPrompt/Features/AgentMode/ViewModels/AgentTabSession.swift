@@ -1173,6 +1173,7 @@ final class AgentTabSession: ObservableObject {
 
     // Pending image attachments for the next user turn
     @Published var pendingFileAttachments: [AgentFileAttachment] = []
+    @Published var imageAttachmentNotice: AgentImageAttachmentNoticeProps?
     @Published var pendingTaggedFileAttachments: [AgentTaggedFileAttachment] = []
     var attachmentsPendingProviderConsumptionCleanup: [AgentFileAttachment] = []
     var attachmentTurnState: AgentModeViewModel.AttachmentTurnState = .idle
@@ -2119,6 +2120,7 @@ final class AgentTabSession: ObservableObject {
         restorationReadiness = .unbound
         bindingTransitionGeneration &+= 1
         bindingTransitionInProgress = true
+        imageAttachmentNotice = nil
         // Terminal commit revisions are scoped to the binding captured by
         // their run ownership. A rebind must not carry that runtime-only
         // classification or publication result into another session.
