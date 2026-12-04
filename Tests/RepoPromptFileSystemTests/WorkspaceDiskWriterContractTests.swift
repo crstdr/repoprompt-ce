@@ -1,4 +1,5 @@
 import Foundation
+import os
 @testable import RepoPromptFileSystem
 import XCTest
 
@@ -53,6 +54,30 @@ final class WorkspaceDiskWriterContractTests: XCTestCase {
             guard case .written = receipt else { return XCTFail("Expected a durable write, got \(receipt)") }
         }
         XCTAssertTrue(try [Data("B".utf8), Data("C".utf8)].contains(Data(contentsOf: fixture.url)))
+    }
+
+    func testGuardedWriteKeepsItsAdmissionUntilTheAtomicCommit() async throws {
+        let fixture = try NormalizationFixture()
+        defer { fixture.remove() }
+        let gate = ReceiptWriteGate()
+        let current = OSAllocatedUnfairLock(initialState: true)
+        let writer = WorkspaceDiskWriter(policy: BytePayloadPolicy())
+        await writer.setAtomicWriteGateForTesting { await gate.wait() }
+        let admission = WorkspaceDiskGuardedWrite(isCurrent: {
+            current.withLock { $0 }
+        }, commit: { data, url in
+            try current.withLock {
+                guard $0 else { return false }
+                try data.write(to: url, options: .atomic)
+                return true
+            }
+        })
+        await writer.enqueue(data: Data("stale snapshot".utf8), url: fixture.url, guardedWrite: admission)
+        await gate.waitUntilEntered()
+        current.withLock { $0 = false }
+        await gate.open()
+        await writer.flush(url: fixture.url)
+        XCTAssertEqual(try Data(contentsOf: fixture.url), fixture.original)
     }
 
     func testNormalizationResultSeparatesSkipsFromBackendFailure() async throws {

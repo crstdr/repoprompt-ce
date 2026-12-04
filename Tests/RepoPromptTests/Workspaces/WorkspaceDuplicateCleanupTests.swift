@@ -113,6 +113,59 @@ import XCTest
             XCTAssertFalse(FileManager.default.fileExists(atPath: oldDocument.deletingLastPathComponent().path))
         }
 
+        func testStaleWindowEditPreservesPartialStorageMoveOnRestart() async throws {
+            let first = WorkspaceModel(name: "Moves first", repoPaths: [])
+            let second = WorkspaceModel(name: "Stays behind", repoPaths: [])
+            try writeWorkspace(first)
+            try writeWorkspace(second)
+            try writeLegacyIndex([first, second])
+            let mover = makeManager(windowID: -816)
+            let stale = makeManager(windowID: -817)
+            await mover.awaitInitialized()
+            await stale.awaitInitialized()
+            mover.workspaces = try [first, second].map { try XCTUnwrap(mover.workspace(withID: $0.id)) }
+            let oldFirst = workspaceFileURL(for: first)
+            let secondSource = workspaceFileURL(for: second).deletingLastPathComponent()
+            let selectedRoot = storageRoot.appendingPathComponent("partial-before-other-edit", isDirectory: true)
+            do {
+                try await WorkspaceManagerViewModel.$test_beforeGlobalStorageMove.withValue({ source in
+                    if source.path == secondSource.path {
+                        throw CocoaError(.fileWriteNoPermission)
+                    }
+                }) {
+                    try await mover.updateGlobalStoragePath(selectedRoot)
+                }
+                XCTFail("The second move must fail")
+            } catch let error as CocoaError {
+                XCTAssertEqual(error.code, .fileWriteNoPermission)
+            }
+            let movedDocument = try XCTUnwrap(mover.workspace(withID: first.id)?.registeredDocumentURL)
+            XCTAssertNotEqual(movedDocument.path, oldFirst.path)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: movedDocument.path))
+            XCTAssertEqual(stale.workspace(withID: first.id)?.registeredDocumentURL?.path, oldFirst.path)
+            XCTAssertEqual(mover.globalCustomStorageURL?.path, storageRoot.path)
+
+            let unmoved = try XCTUnwrap(stale.workspace(withID: second.id))
+            _ = try await stale.setWorkspaceHiddenFromSnapshot(unmoved, hidden: true)
+            let restarted = makeManager(windowID: -818)
+            await restarted.awaitInitialized()
+            XCTAssertEqual(restarted.workspace(withID: first.id)?.registeredDocumentURL?.path, movedDocument.path)
+            XCTAssertEqual(restarted.workspace(withID: second.id)?.isHiddenInMenus, true)
+
+            stale.reloadWorkspacesFromDisk()
+            await stale.test_pendingWorkspaceReload?.value
+            XCTAssertEqual(stale.workspace(withID: first.id)?.registeredDocumentURL?.path, movedDocument.path)
+            let reloaded = try XCTUnwrap(stale.workspace(withID: second.id))
+            let indexURL = storageRoot.appendingPathComponent("workspacesIndex.json")
+            let beforeReloadedEdit = try JSONDecoder().decode([WorkspaceIndexEntry].self, from: Data(contentsOf: indexURL))
+            XCTAssertEqual(beforeReloadedEdit.first { $0.id == second.id }?.isHiddenInMenus, false)
+            // Saves can rebuild the index again once the window has observed the new placement.
+            _ = try await stale.setWorkspaceHiddenFromSnapshot(reloaded, hidden: true)
+            let updatedIndex = try JSONDecoder().decode([WorkspaceIndexEntry].self, from: Data(contentsOf: indexURL))
+            XCTAssertEqual(updatedIndex.first { $0.id == second.id }?.isHiddenInMenus, true)
+            XCTAssertEqual(updatedIndex.first { $0.id == first.id }?.customStoragePath?.path, movedDocument.deletingLastPathComponent().path)
+        }
+
         func testPartialGlobalStorageMoveRemainsDiscoverableAfterRenameAndReload() async throws {
             let first = WorkspaceModel(name: "First", repoPaths: [])
             let second = WorkspaceModel(name: "Second", repoPaths: [])

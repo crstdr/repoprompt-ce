@@ -3858,15 +3858,7 @@ class WorkspaceManagerViewModel: ObservableObject {
     /// A small sub-view-model (draft) for capturing "in-progress" workspace creation data
     @Published var creationDraft = WorkspaceCreationDraft()
 
-    @Published var globalCustomStorageURL: URL? {
-        didSet {
-            if let url = globalCustomStorageURL {
-                UserDefaults.standard.set(url.path, forKey: WorkspaceStoragePreference.key)
-            } else {
-                UserDefaults.standard.removeObject(forKey: WorkspaceStoragePreference.key)
-            }
-        }
-    }
+    @Published private(set) var globalCustomStorageURL: URL?
 
     private var currentBaseRoot: URL {
         globalCustomStorageURL ?? defaultWorkspaceRoot()
@@ -5015,6 +5007,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             .workspaceCorpusLoad,
             window: domainWorkspaceAuthorityClient?.windowID
         )
+        legacyIndexEpoch = Self.publishedLegacyIndexEpoch
         let indexEntries = loadWorkspaceIndex()
         #if DEBUG
             let indexLoadDurationMS = indexLoadStartMS.map { restorePerfRecorder.elapsedMS(since: $0) }
@@ -5420,27 +5413,43 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
     }
 
-    private func saveWorkspaceIndex(_ entries: [WorkspaceIndexEntry], at baseRoot: URL? = nil) throws {
-        guard domainWorkspaceAuthorityClient == nil else { return }
-        let root = baseRoot ?? currentBaseRoot
-        try ensureBaseRootExists(at: root)
-        let data = try JSONEncoder().encode(entries)
-        try data.write(to: workspaceIndexFileURL(at: root), options: .atomic)
+    // MainActor advances placement; the writer checks it under the same lock as atomic replacement.
+    private nonisolated static let legacyIndexPlacement = OSAllocatedUnfairLock(initialState: (epoch: UInt64(0), published: true))
+    private var legacyIndexEpoch: UInt64?
+
+    private static var publishedLegacyIndexEpoch: UInt64? {
+        legacyIndexPlacement.withLock { $0.published ? $0.epoch : nil }
     }
 
-    private func saveWorkspaceIndexAsync(_ entries: [WorkspaceIndexEntry], awaitDurability: Bool = false) async throws {
-        guard domainWorkspaceAuthorityClient == nil else { return }
+    private var legacyIndexWrite: WorkspaceDiskGuardedWrite? {
+        let placement = Self.legacyIndexPlacement
+        guard domainWorkspaceAuthorityClient == nil, let epoch = legacyIndexEpoch,
+              placement.withLock({ $0.epoch == epoch })
+        else { return nil }
+        return WorkspaceDiskGuardedWrite(isCurrent: {
+            placement.withLock { $0.epoch == epoch }
+        }, commit: { data, url in
+            try placement.withLock {
+                guard $0.epoch == epoch else { return false }
+                try WorkspaceUnreadableDocumentBackup.replaceDocument(data, at: url)
+                $0.published = true
+                return true
+            }
+        })
+    }
+
+    private func saveWorkspaceIndex(_ entries: [WorkspaceIndexEntry], at baseRoot: URL? = nil) throws {
+        guard let write = legacyIndexWrite else { return }
+        let root = baseRoot ?? currentBaseRoot
+        try ensureBaseRootExists(at: root)
+        _ = try write.commit(JSONEncoder().encode(entries), workspaceIndexFileURL(at: root))
+    }
+
+    private func saveWorkspaceIndexAsync(_ entries: [WorkspaceIndexEntry]) async throws {
+        guard let write = legacyIndexWrite else { return }
         try ensureBaseRootExists(at: currentBaseRoot)
         let data = try JSONEncoder().encode(entries)
-        let url = workspaceIndexFileURL
-        if awaitDurability {
-            let outcome = await workspaceDiskWriter.enqueueWorkspaceAwaitingReceipt(data: data, url: url, metadata: nil)
-            if case let .failed(failure) = outcome {
-                throw failure.error
-            }
-        } else {
-            await workspaceDiskWriter.enqueue(data: data, url: url)
-        }
+        await workspaceDiskWriter.enqueue(data: data, url: workspaceIndexFileURL, guardedWrite: write)
     }
 
     /// Reloads the workspace list from disk, preserving the active workspace
@@ -5473,8 +5482,10 @@ class WorkspaceManagerViewModel: ObservableObject {
             return
         }
         let currentActiveID = activeWorkspaceID
-        let base = currentBaseRoot
-        let indexURL = workspaceIndexFileURL
+        let customRoot = Self.sharedCustomStorageURL()
+        let base = customRoot ?? defaultWorkspaceRoot()
+        let indexURL = workspaceIndexFileURL(at: base)
+        let placementEpoch = Self.publishedLegacyIndexEpoch
 
         // Cancel any existing task and start a fresh one
         reloadWorkspacesTask?.cancel()
@@ -5534,17 +5545,22 @@ class WorkspaceManagerViewModel: ObservableObject {
                 guard let self else { return }
                 // Only apply if this is the latest issued task
                 guard reloadWorkspacesToken == token else { return }
+                defer { reloadWorkspacesTask = nil }
+                guard let placementEpoch, Self.publishedLegacyIndexEpoch == placementEpoch,
+                      Self.sharedCustomStorageURL() == customRoot
+                else { return }
 
+                if globalCustomStorageURL != customRoot {
+                    globalCustomStorageURL = customRoot
+                }
                 workspaces = loaded
+                legacyIndexEpoch = placementEpoch
                 recordRepoPathBaselines(for: loaded)
                 if let currentActiveID,
                    loaded.contains(where: { $0.id == currentActiveID })
                 {
                     activeWorkspaceID = currentActiveID
                 }
-
-                // Clear running task reference
-                reloadWorkspacesTask = nil
             }
         }
     }
@@ -18674,14 +18690,25 @@ class WorkspaceManagerViewModel: ObservableObject {
         let sharedRoot = (Self.sharedCustomStorageURL() ?? defaultWorkspaceRoot()).standardizedFileURL
         guard currentBaseRoot.standardizedFileURL.path == previousRoot.path,
               sharedRoot.path == previousRoot.path,
+              domainWorkspaceAuthorityClient != nil || legacyIndexWrite != nil,
               workspaceCreationTasksByID.isEmpty
         else {
             throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: "Workspace storage changed while preparing the move. Retry once it settles."])
         }
         let result = try moveGlobalStorage(from: previousRoot, to: destination)
+        if domainWorkspaceAuthorityClient == nil, result.changed,
+           result.failure != nil || destination.path != previousRoot.path
+        {
+            legacyIndexEpoch = Self.legacyIndexPlacement.withLock {
+                $0.epoch += 1
+                $0.published = false
+                return $0.epoch
+            }
+        }
         if let error = result.failure {
             if result.changed {
-                try await saveWorkspaceIndexAsync(legacyWorkspaceIndexEntries(), awaitDurability: true)
+                // Publish recovery before another window can read the obsolete placement.
+                try saveWorkspaceIndex(legacyWorkspaceIndexEntries())
             }
             throw error
         }
@@ -18694,10 +18721,11 @@ class WorkspaceManagerViewModel: ObservableObject {
         } catch {
             // The preference still points to the old index. Record the new physical locations there.
             if destination.path != previousRoot.path {
-                try await saveWorkspaceIndexAsync(legacyWorkspaceIndexEntries(), awaitDurability: true)
+                try saveWorkspaceIndex(legacyWorkspaceIndexEntries())
             }
             throw error
         }
+        UserDefaults.standard.set(customRoot?.path, forKey: WorkspaceStoragePreference.key)
         globalCustomStorageURL = customRoot
     }
 

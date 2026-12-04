@@ -107,6 +107,18 @@ package struct WorkspaceDiskWriteBackend {
     )
 }
 
+/// An alternate atomic commit whose host can invalidate queued payloads before they reach disk.
+/// `commit` must recheck admission under the same fence as the write and return false on refusal.
+package struct WorkspaceDiskGuardedWrite: Sendable {
+    package let isCurrent: @Sendable () -> Bool
+    package let commit: @Sendable (Data, URL) throws -> Bool
+
+    package init(isCurrent: @escaping @Sendable () -> Bool, commit: @escaping @Sendable (Data, URL) throws -> Bool) {
+        self.isCurrent = isCurrent
+        self.commit = commit
+    }
+}
+
 /// One process-composed writer should be injected across windows. There is no
 /// library singleton and no knowledge of WorkspaceModel or a view model.
 package actor WorkspaceDiskWriter<Policy: WorkspaceDiskWritePolicy> {
@@ -118,6 +130,7 @@ package actor WorkspaceDiskWriter<Policy: WorkspaceDiskWritePolicy> {
         var newestMetadata: Policy.Metadata?
         var newestIdentity: WorkspaceDiskPayloadIdentity?
         var newestLifecycleCorrelation: EditFlowPerf.LifecycleCorrelation?
+        var newestGuardedWrite: WorkspaceDiskGuardedWrite?
         /// Callers whose content the newest (not yet started) payload carries.
         var newestReceipts: [CheckedContinuation<WorkspaceDiskWriteOutcome, Never>] = []
         /// Callers whose content the running write carries.
@@ -142,8 +155,9 @@ package actor WorkspaceDiskWriter<Policy: WorkspaceDiskWritePolicy> {
         self.backend = backend
     }
 
-    package func enqueue(data: Data, url: URL) {
-        enqueue(data: data, url: url, metadata: nil)
+    package func enqueue(data: Data, url: URL, guardedWrite: WorkspaceDiskGuardedWrite? = nil) {
+        guard guardedWrite?.isCurrent() ?? true else { return }
+        enqueue(data: data, url: url, metadata: nil, guardedWrite: guardedWrite)
     }
 
     package func enqueueWorkspace(data: Data, url: URL, metadata: Policy.Metadata) {
@@ -166,6 +180,7 @@ package actor WorkspaceDiskWriter<Policy: WorkspaceDiskWritePolicy> {
         data: Data,
         url: URL,
         metadata: Policy.Metadata?,
+        guardedWrite: WorkspaceDiskGuardedWrite? = nil,
         receipt: CheckedContinuation<WorkspaceDiskWriteOutcome, Never>? = nil
     ) {
         let correlation = EditFlowPerf.currentLifecycleCorrelation
@@ -203,6 +218,7 @@ package actor WorkspaceDiskWriter<Policy: WorkspaceDiskWritePolicy> {
             pending.newestMetadata = metadata
             pending.newestIdentity = identity
             pending.newestLifecycleCorrelation = correlation ?? pending.newestLifecycleCorrelation
+            pending.newestGuardedWrite = guardedWrite
             if let receipt {
                 pending.newestReceipts.append(receipt)
             }
@@ -215,6 +231,7 @@ package actor WorkspaceDiskWriter<Policy: WorkspaceDiskWritePolicy> {
             newestMetadata: metadata,
             newestIdentity: identity,
             newestLifecycleCorrelation: correlation,
+            newestGuardedWrite: guardedWrite,
             newestReceipts: receipt.map { [$0] } ?? [],
             task: nil
         )
@@ -286,10 +303,12 @@ package actor WorkspaceDiskWriter<Policy: WorkspaceDiskWritePolicy> {
         let metadata = slot.newestMetadata
         let identity = slot.newestIdentity
         let correlation = slot.newestLifecycleCorrelation
+        let guardedWrite = slot.newestGuardedWrite
         slot.newestData = Data()
         slot.newestMetadata = nil
         slot.newestIdentity = nil
         slot.newestLifecycleCorrelation = nil
+        slot.newestGuardedWrite = nil
         slot.inFlightReceipts = slot.newestReceipts
         slot.newestReceipts = []
         pendingByURL[url] = slot
@@ -317,9 +336,15 @@ package actor WorkspaceDiskWriter<Policy: WorkspaceDiskWritePolicy> {
                         EditFlowPerf.lifecycleEvent(EditFlowPerf.Lifecycle.WorkspaceDurability.writeEnded, correlation: correlation, EditFlowPerf.Dimensions(outcome: succeeded ? "success" : "failed"))
                         EditFlowPerf.end(EditFlowPerf.Stage.WorkspaceDurability.atomicWrite, state, EditFlowPerf.Dimensions(outcome: succeeded ? "success" : "failed"))
                     }
-                    try await atomicWrite(effective.data, url)
-                    succeeded = true
-                    policy.trace("workspaceSave.write.success", metadata: effective.metadata, url: url, extra: [:])
+                    if let guardedWrite {
+                        succeeded = try guardedWrite.commit(effective.data, url)
+                    } else {
+                        try await atomicWrite(effective.data, url)
+                        succeeded = true
+                    }
+                    if succeeded {
+                        policy.trace("workspaceSave.write.success", metadata: effective.metadata, url: url, extra: [:])
+                    }
                 }
             } catch {
                 policy.trace("workspaceSave.write.failure", metadata: effective.metadata, url: url, extra: ["error": error.localizedDescription])
