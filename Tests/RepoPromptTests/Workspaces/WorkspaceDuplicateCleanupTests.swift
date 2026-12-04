@@ -50,18 +50,23 @@ import XCTest
             try await super.tearDown()
         }
 
-        func testLegacyGlobalStorageMoveUpdatesRenamedWorkspaceWitnessAndSidecarDestination() async throws {
-            let original = WorkspaceModel(name: "Before relocation", repoPaths: [])
-            let alreadyMoved = WorkspaceModel(name: "Moved before earlier attempt failed", repoPaths: [])
+        func testLegacyRenameKeepsRegisteredDocumentAcrossReloadAndSidecarSave() async throws {
+            let git = try ReviewGitRepositoryFixture(parentDirectory: storageRoot)
+            defer { git.cleanup() }
+            let repo = git.sandbox
+            _ = try git.runGit(["init", "-b", "main"], at: repo)
+            try git.write("original\n", to: "README.md", at: repo)
+            _ = try git.runGit(["add", "README.md"], at: repo)
+            try git.commit("original", at: repo)
+            try git.write("changed\n", to: "README.md", at: repo)
+            let original = WorkspaceModel(name: "Original workspace", repoPaths: [repo.path])
             try writeWorkspace(original)
-            try writeWorkspace(alreadyMoved)
-            try writeLegacyIndex([original, alreadyMoved])
+            try writeLegacyIndex([original])
             let manager = makeManager(windowID: -786)
             await manager.awaitInitialized()
-            XCTAssertTrue(manager.supportsGlobalStorageRelocation)
             let oldDocument = workspaceFileURL(for: original)
             let loaded = try XCTUnwrap(manager.workspace(withID: original.id))
-            let newName = "After relocation"
+            let newName = "Renamed workspace"
             let indexURL = storageRoot.appendingPathComponent("workspacesIndex.json")
             manager.renameWorkspace(loaded, newName: newName)
             try await AsyncTestWait.waitUntil("legacy rename writes the original document and preserves its index location") {
@@ -75,552 +80,190 @@ import XCTest
                         && $0.storageDirectoryName == oldDocument.deletingLastPathComponent().lastPathComponent
                 }
             }
-            let reloadedManager = makeManager(windowID: -787)
-            await reloadedManager.awaitInitialized()
-            let reloaded = try XCTUnwrap(reloadedManager.workspace(withID: original.id))
-            XCTAssertEqual(reloaded.name, newName)
-            XCTAssertEqual(reloaded.registeredDocumentURL?.path, oldDocument.path)
-            let renamed = try XCTUnwrap(manager.workspace(withID: original.id))
-            manager.activeWorkspace = renamed
-
-            let selectedRoot = storageRoot.appendingPathComponent("relocated", isDirectory: true)
-            let expectedRoot = AppProfileLocations.current.customWorkspaceDirectory(selectedDirectory: selectedRoot)
-            let priorDirectory = expectedRoot.appendingPathComponent(manager.directoryName(for: alreadyMoved), isDirectory: true)
-            let priorDocument = priorDirectory.appendingPathComponent("workspace.json")
-            // Reproduce the state left by a partial attempt, without relying on filesystem permissions.
-            try FileManager.default.createDirectory(at: expectedRoot, withIntermediateDirectories: true)
-            try FileManager.default.moveItem(at: workspaceFileURL(for: alreadyMoved).deletingLastPathComponent(), to: priorDirectory)
-            let movedIndex = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == alreadyMoved.id })
-            manager.workspaces[movedIndex] = alreadyMoved.withRegisteredDocumentURL(priorDocument)
-
-            let capturedGitDirectory = try XCTUnwrap(manager.qualifiedSidecarDirectory(for: renamed))
-            XCTAssertTrue(MCPGitToolProvider.artifactStorageIsCurrent(
-                workspaceID: renamed.id, directory: capturedGitDirectory, manager: manager
-            ))
-            try await manager.updateGlobalStoragePath(selectedRoot)
-            XCTAssertFalse(MCPGitToolProvider.artifactStorageIsCurrent(
-                workspaceID: renamed.id, directory: capturedGitDirectory, manager: manager
-            ), "An artifact operation admitted before the move must not write to the captured directory")
-            let newRoot = try XCTUnwrap(manager.globalCustomStorageURL)
-            XCTAssertEqual(manager.workspace(withID: alreadyMoved.id)?.registeredDocumentURL?.path, priorDocument.path)
-            XCTAssertTrue(FileManager.default.fileExists(atPath: priorDocument.path))
-            let relocated = try XCTUnwrap(manager.activeWorkspace)
-            let destination = newRoot.appendingPathComponent(manager.directoryName(for: renamed), isDirectory: true)
-            XCTAssertEqual(relocated.registeredDocumentURL?.path, destination.appendingPathComponent("workspace.json").path)
-            XCTAssertTrue(FileManager.default.fileExists(atPath: destination.appendingPathComponent("workspace.json").path))
-            let payloadURL = try await AgentSessionDataService.shared.saveAgentSession(AgentSession(workspaceID: original.id), for: relocated)
-            XCTAssertEqual(payloadURL.deletingLastPathComponent().deletingLastPathComponent().path, destination.path)
-            XCTAssertFalse(FileManager.default.fileExists(atPath: oldDocument.deletingLastPathComponent().path))
-        }
-
-        func testStaleWindowEditPreservesPartialStorageMoveOnRestart() async throws {
-            let first = WorkspaceModel(name: "Moves first", repoPaths: [])
-            let second = WorkspaceModel(name: "Stays behind", repoPaths: [])
-            try writeWorkspace(first)
-            try writeWorkspace(second)
-            try writeLegacyIndex([first, second])
-            let mover = makeManager(windowID: -816)
-            let stale = makeManager(windowID: -817)
-            await mover.awaitInitialized()
-            await stale.awaitInitialized()
-            mover.workspaces = try [first, second].map { try XCTUnwrap(mover.workspace(withID: $0.id)) }
-            let oldFirst = workspaceFileURL(for: first)
-            let secondSource = workspaceFileURL(for: second).deletingLastPathComponent()
-            let selectedRoot = storageRoot.appendingPathComponent("partial-before-other-edit", isDirectory: true)
-            do {
-                try await WorkspaceManagerViewModel.$test_beforeGlobalStorageMove.withValue({ source in
-                    if source.path == secondSource.path {
-                        throw CocoaError(.fileWriteNoPermission)
-                    }
-                }) {
-                    try await mover.updateGlobalStoragePath(selectedRoot)
-                }
-                XCTFail("The second move must fail")
-            } catch let error as CocoaError {
-                XCTAssertEqual(error.code, .fileWriteNoPermission)
-            }
-            let movedDocument = try XCTUnwrap(mover.workspace(withID: first.id)?.registeredDocumentURL)
-            XCTAssertNotEqual(movedDocument.path, oldFirst.path)
-            XCTAssertTrue(FileManager.default.fileExists(atPath: movedDocument.path))
-            XCTAssertEqual(stale.workspace(withID: first.id)?.registeredDocumentURL?.path, oldFirst.path)
-            XCTAssertEqual(mover.globalCustomStorageURL?.path, storageRoot.path)
-
-            let refused = stale.createWorkspace(name: "Would be unindexed", repoPaths: [])
-            XCTAssertNil(stale.workspace(withID: refused.id))
-            XCTAssertFalse(FileManager.default.fileExists(atPath: workspaceFileURL(for: refused).path))
-            let unmoved = try XCTUnwrap(stale.workspace(withID: second.id))
-            _ = try await stale.setWorkspaceHiddenFromSnapshot(unmoved, hidden: true)
-            let restarted = makeManager(windowID: -818)
-            await restarted.awaitInitialized()
-            XCTAssertEqual(restarted.workspace(withID: first.id)?.registeredDocumentURL?.path, movedDocument.path)
-            XCTAssertEqual(restarted.workspace(withID: second.id)?.isHiddenInMenus, true)
-
-            stale.reloadWorkspacesFromDisk()
-            await stale.test_pendingWorkspaceReload?.value
-            XCTAssertEqual(stale.workspace(withID: first.id)?.registeredDocumentURL?.path, movedDocument.path)
-            let reloaded = try XCTUnwrap(stale.workspace(withID: second.id))
-            let indexURL = storageRoot.appendingPathComponent("workspacesIndex.json")
-            let beforeReloadedEdit = try JSONDecoder().decode([WorkspaceIndexEntry].self, from: Data(contentsOf: indexURL))
-            XCTAssertEqual(beforeReloadedEdit.first { $0.id == second.id }?.isHiddenInMenus, false)
-            // Saves can rebuild the index again once the window has observed the new placement.
-            _ = try await stale.setWorkspaceHiddenFromSnapshot(reloaded, hidden: true)
-            let updatedIndex = try JSONDecoder().decode([WorkspaceIndexEntry].self, from: Data(contentsOf: indexURL))
-            XCTAssertEqual(updatedIndex.first { $0.id == second.id }?.isHiddenInMenus, true)
-            XCTAssertEqual(updatedIndex.first { $0.id == first.id }?.customStoragePath?.path, movedDocument.deletingLastPathComponent().path)
-        }
-
-        func testPartialGlobalStorageMoveRemainsDiscoverableAfterRenameAndReload() async throws {
-            let first = WorkspaceModel(name: "First", repoPaths: [])
-            let second = WorkspaceModel(name: "Second", repoPaths: [])
-            try writeWorkspace(first)
-            try writeWorkspace(second)
-            try writeLegacyIndex([first, second])
-            let manager = makeManager(windowID: -789)
-            await manager.awaitInitialized()
-            manager.workspaces = try [first, second].map { try XCTUnwrap(manager.workspace(withID: $0.id)) }
-            let firstSource = workspaceFileURL(for: first).deletingLastPathComponent()
-            let secondSource = workspaceFileURL(for: second).deletingLastPathComponent()
-            let selectedRoot = storageRoot.appendingPathComponent("partial-move", isDirectory: true)
-            let targetRoot = AppProfileLocations.current.customWorkspaceDirectory(selectedDirectory: selectedRoot)
-            let movedDirectory = targetRoot.appendingPathComponent(manager.directoryName(for: first), isDirectory: true)
-            let movedDocument = movedDirectory.appendingPathComponent("workspace.json")
-            let failure = CocoaError(.fileWriteNoPermission)
-
-            do {
-                try await WorkspaceManagerViewModel.$test_beforeGlobalStorageMove.withValue({ source in
-                    if source.path == secondSource.path {
-                        throw failure
-                    }
-                }) {
-                    try await manager.updateGlobalStoragePath(selectedRoot)
-                }
-                XCTFail("The second move must fail")
-            } catch let error as CocoaError {
-                XCTAssertEqual(error.code, failure.code)
-            }
-            XCTAssertFalse(FileManager.default.fileExists(atPath: firstSource.path))
-            XCTAssertTrue(FileManager.default.fileExists(atPath: movedDocument.path))
-            XCTAssertEqual(manager.globalCustomStorageURL?.path, storageRoot.path)
-            let indexURL = storageRoot.appendingPathComponent("workspacesIndex.json")
-            func readIndex() throws -> [WorkspaceIndexEntry] {
-                try JSONDecoder().decode([WorkspaceIndexEntry].self, from: Data(contentsOf: indexURL))
-            }
-            let movedEntry = try XCTUnwrap(readIndex().first { $0.id == first.id })
-            XCTAssertEqual(movedEntry.customStoragePath?.path, movedDirectory.path, "The move must be discoverable when failure returns")
-
-            let moved = try XCTUnwrap(manager.workspace(withID: first.id))
-            manager.renameWorkspace(moved, newName: "Renamed after partial move")
-            try await AsyncTestWait.waitUntil("legacy rename saves document and index at the registered location") {
-                guard let data = try? Data(contentsOf: movedDocument),
-                      let workspace = try? JSONDecoder().decode(WorkspaceModel.self, from: data),
-                      let entry = try? readIndex().first(where: { $0.id == first.id })
-                else { return false }
-                return workspace.name == "Renamed after partial move" && entry.name == workspace.name
-            }
-
-            let reload = makeManager(windowID: -790)
-            await reload.awaitInitialized()
-            let renamed = try XCTUnwrap(reload.workspace(withID: first.id))
-            XCTAssertEqual(renamed.name, "Renamed after partial move")
-            XCTAssertEqual(renamed.registeredDocumentURL?.path, movedDocument.path)
-            XCTAssertNil(renamed.customStoragePath, "An index lookup override must not turn into a custom storage setting")
-            XCTAssertEqual(reload.workspace(withID: second.id)?.registeredDocumentURL?.deletingLastPathComponent().path, secondSource.path)
-            let payload = try await AgentSessionDataService.shared.saveAgentSession(AgentSession(workspaceID: first.id), for: renamed)
-            XCTAssertEqual(payload.deletingLastPathComponent().deletingLastPathComponent().path, movedDirectory.path)
-
-            try await reload.updateGlobalStoragePath(selectedRoot)
-            XCTAssertEqual(reload.globalCustomStorageURL?.path, targetRoot.path)
-            XCTAssertEqual(reload.workspace(withID: first.id)?.registeredDocumentURL?.path, movedDocument.path)
-            let finalEntries = try JSONDecoder().decode(
-                [WorkspaceIndexEntry].self, from: Data(contentsOf: targetRoot.appendingPathComponent("workspacesIndex.json"))
-            )
-            let finalEntry = try XCTUnwrap(finalEntries.first { $0.id == first.id })
-            XCTAssertNil(finalEntry.customStoragePath)
-            XCTAssertEqual(finalEntry.storageDirectoryName, movedDirectory.lastPathComponent)
-        }
-
-        func testLegacyDocumentSaveRebindsMovedCarrierAndRefusesStaleManager() async throws {
-            let original = WorkspaceModel(name: "Save after move", repoPaths: [])
-            try writeWorkspace(original)
-            try writeLegacyIndex([original])
-            let mover = makeManager(windowID: -795)
-            let staleManager = makeManager(windowID: -796)
-            await mover.awaitInitialized()
-            await staleManager.awaitInitialized()
-            var captured = try XCTUnwrap(mover.workspace(withID: original.id))
-            let oldDocument = try XCTUnwrap(captured.registeredDocumentURL)
-            try await mover.updateGlobalStoragePath(storageRoot.appendingPathComponent("saved-move", isDirectory: true))
-            let relocated = try XCTUnwrap(mover.workspace(withID: original.id)?.registeredDocumentURL)
-            captured.name = "Edited after move"
-            let saved = try await mover.saveWorkspaceToFileAsync(captured)
-            XCTAssertEqual(saved.path, relocated.path)
-            XCTAssertEqual(try JSONDecoder().decode(WorkspaceModel.self, from: Data(contentsOf: saved)).name, captured.name)
-
-            do {
-                _ = try await staleManager.saveWorkspaceToFileAsync(captured)
-                XCTFail("A stale manager must not recreate a registered directory")
-            } catch let error as CocoaError {
-                XCTAssertEqual(error.code, .fileNoSuchFile)
-            }
-            XCTAssertFalse(FileManager.default.fileExists(atPath: oldDocument.deletingLastPathComponent().path))
-        }
-
-        private func moveWorkspaceWithStaleSecondManager() async throws -> (staleManager: WorkspaceManagerViewModel, staleWorkspace: WorkspaceModel, movedDocument: URL) {
-            let workspace = WorkspaceModel(name: "Workspace shared by two windows", repoPaths: [])
-            try writeWorkspace(workspace)
-            try writeLegacyIndex([workspace])
-            let mover = makeManager(windowID: -810)
-            let staleManager = makeManager(windowID: -811)
-            await mover.awaitInitialized()
-            await staleManager.awaitInitialized()
-            let staleWorkspace = try XCTUnwrap(staleManager.workspace(withID: workspace.id))
-            let oldDocument = try XCTUnwrap(staleWorkspace.registeredDocumentURL)
-            try await mover.updateGlobalStoragePath(storageRoot.appendingPathComponent("moved", isDirectory: true))
-            let movedDocument = try XCTUnwrap(mover.workspace(withID: workspace.id)?.registeredDocumentURL)
-            XCTAssertEqual(staleManager.workspace(withID: workspace.id)?.registeredDocumentURL?.path, oldDocument.path)
-            XCTAssertFalse(FileManager.default.fileExists(atPath: oldDocument.deletingLastPathComponent().path))
-            return (staleManager, staleWorkspace, movedDocument)
-        }
-
-        func testStaleLegacyManagerCannotRelocateGlobalStorageAgain() async throws {
-            let fixture = try await moveWorkspaceWithStaleSecondManager()
-            let activePath = UserDefaults.standard.string(forKey: WorkspaceStoragePreference.key)
-            let rejectedRoot = storageRoot.appendingPathComponent("stale-destination", isDirectory: true)
-            do {
-                try await fixture.staleManager.updateGlobalStoragePath(rejectedRoot)
-                XCTFail("A stale manager must not publish the next storage root")
-            } catch let error as CocoaError {
-                XCTAssertEqual(error.code, .fileWriteUnknown)
-            }
-            do {
-                try await fixture.staleManager.resetGlobalStorageToDefault()
-                XCTFail("A stale manager must not reset the active storage root")
-            } catch let error as CocoaError {
-                XCTAssertEqual(error.code, .fileWriteUnknown)
-            }
-            XCTAssertEqual(UserDefaults.standard.string(forKey: WorkspaceStoragePreference.key), activePath)
-            XCTAssertFalse(FileManager.default.fileExists(atPath: rejectedRoot.path))
-            let restarted = makeManager(windowID: -812)
-            await restarted.awaitInitialized()
-            XCTAssertEqual(restarted.workspace(withID: fixture.staleWorkspace.id)?.registeredDocumentURL?.path, fixture.movedDocument.path)
-        }
-
-        func testLegacyCreationReturnsTheCarrierBeforeAWorkspaceCanBeRelocated() async throws {
-            let manager = makeManager(windowID: -814)
-            await manager.awaitInitialized()
-            let created = manager.createWorkspace(name: "Created in this window", repoPaths: [])
-            let document = try XCTUnwrap(created.relocatableDocumentURL)
-            XCTAssertTrue(FileManager.default.fileExists(atPath: document.path))
-            await manager.finishWorkspaceCreation(workspaceIDs: [created.id])
-            try await manager.updateGlobalStoragePath(storageRoot.appendingPathComponent("newly-created-moved", isDirectory: true))
-            do {
-                _ = try await ChatDataService().saveChatSession(ChatSession(name: "Captured at creation"), for: created)
-                XCTFail("The creation result must not recreate a moved-away directory")
-            } catch let error as CocoaError {
-                XCTAssertEqual(error.code, .fileNoSuchFile)
-            }
-            XCTAssertFalse(FileManager.default.fileExists(atPath: document.deletingLastPathComponent().path))
-        }
-
-        func testLegacyStorageMoveRefusesMissingRegisteredDocument() async throws {
-            let workspace = WorkspaceModel(name: "Missing document", repoPaths: [])
-            try writeWorkspace(workspace)
-            try writeLegacyIndex([workspace])
-            let manager = makeManager(windowID: -813)
-            await manager.awaitInitialized()
-            let document = try XCTUnwrap(manager.workspace(withID: workspace.id)?.registeredDocumentURL)
-            try FileManager.default.removeItem(at: document)
-            let target = storageRoot.appendingPathComponent("missing-source", isDirectory: true)
-            do {
-                try await manager.updateGlobalStoragePath(target)
-                XCTFail("A workspace directory without its document must not be moved")
-            } catch let error as CocoaError {
-                XCTAssertEqual(error.code, .fileNoSuchFile)
-            }
-            XCTAssertEqual(UserDefaults.standard.string(forKey: WorkspaceStoragePreference.key), storageRoot.path)
-            XCTAssertTrue(FileManager.default.fileExists(atPath: document.deletingLastPathComponent().path))
-            XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
-        }
-
-        func testStaleLegacyManagerCannotRecreateWorkspaceWhenSavingChat() async throws {
-            let fixture = try await moveWorkspaceWithStaleSecondManager()
-            let oldDocument = try XCTUnwrap(fixture.staleWorkspace.registeredDocumentURL)
-            do {
-                _ = try await ChatDataService().saveChatSession(ChatSession(name: "Stale chat"), for: fixture.staleWorkspace)
-                XCTFail("A stale chat save must not recreate the old workspace directory")
-            } catch let error as CocoaError {
-                XCTAssertEqual(error.code, .fileNoSuchFile)
-            }
-            XCTAssertFalse(FileManager.default.fileExists(atPath: oldDocument.deletingLastPathComponent().path))
-        }
-
-        func testStaleLegacyManagerCannotRecreateWorkspaceWhenSavingAgentSession() async throws {
-            let fixture = try await moveWorkspaceWithStaleSecondManager()
-            let oldDocument = try XCTUnwrap(fixture.staleWorkspace.registeredDocumentURL)
-            do {
-                _ = try await AgentSessionDataService.shared.saveAgentSession(
-                    AgentSession(workspaceID: fixture.staleWorkspace.id), for: fixture.staleWorkspace
-                )
-                XCTFail("A stale agent save must not recreate the old workspace directory")
-            } catch let error as CocoaError {
-                XCTAssertEqual(error.code, .fileNoSuchFile)
-            }
-            XCTAssertFalse(FileManager.default.fileExists(atPath: oldDocument.deletingLastPathComponent().path))
-        }
-
-        func testStorageMoveDrainsAdmittedDocumentWrite() async throws {
-            let workspace = WorkspaceModel(name: "Workspace with a queued edit", repoPaths: [])
-            try writeWorkspace(workspace)
-            try writeLegacyIndex([workspace])
-            let manager = makeManager(windowID: -815)
-            await manager.awaitInitialized()
-            var edited = try XCTUnwrap(manager.workspace(withID: workspace.id))
-            let document = try XCTUnwrap(edited.registeredDocumentURL)
-            edited.currentPromptText = "Edit admitted before relocation"
-            let writer = manager.workspaceDiskWriter
-            let gate = TestReleaseFence(name: "queued document edit")
-            defer { gate.release() }
-            await writer.setAtomicWriteGateForTesting { await gate.enterAndWait() }
-            try await writer.enqueue(data: JSONEncoder().encode(edited), url: document)
-            let entered = await gate.waitUntilEntered()
-            await writer.setAtomicWriteGateForTesting(nil)
-            guard entered else { return }
-
-            var finished = false
-            let move = Task { @MainActor in
-                defer { finished = true }
-                try await manager.updateGlobalStoragePath(storageRoot.appendingPathComponent("move-after-edit", isDirectory: true))
-            }
-            try await AsyncTestWait.waitUntil("relocation drains the admitted document write") {
-                if finished {
-                    return true
-                }
-                return await writer.hasFlushWaiterForTesting(at: document)
-            }
-            XCTAssertFalse(finished)
-            let denied = manager.createWorkspace(name: "Creation during the move", repoPaths: [])
-            XCTAssertNil(denied.registeredDocumentURL)
-            XCTAssertNil(manager.workspace(withID: denied.id), "A denied save must not publish a workspace without a document")
-            gate.release()
-            try await move.value
-
-            let moved = try XCTUnwrap(manager.workspace(withID: workspace.id)?.registeredDocumentURL)
-            let saved = try JSONDecoder().decode(WorkspaceModel.self, from: Data(contentsOf: moved))
-            XCTAssertEqual(saved.currentPromptText, edited.currentPromptText)
-            XCTAssertFalse(FileManager.default.fileExists(atPath: document.deletingLastPathComponent().path))
-        }
-
-        func testStaleLegacyManagerCannotLoadMovedGitDataRoot() async throws {
-            let fixture = try await moveWorkspaceWithStaleSecondManager()
-            let oldDocument = try XCTUnwrap(fixture.staleWorkspace.registeredDocumentURL)
-            do {
-                _ = try await WorkspaceFilesViewModel().ensureGitDataRootLoaded(
-                    workspace: fixture.staleWorkspace, workspaceManager: fixture.staleManager
-                )
-                XCTFail("A stale Git root lookup must not recreate the old workspace directory")
-            } catch let error as WorkspaceFilesViewModel.GitDataRootLoadError {
-                XCTAssertEqual(error, .workspaceStorageUnavailable)
-            }
-            XCTAssertFalse(FileManager.default.fileExists(atPath: oldDocument.deletingLastPathComponent().path))
-        }
-
-        func testReturningToPreviousStorageDrainsItsOlderIndexWrite() async throws {
-            let first = WorkspaceModel(name: "Original workspace", repoPaths: [])
-            try writeWorkspace(first)
-            try writeLegacyIndex([first])
-            let manager = makeManager(windowID: -797)
-            await manager.awaitInitialized()
-            let oldIndex = storageRoot.appendingPathComponent("workspacesIndex.json")
-            let oldBytes = try Data(contentsOf: oldIndex)
-            let writer = manager.workspaceDiskWriter
-            let gate = TestReleaseFence(name: "pending index at previous root")
-            defer { gate.release() }
-            await writer.setAtomicWriteGateForTesting { await gate.enterAndWait() }
-            await writer.enqueue(data: oldBytes, url: oldIndex)
-            let entered = await gate.waitUntilEntered()
-            await writer.setAtomicWriteGateForTesting(nil)
-            guard entered else { return }
-
-            try await manager.updateGlobalStoragePath(storageRoot.appendingPathComponent("alternate-root", isDirectory: true))
-            let second = WorkspaceModel(name: "New workspace", repoPaths: [])
-            _ = try manager.saveWorkspaceToFile(second)
-            manager.workspaces.append(second)
-
-            let originalRoot = try XCTUnwrap(storageRoot)
-            var finished = false
-            let returning = Task { @MainActor in
-                defer { finished = true }
-                try await manager.updateGlobalStoragePath(originalRoot)
-            }
-            try await AsyncTestWait.waitUntil("relocation reaches the destination writer barrier") {
-                if finished {
-                    return true
-                }
-                return await writer.hasFlushWaiterForTesting(at: oldIndex)
-            }
-            XCTAssertFalse(finished, "An older index write must complete before switching back to this root")
-            gate.release()
-            try await returning.value
-            await writer.flush(url: oldIndex)
-
-            let restarted = makeManager(windowID: -798)
-            await restarted.awaitInitialized()
-            XCTAssertNotNil(restarted.workspace(withID: first.id))
-            XCTAssertNotNil(restarted.workspace(withID: second.id))
-        }
-
-        func testDelayedLegacyReloadDoesNotRepublishPreMoveWorkspaceLocation() async throws {
-            let workspace = WorkspaceModel(name: "Reload while moving", repoPaths: [])
-            try writeWorkspace(workspace)
-            try writeLegacyIndex([workspace])
-            let manager = makeManager(windowID: -799)
-            await manager.awaitInitialized()
-            let oldDocument = try XCTUnwrap(manager.workspace(withID: workspace.id)?.registeredDocumentURL)
-            let gate = TestReleaseFence(name: "decoded legacy catalog")
-            defer { gate.release() }
-            let reload = try WorkspaceManagerViewModel.$test_beforeLegacyWorkspaceReloadApply.withValue({
-                await gate.enterAndWait()
-            }) {
-                manager.reloadWorkspacesFromDisk()
-                return try XCTUnwrap(manager.test_pendingWorkspaceReload)
-            }
-            guard await gate.waitUntilEntered() else { return }
-            try await manager.updateGlobalStoragePath(storageRoot.appendingPathComponent("reload-move", isDirectory: true))
-            gate.release()
-            await reload.value
-
-            let moved = try XCTUnwrap(manager.workspace(withID: workspace.id)?.registeredDocumentURL)
-            XCTAssertNotEqual(moved.path, oldDocument.path)
-            XCTAssertTrue(FileManager.default.fileExists(atPath: moved.path))
-            XCTAssertFalse(FileManager.default.fileExists(atPath: oldDocument.path))
-        }
-
-        func testDestinationIndexFailureKeepsMovedWorkspaceDiscoverableAtPreviousRoot() async throws {
-            let workspace = WorkspaceModel(name: "Index failure", repoPaths: [])
-            try writeWorkspace(workspace)
-            try writeLegacyIndex([workspace])
-            let manager = makeManager(windowID: -791)
-            await manager.awaitInitialized()
-            let selectedRoot = storageRoot.appendingPathComponent("blocked-index", isDirectory: true)
-            let destination = AppProfileLocations.current.customWorkspaceDirectory(selectedDirectory: selectedRoot)
-            let blockedIndex = destination.appendingPathComponent("workspacesIndex.json", isDirectory: true)
-            try FileManager.default.createDirectory(at: blockedIndex, withIntermediateDirectories: true)
-            let movedDocument = destination.appendingPathComponent(manager.directoryName(for: workspace))
-                .appendingPathComponent("workspace.json")
-
-            do {
-                try await manager.updateGlobalStoragePath(selectedRoot)
-                XCTFail("The destination index is a directory, so replacing it must fail")
-            } catch {
-                XCTAssertTrue(FileManager.default.fileExists(atPath: movedDocument.path), "The workspace must have moved before the index failed")
-            }
-            XCTAssertEqual(manager.globalCustomStorageURL?.path, storageRoot.path)
-            XCTAssertEqual(UserDefaults.standard.string(forKey: "GlobalCustomStorageURL"), storageRoot.path)
-            let restarted = makeManager(windowID: -792)
-            await restarted.awaitInitialized()
-            let recovered = try XCTUnwrap(restarted.workspace(withID: workspace.id))
-            XCTAssertEqual(recovered.registeredDocumentURL?.path, movedDocument.path)
-            XCTAssertNil(recovered.customStoragePath)
-
-            try FileManager.default.removeItem(at: blockedIndex)
-            try await restarted.updateGlobalStoragePath(selectedRoot)
-            XCTAssertEqual(UserDefaults.standard.string(forKey: "GlobalCustomStorageURL"), destination.path)
-            let afterRetry = makeManager(windowID: -793)
-            await afterRetry.awaitInitialized()
-            XCTAssertEqual(afterRetry.workspace(withID: workspace.id)?.registeredDocumentURL?.path, movedDocument.path)
-        }
-
-        func testMCPGitArtifactPublicationDoesNotRecreateRelocatedWorkspaceDirectory() async throws {
-            try await assertGitArtifactRefusesRelocatedWorkspace(moveBeforeRequest: false)
-        }
-
-        func testMCPGitArtifactPublicationRefusesStaleSecondLegacyManagerAfterRelocation() async throws {
-            try await assertGitArtifactRefusesRelocatedWorkspace(moveBeforeRequest: true)
-        }
-
-        func testPromptGitPublicationDoesNotRecreateRelocatedWorkspaceDirectory() async throws {
-            try await assertGitArtifactRefusesRelocatedWorkspace(moveBeforeRequest: false, viaPrompt: true)
-        }
-
-        func testPromptGitPublicationRefusesStaleSecondLegacyManagerAfterRelocation() async throws {
-            try await assertGitArtifactRefusesRelocatedWorkspace(moveBeforeRequest: true, viaPrompt: true)
-        }
-
-        private func assertGitArtifactRefusesRelocatedWorkspace(moveBeforeRequest: Bool, viaPrompt: Bool = false) async throws {
-            let git = try ReviewGitRepositoryFixture(parentDirectory: storageRoot)
-            defer { git.cleanup() }
-            let repo = git.sandbox
-            _ = try git.runGit(["init", "-b", "main"], at: repo)
-            try git.write("initial\n", to: "README.md", at: repo)
-            _ = try git.runGit(["add", "README.md"], at: repo)
-            try git.commit("initial", at: repo)
-            try git.write("changed\n", to: "README.md", at: repo)
-
-            let workspace = WorkspaceModel(name: "Git relocation", repoPaths: [repo.path])
-            try writeWorkspace(workspace)
-            try writeLegacyIndex([workspace])
             let composition = WindowStateCompositionFactory.make(
-                windowID: -788, deferredInitialAgentSystemWorkspaceRefresh: true,
+                windowID: -787, deferredInitialAgentSystemWorkspaceRefresh: true,
                 sharedMCPService: MCPService(),
                 keyManager: KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend())),
                 loadStoredAPISettingsDataOnInit: false, automaticProviderModelDiscoveryEnabled: false
             )
-            let manager = composition.workspaceManager
-            managers.append(manager)
-            await manager.awaitInitialized()
-            let loaded = try XCTUnwrap(manager.workspace(withID: workspace.id))
-            _ = await manager.switchWorkspace(to: loaded, saveState: false, reason: "Git relocation test")
-            let reconciliation = try XCTUnwrap(manager.requestRootReconciliation(workspaceID: loaded.id))
-            _ = try await manager.awaitRootReconciliationCompletion(ticket: reconciliation)
-            if viaPrompt {
-                await composition.promptManager.gitViewModel.refresh()
-                try await AsyncTestWait.waitUntil("Prompt Git repository is available") {
-                    composition.promptManager.gitViewModel.gitRootPath != nil
-                }
-            }
+            let reloadedManager = composition.workspaceManager
+            managers.append(reloadedManager)
+            await reloadedManager.awaitInitialized()
+            let reloaded = try XCTUnwrap(reloadedManager.workspace(withID: original.id))
+            XCTAssertEqual(reloaded.name, newName)
+            XCTAssertEqual(reloaded.registeredDocumentURL?.path, oldDocument.path)
+            let payloadURL = try await AgentSessionDataService.shared.saveAgentSession(
+                AgentSession(workspaceID: original.id), for: reloaded
+            )
+            XCTAssertEqual(
+                payloadURL.deletingLastPathComponent().deletingLastPathComponent().path,
+                oldDocument.deletingLastPathComponent().path
+            )
+            let chatURL = try await ChatDataService().saveChatSession(ChatSession(name: "After reload"), for: reloaded)
+            let directory = oldDocument.deletingLastPathComponent()
+            XCTAssertEqual(chatURL.deletingLastPathComponent().deletingLastPathComponent().path, directory.path)
+
+            _ = await reloadedManager.switchWorkspace(to: reloaded, saveState: false, reason: "Test rename keeps Git artifact storage")
+            let reconciliation = try XCTUnwrap(reloadedManager.requestRootReconciliation(workspaceID: original.id))
+            _ = try await reloadedManager.awaitRootReconciliationCompletion(ticket: reconciliation)
             let tools = await composition.mcpServer.windowMCPTools
             let gitTool = try XCTUnwrap(tools.first { $0.name == "git" })
-            let oldDirectory = try XCTUnwrap(manager.qualifiedSidecarDirectory(for: loaded))
-            let selectedRoot = storageRoot.appendingPathComponent("git-relocated", isDirectory: true)
             let invocation = ToolInvocationContext.trustedLocal(
-                toolName: gitTool.name, metadata: .init(connectionID: nil, clientName: nil, windowID: -788)
+                toolName: gitTool.name, metadata: .init(connectionID: nil, clientName: nil, windowID: -787)
             )
+            _ = try await MCPInvocationContextBridge.withInvocation(invocation) {
+                try await gitTool(["op": .string("diff"), "artifacts": .bool(true), "repo_root": .string(repo.path)])
+            }
+            let gitArtifacts = try FileManager.default.subpathsOfDirectory(atPath: directory.appendingPathComponent("_git_data").path)
+            XCTAssertTrue(gitArtifacts.contains(where: { $0.hasSuffix("/MAP.txt") }))
 
-            let mover: WorkspaceManagerViewModel
-            if moveBeforeRequest {
-                mover = makeManager(windowID: -794)
-                await mover.awaitInitialized()
-                try await mover.updateGlobalStoragePath(selectedRoot)
-                let stale = try XCTUnwrap(manager.workspace(withID: workspace.id))
-                XCTAssertEqual(stale.registeredDocumentURL?.deletingLastPathComponent().path, oldDirectory.path)
-                XCTAssertFalse(FileManager.default.fileExists(atPath: oldDirectory.path))
-            } else {
-                mover = manager
+            let renamedDirectory = storageRoot.appendingPathComponent(manager.directoryName(for: reloaded))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: renamedDirectory.path))
+        }
+
+        func testEmptyLegacyLibraryCanChangeAndResetGlobalStorage() async throws {
+            let manager = makeManager(windowID: -786)
+            await manager.awaitInitialized()
+            manager.createWorkspace(name: "Transient", repoPaths: [], ephemeral: true)
+            try await assertCanChangeAndResetGlobalStorage(manager)
+        }
+
+        func testEmptyDomainLibraryCanChangeAndResetGlobalStorage() async throws {
+            let runtime = makeStorageTestRuntime()
+            try await runtime.start()
+            defer { Task { _ = await runtime.shutdown() } }
+            let manager = makeManager(
+                windowID: -786,
+                domainWorkspaceAuthorityClient: DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: -786)
+            )
+            await manager.awaitInitialized()
+            XCTAssertFalse(manager.supportsGlobalStorageRelocation, "The domain catalog has not been accepted yet")
+            manager.reloadWorkspacesFromDisk()
+            await manager.awaitWorkspaceReloadForTesting()
+            try await assertCanChangeAndResetGlobalStorage(manager)
+        }
+
+        private func assertCanChangeAndResetGlobalStorage(_ manager: WorkspaceManagerViewModel) async throws {
+            XCTAssertTrue(manager.supportsGlobalStorageRelocation)
+            let selected = storageRoot.appendingPathComponent("empty-library", isDirectory: true)
+            let destination = AppProfileLocations.current.customWorkspaceDirectory(selectedDirectory: selected)
+            try await manager.updateGlobalStoragePath(selected)
+            XCTAssertEqual(manager.globalCustomStorageURL?.path, destination.path)
+            XCTAssertEqual(UserDefaults.standard.string(forKey: "GlobalCustomStorageURL"), destination.path)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: destination.path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: destination.appendingPathComponent("workspacesIndex.json").path))
+            let defaultRoot = storageRoot.appendingPathComponent("default-storage", isDirectory: true)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: defaultRoot.path))
+            try await WorkspaceStoragePaths.$test_defaultRoot.withValue(defaultRoot) {
+                try await manager.resetGlobalStorageToDefault()
             }
-            do {
-                try await GitDiffSnapshotPublisher.$test_beforeSnapshotCommit.withValue({ @MainActor in
-                    if !moveBeforeRequest {
-                        try await mover.updateGlobalStoragePath(selectedRoot)
-                        XCTAssertFalse(FileManager.default.fileExists(atPath: oldDirectory.path))
-                    }
-                }) {
-                    if viaPrompt {
-                        _ = try await composition.promptManager.publishGitDiffArtifacts(inclusionMode: .all, vsBranch: "HEAD")
-                    } else {
-                        _ = try await MCPInvocationContextBridge.withInvocation(invocation) {
-                            try await gitTool(["op": .string("diff"), "artifacts": .bool(true), "repo_root": .string(repo.path)])
-                        }
-                    }
+            XCTAssertNil(manager.globalCustomStorageURL)
+            XCTAssertNil(UserDefaults.standard.string(forKey: "GlobalCustomStorageURL"))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: defaultRoot.path))
+        }
+
+        func testLegacyStorageChangeRefusesWorkspaceCreatedByAnotherWindowBeforeReload() async throws {
+            let stale = makeManager(windowID: -786)
+            let creator = makeManager(windowID: -787)
+            await stale.awaitInitialized()
+            await creator.awaitInitialized()
+            let reloadGate = WorkspaceDuplicateCleanupSuspensionGate()
+            let workspace = WorkspaceManagerViewModel.$test_beforeLegacyWorkspaceReloadApply.withValue({
+                await reloadGate.wait()
+            }) {
+                creator.createWorkspace(name: "Created by the other window", repoPaths: [])
+            }
+            defer { Task { await reloadGate.open() } }
+            await creator.finishWorkspaceCreation(workspaceIDs: [workspace.id])
+            XCTAssertNil(stale.workspace(withID: workspace.id), "The requesting window has not accepted the reload")
+            try await assertStorageChangeRefused(stale)
+            let fresh = makeManager(windowID: -788)
+            await fresh.awaitInitialized()
+            XCTAssertEqual(fresh.workspace(withID: workspace.id)?.registeredDocumentURL, workspace.registeredDocumentURL)
+            await reloadGate.open()
+            await stale.awaitWorkspaceReloadForTesting()
+            XCTAssertFalse(stale.supportsGlobalStorageRelocation)
+            try await assertStorageChangeRefused(stale)
+        }
+
+        func testLegacyStorageChangeRefusesUnindexedWorkspaceDocument() async throws {
+            let workspace = WorkspaceModel(name: "Not indexed", repoPaths: [])
+            try writeWorkspace(workspace)
+            let manager = makeManager(windowID: -786)
+            await manager.awaitInitialized()
+            XCTAssertNil(manager.workspace(withID: workspace.id))
+            try await assertStorageChangeRefused(manager)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: workspaceFileURL(for: workspace).path))
+        }
+
+        func testLegacyStorageChangeRefusesIndexEntryWithoutLocalDocument() async throws {
+            let workspace = WorkspaceModel(name: "Missing carrier", repoPaths: [])
+            try writeLegacyIndex([workspace])
+            let manager = makeManager(windowID: -786)
+            await manager.awaitInitialized()
+            XCTAssertNil(manager.workspace(withID: workspace.id))
+            try await assertStorageChangeRefused(manager)
+            XCTAssertEqual(try legacyIndexEntries().map(\.id), [workspace.id])
+        }
+
+        func testDomainStorageChangeRefusesCreationInFlightInAnotherWindow() async throws {
+            let runtime = makeStorageTestRuntime()
+            try await runtime.start()
+            defer { Task { _ = await runtime.shutdown() } }
+            let stale = makeManager(
+                windowID: -786,
+                domainWorkspaceAuthorityClient: DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: -786)
+            )
+            let creator = makeManager(
+                windowID: -787,
+                domainWorkspaceAuthorityClient: DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: -787)
+            )
+            await stale.awaitInitialized()
+            await creator.awaitInitialized()
+            stale.reloadWorkspacesFromDisk()
+            await stale.awaitWorkspaceReloadForTesting()
+            XCTAssertTrue(stale.supportsGlobalStorageRelocation)
+            let creationGate = WorkspaceDuplicateCleanupSuspensionGate()
+            creator.persistentWorkspaceCreationWillExecuteHandlerForTesting = { _, _ in await creationGate.wait() }
+            let creation = try creator.createPersistentWorkspace(name: "In flight", repoPaths: [])
+            defer { Task { await creationGate.open() } }
+            let snapshot = await runtime.workspaceStore.snapshot()
+            XCTAssertTrue(snapshot.workspaces.isEmpty)
+            try await assertStorageChangeRefused(stale)
+            await creationGate.open()
+            _ = try await creation.join()
+        }
+
+        private func assertStorageChangeRefused(_ manager: WorkspaceManagerViewModel) async throws {
+            let destination = storageRoot.appendingPathComponent("refused-storage", isDirectory: true)
+            let previous = UserDefaults.standard.string(forKey: "GlobalCustomStorageURL")
+            let operations: [() async throws -> Void] = [
+                { try await manager.updateGlobalStoragePath(destination) },
+                { try await manager.resetGlobalStorageToDefault() }
+            ]
+            for change in operations {
+                do {
+                    try await change()
+                    XCTFail("The storage preference must not change when the library contains workspaces")
+                } catch {
+                    XCTAssertEqual((error as? CocoaError)?.code, .featureUnsupported)
                 }
-                XCTFail("A stale artifact publication must be refused")
-            } catch {
-                XCTAssertTrue(error.localizedDescription.contains("Workspace storage changed during the Git operation"), "\(error)")
+                XCTAssertEqual(UserDefaults.standard.string(forKey: "GlobalCustomStorageURL"), previous)
+                XCTAssertEqual(manager.globalCustomStorageURL?.path, previous)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
             }
-            let relocated = try XCTUnwrap(mover.workspace(withID: workspace.id))
-            let newDirectory = try XCTUnwrap(mover.qualifiedSidecarDirectory(for: relocated))
-            XCTAssertNotEqual(newDirectory, oldDirectory, "The move must have happened while publishing")
-            XCTAssertFalse(FileManager.default.fileExists(atPath: oldDirectory.path))
-            XCTAssertTrue(FileManager.default.fileExists(atPath: newDirectory.appendingPathComponent("workspace.json").path))
+        }
+
+        private func makeStorageTestRuntime() -> MCPDomainRuntime {
+            MCPDomainRuntime(configuration: .init(
+                mode: .app,
+                profileIdentifier: "workspace-storage-preference-\(UUID().uuidString)",
+                storageDirectory: storageRoot.appendingPathComponent("runtime-state", isDirectory: true),
+                workspaceStorageDirectory: storageRoot,
+                eventDirectory: storageRoot.appendingPathComponent("events", isDirectory: true),
+                temporaryDirectory: storageRoot.appendingPathComponent("tmp", isDirectory: true),
+                externalReloadInterval: nil
+            ))
         }
 
         func testAuthoritativeRetirementSurvivesReloadPreservesSidecarsAndUnhideRestoresDetection() async throws {

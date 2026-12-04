@@ -310,7 +310,7 @@ actor ChatDataService {
         for workspace: WorkspaceModel
     ) async throws -> URL {
         let chatsFolder = try Self.resolvedWorkspaceFolderURL(for: workspace).appendingPathComponent("Chats")
-        let registeredDocument = workspace.relocatableDocumentURL
+        let registeredDocument = workspace.legacyDocumentURL
 
         let filename = "ChatSession-\(session.id.uuidString).json"
         let fileURL = chatsFolder.appendingPathComponent(filename)

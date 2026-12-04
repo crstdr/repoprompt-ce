@@ -69,7 +69,9 @@ enum PersistentFolderWorkspaceResolver {
         }
         let outcome: DomainCommandOutcome
         do {
-            outcome = try await client.resolveOrCreatePersistentWorkspace(workspace, fileURL: fileURL, canonicalRootPath: canonicalRootPath, operationID: operationID)
+            outcome = try await WorkspaceManagerViewModel.trackWorkspaceCreation {
+                try await client.resolveOrCreatePersistentWorkspace(workspace, fileURL: fileURL, canonicalRootPath: canonicalRootPath, operationID: operationID)
+            }
         } catch { throw Failure.command(workspace.id, error) }
         guard outcome.disposition == .applied || outcome.disposition == .unchanged || outcome.disposition == .deduplicated,
               let outcomeWorkspace = outcome.workspace else { throw Failure.outcome(workspace.id, outcome) }
@@ -98,9 +100,9 @@ enum PersistentFolderWorkspaceResolver {
     static func resolve(folderURL: URL) async throws -> Resolution {
         let runtime = AppDomainRuntimeComposition.shared.runtime
         let client = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0, metadataPathPolicy: runtime.configuration.metadataPathPolicy)
-        let root = runtime.configuration.workspaceStorageDirectory
         let resolution = try await resolve(folderURL: folderURL.standardizedFileURL, client: client, fileURL: {
-            ($0.customStoragePath ?? root.appendingPathComponent($0.id.uuidString, isDirectory: true)).appendingPathComponent("workspace.json")
+            let root = WorkspaceManagerViewModel.sharedStorageRoot
+            return ($0.customStoragePath ?? root.appendingPathComponent($0.id.uuidString, isDirectory: true)).appendingPathComponent("workspace.json")
         })
         if resolution.provenance == .created {
             NotificationCenter.default.post(name: .workspaceDidCreate, object: nil, userInfo: ["workspaceID": resolution.workspace.id])

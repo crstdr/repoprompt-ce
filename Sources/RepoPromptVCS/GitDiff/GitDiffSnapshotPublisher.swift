@@ -2,13 +2,6 @@ import Foundation
 import RepoPromptFoundation
 
 package actor GitDiffSnapshotPublisher {
-    /// A synchronous exclusion scope for callers whose workspace storage can move.
-    package typealias CommitFence = @Sendable (() throws -> GitDiffSnapshotManifest) throws -> GitDiffSnapshotManifest
-
-    #if DEBUG
-        @TaskLocal package static var test_beforeSnapshotCommit: (@Sendable () async throws -> Void)?
-    #endif
-
     /// An admitted artifact write failed after publication began. The directory is retained for
     /// reconciliation; callers must not describe this as a side-effect-free admission refusal.
     package struct PartialPublication: LocalizedError {
@@ -59,8 +52,7 @@ package actor GitDiffSnapshotPublisher {
         detectRenames: Bool,
         snapshotIDOverride: String?,
         tabID: UUID? = nil,
-        beforeWrite: (@Sendable () async throws -> Void)? = nil,
-        commitFence: CommitFence? = nil
+        beforeWrite: (@Sendable () async throws -> Void)? = nil
     ) async throws -> GitDiffSnapshotManifest {
         let normalizedSelected = normalizedAbsolutePaths(selectedAbsolutePaths)
 
@@ -78,8 +70,7 @@ package actor GitDiffSnapshotPublisher {
             detectRenames: detectRenames,
             snapshotIDOverride: snapshotIDOverride,
             tabID: tabID,
-            beforeWrite: beforeWrite,
-            commitFence: commitFence
+            beforeWrite: beforeWrite
         )
     }
 
@@ -98,8 +89,7 @@ package actor GitDiffSnapshotPublisher {
         detectRenames: Bool,
         snapshotIDOverride: String?,
         tabID: UUID?,
-        beforeWrite: (@Sendable () async throws -> Void)?,
-        commitFence: CommitFence?
+        beforeWrite: (@Sendable () async throws -> Void)?
     ) async throws -> GitDiffSnapshotManifest {
         let inputs: GitDiffEngine.GitDiffSnapshotBuildResult = if let pathspecs, !pathspecs.isEmpty {
             try await engine.buildSnapshotInputs(
@@ -126,52 +116,41 @@ package actor GitDiffSnapshotPublisher {
         let backend = await vcsService.backend(forRepoRoot: repo.rootURL)
         let commitGraph = try await backend.getCommitGraph(maxLines: 20, at: repo.rootURL)
         try await beforeWrite?()
-        #if DEBUG
-            try await Self.test_beforeSnapshotCommit?()
-        #endif
-        /// Publication is synchronous on this actor after admission, including ID allocation.
-        func commit() throws -> GitDiffSnapshotManifest {
-            let snapshotID = resolveSnapshotID(
-                override: snapshotIDOverride,
+        let snapshotID = resolveSnapshotID(
+            override: snapshotIDOverride,
+            workspaceDirectory: workspaceDirectory,
+            repoKey: repo.repoKey
+        )
+        let manifest: GitDiffSnapshotManifest
+        var snapshotWriteCompleted = false
+        do {
+            manifest = try store.writeSnapshot(
                 workspaceDirectory: workspaceDirectory,
-                repoKey: repo.repoKey
+                repoKey: repo.repoKey,
+                snapshotID: snapshotID,
+                mode: mode,
+                compareRaw: compareResolved,
+                compareInput: compareInput,
+                scope: inputs.scope,
+                requestedPaths: inputs.requestedPaths,
+                fingerprint: inputs.fingerprint,
+                contextLines: contextLines,
+                detectRenames: detectRenames,
+                inputs: inputs,
+                commitGraph: commitGraph,
+                repoRoot: repo.rootPath,
+                tabID: tabID
             )
-            var snapshotWriteCompleted = false
-            do {
-                let manifest = try store.writeSnapshot(
-                    workspaceDirectory: workspaceDirectory,
-                    repoKey: repo.repoKey,
-                    snapshotID: snapshotID,
-                    mode: mode,
-                    compareRaw: compareResolved,
-                    compareInput: compareInput,
-                    scope: inputs.scope,
-                    requestedPaths: inputs.requestedPaths,
-                    fingerprint: inputs.fingerprint,
-                    contextLines: contextLines,
-                    detectRenames: detectRenames,
-                    inputs: inputs,
-                    commitGraph: commitGraph,
-                    repoRoot: repo.rootPath,
-                    tabID: tabID
-                )
-                snapshotWriteCompleted = true
-                try store.writeCurrentSnapshotID(snapshotID, workspaceDirectory: workspaceDirectory, repoKey: repo.repoKey)
-                return manifest
-            } catch {
-                guard beforeWrite != nil || commitFence != nil else { throw error }
-                throw PartialPublication(
-                    snapshotDirectory: store.snapshotDir(workspaceDirectory: workspaceDirectory, repoKey: repo.repoKey, snapshotID: snapshotID),
-                    snapshotWriteCompleted: snapshotWriteCompleted,
-                    currentPointerWriteCompleted: false,
-                    detail: error.localizedDescription
-                )
-            }
-        }
-        let manifest = if let commitFence {
-            try commitFence(commit)
-        } else {
-            try commit()
+            snapshotWriteCompleted = true
+            try store.writeCurrentSnapshotID(snapshotID, workspaceDirectory: workspaceDirectory, repoKey: repo.repoKey)
+        } catch {
+            guard beforeWrite != nil else { throw error }
+            throw PartialPublication(
+                snapshotDirectory: store.snapshotDir(workspaceDirectory: workspaceDirectory, repoKey: repo.repoKey, snapshotID: snapshotID),
+                snapshotWriteCompleted: snapshotWriteCompleted,
+                currentPointerWriteCompleted: false,
+                detail: error.localizedDescription
+            )
         }
 
         // Trigger retention enforcement after publishing

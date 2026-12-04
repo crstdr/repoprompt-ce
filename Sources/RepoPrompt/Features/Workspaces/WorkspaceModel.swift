@@ -357,9 +357,9 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
         return workspace
     }
 
-    /// The domain catalog can authorize a location from its journal. Only legacy placements
-    /// move through the app's document lock and require a live workspace.json at sidecar commit.
-    var relocatableDocumentURL: URL? {
+    /// The domain catalog can authorize a journal-backed document. A legacy workspace instead
+    /// requires a live workspace.json at sidecar commit.
+    var legacyDocumentURL: URL? {
         usesLegacyDocument && !isEphemeral ? registeredDocumentURL : nil
     }
 

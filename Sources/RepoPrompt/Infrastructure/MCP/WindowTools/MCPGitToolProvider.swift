@@ -216,13 +216,6 @@ private struct MCPGitDiffRepoOutcome {
 
 @MainActor
 final class MCPGitToolProvider {
-    static func artifactStorageIsCurrent(
-        workspaceID: UUID, directory: URL, manager: WorkspaceManagerViewModel
-    ) -> Bool {
-        guard let current = manager.workspace(withID: workspaceID) else { return false }
-        return manager.qualifiedSidecarDirectory(for: current) == directory
-    }
-
     private typealias Dependencies = (
         context: MCPAppPhysicalCapabilityAdapters.Context,
         selection: MCPAppPhysicalCapabilityAdapters.Selection
@@ -529,7 +522,7 @@ final class MCPGitToolProvider {
         }
         let requireCurrentWorkspaceDirectory: @MainActor @Sendable (Bool) throws -> Void = { artifactsWritten in
             let workspaceDirectory = try requireSidecarDirectory()
-            guard Self.artifactStorageIsCurrent(workspaceID: workspaceID, directory: workspaceDirectory, manager: workspaceManager) else {
+            guard workspaceManager.currentWorkspaceForGitArtifact(id: workspaceID, directory: workspaceDirectory) != nil else {
                 let detail = artifactsWritten
                     ? "Git artifacts were written to the original storage, but the workspace location changed before they could be advertised."
                     : "Workspace storage changed during the Git operation."
@@ -1301,7 +1294,6 @@ final class MCPGitToolProvider {
                 }
 
                 let publisher = GitDiffSnapshotPublisher.shared
-                let commitFence = workspaceManager.captureStorageCommitFence(for: workspace)
                 let beforeWrite: @Sendable () async throws -> Void = { try await requireCurrentWorkspaceDirectory(false) }
 
                 // Multi-root artifact diff
@@ -1368,8 +1360,7 @@ final class MCPGitToolProvider {
                                 detectRenames: detectRenames,
                                 snapshotIDOverride: snapshotIDOverride,
                                 tabID: tabID,
-                                beforeWrite: beforeWrite,
-                                commitFence: commitFence
+                                beforeWrite: beforeWrite
                             )
                             try await requireCurrentWorkspaceDirectory(true)
                             let snapshotID = manifest.snapshotID
@@ -1483,8 +1474,7 @@ final class MCPGitToolProvider {
                     detectRenames: detectRenames,
                     snapshotIDOverride: snapshotIDOverride,
                     tabID: tabID,
-                    beforeWrite: beforeWrite,
-                    commitFence: commitFence
+                    beforeWrite: beforeWrite
                 )
                 try requireCurrentWorkspaceDirectory(true)
 

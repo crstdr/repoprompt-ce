@@ -1344,9 +1344,9 @@ class PromptViewModel: ObservableObject {
         let compareDisplay = compareSpec.displayString
         let workspaceID = workspace.id
         let requireCurrentStorage: @MainActor @Sendable () throws -> WorkspaceModel = {
-            guard let current = workspaceManager.workspace(withID: workspaceID),
-                  workspaceManager.qualifiedSidecarDirectory(for: current) == workspaceDirectory
-            else { throw GitArtifactPublishError.workspaceStorageUnavailable }
+            guard let current = workspaceManager.currentWorkspaceForGitArtifact(id: workspaceID, directory: workspaceDirectory) else {
+                throw GitArtifactPublishError.workspaceStorageUnavailable
+            }
             return current
         }
 
@@ -1363,8 +1363,7 @@ class PromptViewModel: ObservableObject {
             detectRenames: detectRenames,
             snapshotIDOverride: nil,
             tabID: activeComposeTabID,
-            beforeWrite: { try await MainActor.run { _ = try requireCurrentStorage() } },
-            commitFence: workspaceManager.captureStorageCommitFence(for: workspace)
+            beforeWrite: { try await MainActor.run { _ = try requireCurrentStorage() } }
         )
 
         // Ensure _git_data is visible and refreshed
