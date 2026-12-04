@@ -2467,7 +2467,7 @@ private extension AgentModeViewModel {
             : nil
         return AgentComposerProps(
             computerUse: computerUseComposerProps(session: session),
-            imageAttachmentNotice: imageAttachmentNotice,
+            imageAttachmentNotice: session.imageAttachmentNotice,
             currentTabID: tabID,
             submitTarget: submitTarget,
             attachments: AgentAttachmentStripSnapshot(
@@ -2574,7 +2574,8 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         vm.storeDraftText(for: foregroundID, "foreground untouched")
         actions.storeDraft(targetID, "newer typing", 0)
         vm.restoreComposerDraft(tabID: targetID, text: "rejected message\nnewer typing", message: "attachment refused", strategy: .replaceAlways)
-        vm.reportImageAttachmentBlocked(.agentBusy, tabID: targetID)
+        target.runState = .running
+        vm.reportAttachmentFailures(tabID: targetID, [AgentAttachmentFailure(fileName: "image.png", reason: "Unreadable")])
         let props = AgentComposerProjection.props(vm: vm, subject: subject)
         XCTAssertEqual(props.imageAttachmentNotice?.tabID, targetID)
         XCTAssertNil(AgentComposerProjection.props(vm: vm, subject: .tab(foregroundID)).imageAttachmentNotice)

@@ -12,8 +12,14 @@ final class AgentAttachmentDropClassifierTests: XCTestCase {
     }
 
     func testRawImagesIncludingLegacyPasteboardTypesAreAccepted() {
-        for identifier in [UTType.png.identifier, UTType.jpeg.identifier, UTType.tiff.identifier,
-                           UTType.image.identifier, "Apple PNG pasteboard type", "NeXT TIFF v4.0 pasteboard type"] {
+        for identifier in [
+            UTType.png.identifier,
+            UTType.jpeg.identifier,
+            UTType.tiff.identifier,
+            UTType.image.identifier,
+            "Apple PNG pasteboard type",
+            "NeXT TIFF v4.0 pasteboard type"
+        ] {
             XCTAssertTrue(AgentAttachmentDropClassifier.accepts(typeIdentifiers: [identifier]), identifier)
         }
     }
@@ -74,25 +80,19 @@ final class AgentAttachmentDropTrackerTests: XCTestCase {
 }
 
 final class AgentImageAttachmentGuardTests: XCTestCase {
-    func testGuardBlocksWithoutTabWhileBusyAndForUnsupportedProviders() {
+    func testGuardBlocksWithoutTabAndForUnsupportedProviders() {
         XCTAssertNil(AgentImageAttachmentGuard.blockReason(
-            hasTab: true, isAgentBusy: false, providerSupportsImages: true, providerName: "Claude Code"
+            hasTab: true, providerSupportsImages: true, providerName: "Claude Code"
         ))
         XCTAssertEqual(
             AgentImageAttachmentGuard.blockReason(
-                hasTab: false, isAgentBusy: false, providerSupportsImages: true, providerName: "Claude Code"
+                hasTab: false, providerSupportsImages: true, providerName: "Claude Code"
             ),
             .noActiveTab
         )
         XCTAssertEqual(
             AgentImageAttachmentGuard.blockReason(
-                hasTab: true, isAgentBusy: true, providerSupportsImages: true, providerName: "Claude Code"
-            ),
-            .agentBusy
-        )
-        XCTAssertEqual(
-            AgentImageAttachmentGuard.blockReason(
-                hasTab: true, isAgentBusy: false, providerSupportsImages: false, providerName: "Grok Build"
+                hasTab: true, providerSupportsImages: false, providerName: "Grok Build"
             ),
             .providerUnsupported(providerName: "Grok Build")
         )

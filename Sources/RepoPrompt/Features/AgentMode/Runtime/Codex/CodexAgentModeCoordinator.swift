@@ -2983,14 +2983,15 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     private func detachCodexFallbackAttachmentReservation(
         _ reservationID: UUID?,
         session: AgentTabSession
-    ) {
-        guard let reservationID else { return }
+    ) -> CodexTurnRuntimeState.FallbackAttachmentPlacement? {
+        guard let reservationID else { return nil }
         switch session.attachmentTurnState {
         case .idle:
-            return
+            return nil
         case let .reserved(storedID, _), let .consumed(storedID, _):
-            guard storedID == reservationID else { return }
+            guard storedID == reservationID else { return nil }
             session.attachmentTurnState = .idle
+            return session.attachmentRetentionPlacement.map { .init(reservationID: reservationID, placement: $0) }
         }
     }
 
@@ -3027,7 +3028,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             attempt.periodicProducerDispatchID = .codexFallback(queueID: submission.queueID)
             session.oversight.pendingAutoWake = attempt
         }
-        let entry = AgentTabSession.CodexFallbackQueueEntry(
+        var entry = AgentTabSession.CodexFallbackQueueEntry(
             id: submission.queueID,
             providerText: submission.providerText,
             attachments: submission.attachments,
@@ -3051,7 +3052,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             monitoringDispatchContext: AgentSessionLinkDispatchContext(session: session, dispatchID: .codexFallback(queueID: submission.queueID)),
             stopFence: submission.stopFence ?? stopFence
         )
-        detachCodexFallbackAttachmentReservation(attachmentReservationID, session: session)
+        entry.attachmentPlacement = detachCodexFallbackAttachmentReservation(attachmentReservationID, session: session)
         session.codexFallbackQueue.append(entry)
         if let auditTurnID = submission.optimisticUserItemID {
             session.updateAutomationAudit(turnID: auditTurnID) { $0.recordCodexQueuedFallback() }
@@ -3168,6 +3169,8 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             reservationID: reservationID,
             attachments: entry.attachments
         )
+        // The previous turn may have finalized and cleared its placement while this input waited.
+        session.attachmentRetentionPlacement = entry.attachmentPlacement?.placement
         return true
     }
 

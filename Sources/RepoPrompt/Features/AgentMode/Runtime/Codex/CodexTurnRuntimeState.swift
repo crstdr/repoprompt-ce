@@ -193,6 +193,15 @@ final class CodexTurnRuntimeState {
         case lifecycleStarted
     }
 
+    struct FallbackAttachmentPlacement: Equatable {
+        let reservationID: UUID
+        let placement: AgentSessionAttachmentPlacement
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.reservationID == rhs.reservationID
+        }
+    }
+
     struct FallbackQueueEntry: Equatable, Identifiable {
         let id: UUID
         let providerText: String
@@ -203,6 +212,7 @@ final class CodexTurnRuntimeState {
         let serviceTier: String?
         var autoEffortApplied = false
         let attachmentReservationID: UUID?
+        var attachmentPlacement: FallbackAttachmentPlacement?
         let optimisticUserItemID: UUID?
         let draftText: String
         let origin: FallbackOrigin

@@ -868,8 +868,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         didSet { runtimeSessionStore.attachments.limits = sessionAttachmentLimits }
     }
 
-    /// Latest blocked-attach notice surfaced in the composer instead of a mid-run transcript row.
-    var imageAttachmentNotice: AgentImageAttachmentNoticeProps?
     /// Attachment roots already swept this process (`AgentModeViewModel+DraftsAttachments`).
     static var sweptSessionAttachmentRoots: Set<String> = []
     /// Delay before the startup sweep runs, so it never competes with workspace restore.
@@ -15052,6 +15050,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     }
 
+    private func activeAttachmentDeliveryRefusal(for session: TabSession, attachments: [AgentFileAttachment]) -> String? {
+        guard !attachments.isEmpty, session.runState.isActive, session.selectedAgent != .codexExec else { return nil }
+        // Claude's wait-tool restart already sends a new turn with the original files.
+        if session.runState == .waitingForUser, session.selectedAgent.usesClaudeNativeRuntime { return nil }
+        // Non-Codex steering/follow-up paths cannot yet own and recover a file-bearing payload.
+        return "Files are still attached to your draft. Send them after this turn finishes."
+    }
+
     @discardableResult
     func submitUserTurn(
         text: String,
@@ -15107,6 +15113,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             return .submitted
         }
         if let message = session.operationAdmissionFailureMessage {
+            return .blocked(message: message)
+        }
+        if let message = activeAttachmentDeliveryRefusal(for: session, attachments: attachmentsToSend) {
             return .blocked(message: message)
         }
         guard AgentModelCatalog.isAgentAvailable(session.selectedAgent, availability: agentAvailabilityContext) else {
@@ -15920,6 +15929,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         scheduledProviderSwitchSubmission: ((Task<UserTurnSubmissionResult, Never>) -> Void)? = nil
     ) -> UserTurnSubmissionResult {
         guard repromptedText == nil || (isLocalComposerInput && managedTurn == nil) else { return .blocked(message: "Re-prompt is local composer input only.") }
+        if let message = activeAttachmentDeliveryRefusal(for: session, attachments: attachmentsToSend) {
+            return .blocked(message: message)
+        }
         let trimmedText = repromptedText ?? originalText
         let canonicalHost = runtimeHost.workspaceActivation != nil ? runtimeHost : nil
         let canonicalLocalDispatch = canonicalHost != nil
