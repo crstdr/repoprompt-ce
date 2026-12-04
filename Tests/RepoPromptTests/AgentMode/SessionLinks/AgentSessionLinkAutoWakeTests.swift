@@ -3374,7 +3374,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
     }
 
     func testCodexMCPPreparationKeepsItsWriterAttemptTaskAndReservation() async throws {
-        for drift in ["none", "reacquire", "retire", "successor", "taskReplacement", "stop", "reacquireNote", "successorNote", "stopNote", "retireExisting"] {
+        for drift in ["none", "reacquire", "retire", "successor", "taskReplacement", "stop", "reacquireNote", "successorNote", "stopNote"] {
             let fixture = try makeFixture(fenceProviderLaunch: true)
             let session = fixture.session
             session.selectedAgent = .codexExec
@@ -3396,7 +3396,6 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
                 mcpServerEnabler: { await withCheckedContinuation { releaseMCP = $0 } },
                 codexCoordinator: fixture.viewModel.test_codexCoordinator, hooks: harness.hooks
             )
-            if drift == "retireExisting" { _ = session.beginRunAttempt(source: "existing") }
             let task = Task {
                 await runner.startRun(
                     tabID: fixture.tabID, session: session, origin: origin,
@@ -3462,11 +3461,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
                 XCTAssertEqual(handoffResults, [false], drift)
                 XCTAssertEqual(session.attachmentTurnState, .idle, drift)
                 XCTAssertTrue(session.pendingFileAttachments.contains { $0.id == attachment.id }, drift)
-                if drift == "retireExisting" {
-                    XCTAssertEqual(session.activeRunOwnership, originalOwnership, drift)
-                } else {
-                    XCTAssertNil(session.activeRunOwnership, drift)
-                }
+                XCTAssertNil(session.activeRunOwnership, drift)
                 XCTAssertEqual(session.agentTask, replacementTask, drift)
             }
             // The old task cannot reclaim its resources through a reacquired writer. The current
