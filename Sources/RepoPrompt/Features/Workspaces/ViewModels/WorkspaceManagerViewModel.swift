@@ -5817,10 +5817,25 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
     }
 
+    private nonisolated static func normalizingLegacyWorkspaceStorage(
+        _ workspace: WorkspaceModel,
+        baseRoot: URL
+    ) -> WorkspaceModel {
+        guard let directory = workspace.legacyDocumentURL?.deletingLastPathComponent() else { return workspace }
+        let isInLibrary = directory.deletingLastPathComponent().path == baseRoot.standardizedFileURL.path
+        let usesAcceptedCustomDirectory = workspace.customStoragePath?.standardizedFileURL.path == directory.path
+        var normalized = workspace
+        // Keep explicit custom storage when it agrees with the registered location, even in the library.
+        normalized.customStoragePath = !isInLibrary || usesAcceptedCustomDirectory ? directory : nil
+        return normalized
+    }
+
     private func legacyWorkspaceIndexEntries() -> [WorkspaceIndexEntry] {
-        workspaces.compactMap { model in
+        let baseRoot = currentBaseRoot
+        return workspaces.compactMap { model in
             guard !model.isEphemeral else { return nil }
-            let workspace = workspaceWithLegacyDocumentLocation(model)
+            let registered = workspaceWithLegacyDocumentLocation(model)
+            let workspace = Self.normalizingLegacyWorkspaceStorage(registered, baseRoot: baseRoot)
             let directory = workspace.registeredDocumentURL?.deletingLastPathComponent().standardizedFileURL
             let relativeLookup = workspace.customStoragePath == nil && directory?.lastPathComponent != directoryName(for: workspace)
                 ? directory?.lastPathComponent : nil
@@ -17238,6 +17253,7 @@ class WorkspaceManagerViewModel: ObservableObject {
 
         let current = workspaceWithLegacyDocumentLocation(workspaces[currentIndex])
         let fileURL = workspaceFileURL(for: current)
+        let baseRoot = currentBaseRoot
         let capturedStateVersion = stateVersionByWorkspaceID[workspaceID, default: 0]
         let lastSyncedRepoPaths = lastSyncedRepoPathsByWorkspaceID[workspaceID]
         #if DEBUG
@@ -17271,7 +17287,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                     diskWorkspace: diskWorkspace,
                     lastSyncedRepoPaths: lastSyncedRepoPaths
                 )
-                let merged = mergeResult.workspace
+                let merged = Self.normalizingLegacyWorkspaceStorage(mergeResult.workspace, baseRoot: baseRoot)
                 let data = try JSONEncoder().encode(merged)
                 let indexFieldsChanged =
                     (merged.name != current.name) ||
@@ -18322,7 +18338,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         baseRoot: URL,
         metadata: WorkspaceSavePayloadMetadata? = nil
     ) async throws -> URL {
-        let workspace = workspaceWithLegacyDocumentLocation(workspace)
+        let workspace = Self.normalizingLegacyWorkspaceStorage(workspaceWithLegacyDocumentLocation(workspace), baseRoot: baseRoot)
         let finalURL = workspaceFileURL(for: workspace, baseRoot: baseRoot)
         guard !isSessionRuntimeProjection else { throw WorkspaceDirectWriteError.domainAuthorityRequired }
         guard !workspace.isEphemeral else { throw WorkspaceDirectWriteError.ephemeralWorkspace }
@@ -18377,6 +18393,7 @@ class WorkspaceManagerViewModel: ObservableObject {
 
     /// Synchronous workspace write used by focused tests and direct save paths.
     func saveWorkspaceToFile(_ workspace: WorkspaceModel, source: WorkspaceSaveSource = .directUnknown) throws -> URL {
+        let workspace = Self.normalizingLegacyWorkspaceStorage(workspaceWithLegacyDocumentLocation(workspace), baseRoot: currentBaseRoot)
         let finalURL = workspaceFileURL(for: workspace)
         guard !isSessionRuntimeProjection else { throw WorkspaceDirectWriteError.domainAuthorityRequired }
         guard !workspace.isEphemeral else { throw WorkspaceDirectWriteError.ephemeralWorkspace }

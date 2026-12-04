@@ -121,6 +121,51 @@ import XCTest
             XCTAssertFalse(FileManager.default.fileExists(atPath: renamedDirectory.path))
         }
 
+        func testConflictingDecodedStoragePathDoesNotRedirectLegacyIndexOnReload() async throws {
+            let original = WorkspaceModel(name: "Accepted location", repoPaths: [])
+            try writeWorkspace(original)
+            try writeLegacyIndex([original])
+            let manager = makeManager(windowID: -786)
+            await manager.awaitInitialized()
+            let accepted = try XCTUnwrap(manager.workspace(withID: original.id))
+            let document = try XCTUnwrap(accepted.registeredDocumentURL)
+            _ = await manager.switchWorkspace(to: accepted, saveState: false, reason: "Verify index placement after reload")
+            XCTAssertEqual(manager.activeWorkspaceID, original.id)
+
+            let wrongDirectory = storageRoot.appendingPathComponent("conflicting-payload", isDirectory: true)
+            var payload = try JSONDecoder().decode(WorkspaceModel.self, from: Data(contentsOf: document))
+            XCTAssertNil(payload.registeredDocumentURL)
+            payload.customStoragePath = wrongDirectory
+            payload.name = "New display name"
+            let position = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == original.id })
+            manager.workspaces[position] = payload
+
+            // Join an independent index rebuild before the conflicting payload has been saved.
+            let second = manager.createWorkspace(name: "Rebuild legacy index", repoPaths: [])
+            await manager.finishWorkspaceCreation(workspaceIDs: [second.id])
+            let entries = try JSONDecoder().decode(
+                [WorkspaceIndexEntry].self, from: Data(contentsOf: storageRoot.appendingPathComponent("workspacesIndex.json"))
+            )
+            let entry = try XCTUnwrap(entries.first { $0.id == original.id })
+            XCTAssertNil(entry.customStoragePath)
+            XCTAssertEqual(entry.storageDirectoryName, document.deletingLastPathComponent().lastPathComponent)
+
+            manager.markWorkspaceDirty(workspaceID: original.id)
+            _ = await manager.pollAndSaveStateWithOutcomeAsync(workspaceID: original.id)
+            await manager.workspaceDiskWriter.flush(url: document)
+            let saved = try JSONDecoder().decode(WorkspaceModel.self, from: Data(contentsOf: document))
+            XCTAssertEqual(saved.name, payload.name)
+            XCTAssertNil(saved.customStoragePath)
+
+            let reloader = makeManager(windowID: -787)
+            await reloader.awaitInitialized()
+            let reloaded = try XCTUnwrap(reloader.workspace(withID: original.id))
+            XCTAssertEqual(reloaded.registeredDocumentURL?.path, document.path)
+            XCTAssertEqual(reloaded.name, payload.name)
+            XCTAssertTrue(reloaded.hasQualifiedSidecarLocation)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: wrongDirectory.path))
+        }
+
         func testGitDataRootLoadDoesNotRecreateWorkspaceDeletedAfterAdmission() async throws {
             let original = WorkspaceModel(name: "Delete before Git data load", repoPaths: [])
             try writeWorkspace(original)
