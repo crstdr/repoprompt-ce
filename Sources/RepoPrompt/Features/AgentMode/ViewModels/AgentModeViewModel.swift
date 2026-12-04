@@ -511,18 +511,28 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             let previous = runtimeSessionStore.sessions
             // Preserve @Published's will-change ordering without a second stored dictionary.
             objectWillChange.send()
-            runtimeSessionStore.replaceSessions(newValue)
-            for tabID in previous.keys where newValue[tabID] == nil {
-                ui.transcript.clearDisclosureChoices(for: tabID)
-            }
-            synchronizeRunPresentationAttachments(previous: previous)
-            rebuildAgentSessionLinkSubagentCensus(reconcileLiveObservers: true)
-            syncSidebarUIState(refresh: true, reason: .sessionList)
-            // One eager revocation hook covering every live-session removal path (tab close, stash,
-            // delete, MCP control teardown) instead of five separate call sites that could drift.
-            notifyAgentSessionLinkBindingsChanged(previous: previous)
-            syncAttentionNotificationObservers()
+            replacePresentedSessions(newValue, previous: previous, keepsOversight: false)
         }
+    }
+
+    private func replacePresentedSessions(
+        _ newValue: [UUID: TabSession], previous: [UUID: TabSession], keepsOversight: Bool
+    ) {
+        runtimeSessionStore.replaceSessions(newValue)
+        for tabID in previous.keys where newValue[tabID] == nil {
+            ui.transcript.clearDisclosureChoices(for: tabID)
+        }
+        synchronizeRunPresentationAttachments(previous: previous)
+        rebuildAgentSessionLinkSubagentCensus(reconcileLiveObservers: true)
+        syncSidebarUIState(refresh: true, reason: .sessionList)
+        if keepsOversight {
+            // This tab's endpoint became unavailable, but the session was not closed or deleted.
+            AgentSessionLinkRuntimeBridge.shared.noteCandidateReadinessChanged()
+            agentSessionLinkPruneProjections()
+        } else {
+            notifyAgentSessionLinkBindingsChanged(previous: previous)
+        }
+        syncAttentionNotificationObservers()
     }
 
     /// Passive board census, rebuilt once when a source changes rather than once per target.
@@ -6683,7 +6693,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     /// Records a terminal exit for `attempt` only while it is still the tab's current attempt and its
     /// scope still describes the live session.
-    private func settlePersistedLoadAttempt(_ attempt: AgentPersistedLoadAttempt?, exit: AgentPersistedLoadExit) {
+    private func settlePersistedLoadAttempt(
+        _ attempt: AgentPersistedLoadAttempt?, exit: AgentPersistedLoadExit,
+        missingOrigin: AgentMissingPayloadOrigin? = nil
+    ) {
         guard let attempt, persistedLoadAttemptByTabID[attempt.scope.tabID] == attempt,
               let record = transcriptPresentationRecordsByTabID[attempt.scope.tabID],
               record.scope == attempt.scope,
@@ -6693,7 +6706,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         transcriptPresentationRecordsByTabID[attempt.scope.tabID] = .init(
             scope: record.scope,
             origin: record.origin,
-            phase: .settled(attempt, exit)
+            phase: .settled(attempt, exit),
+            missingOrigin: missingOrigin
         )
         syncTranscriptUIState()
     }
@@ -7087,7 +7101,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             #endif
         case .missing:
             guard AgentSessionHydrationRuntime.settleTerminal(hydration, reason: .missingPayload) else { return }
-            settlePersistedLoadAttempt(attempt, exit: .missingPayload)
+            settlePersistedLoadAttempt(
+                attempt, exit: .missingPayload,
+                missingOrigin: AgentMissingPayloadOrigin(writer: hydration.writer.identity, workspace: workspace)
+            )
             #if DEBUG
                 logPerform(outcome: "noPayload")
             #endif
@@ -19376,6 +19393,113 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         handle: AgentSessionCreationHandle
     ) async -> AgentSessionSaveCoreResult {
         await persistenceRuntime.commitConfiguredCreation(handle)
+    }
+
+    func captureUnavailableTabRemoval(for session: TabSession) -> AgentUnavailableTabRemovalTarget? {
+        let tabID = session.tabID
+        guard let manager = workspaceManager, let promptManager,
+              let workspace = manager.activeWorkspace, workspace.hasQualifiedSidecarLocation,
+              !manager.isSwitchingWorkspace, !hasPreparedForWindowClose, currentTabID == tabID,
+              promptManager.activeComposeTabID == tabID, workspace.activeComposeTabID == tabID,
+              sessions[tabID] === session,
+              let carrier = manager.modelRoutingTab(workspaceID: workspace.id, tabID: tabID),
+              !promptManager.dirtyTabIDs.contains(tabID), promptManager.promptText.isEmpty,
+              carrier.promptText.isEmpty, carrier.activeChatSessionID == nil,
+              let record = transcriptPresentationRecordsByTabID[tabID], record.origin == .saved,
+              case let .settled(attempt, .missingPayload) = record.phase,
+              attempt.scope == transcriptPresentationScope(for: session),
+              let origin = record.missingOrigin, carrier.activeAgentSessionID == origin.writer.sessionID,
+              unavailableTabRuntimeIsCurrent(session, attempt: attempt, origin: origin, workspace: workspace)
+        else { return nil }
+
+        let hasOtherWindow = WindowStatesManager.shared.allWindows.contains { window in
+            guard window.windowID != windowID,
+                  let other = window.workspaceManager.activeWorkspace,
+                  AgentSavedSessionTargetLoader.sameStorage(other, workspace)
+            else { return false }
+            return window.workspaceManager.modelRoutingTab(workspaceID: workspace.id, tabID: tabID) != nil
+        }
+        guard !hasOtherWindow else { return nil }
+        return .init(carrier: carrier, attempt: attempt, origin: origin, activationGeneration: sessionActivationGeneration)
+    }
+
+    private func unavailableTabRuntimeIsCurrent(
+        _ session: TabSession, attempt: AgentPersistedLoadAttempt, origin: AgentMissingPayloadOrigin,
+        workspace: WorkspaceModel
+    ) -> Bool {
+        let tabID = session.tabID
+        guard sessions[tabID] === session,
+              session.qualifiedRestorationReadiness == .terminal(origin.writer.restoration, .missingPayload),
+              persistedLoadAttemptByTabID[tabID] == attempt,
+              session.sourceItemsRevision == attempt.sourceItemsRevision,
+              case let .unique(writer) = runtimeSessionStore.resolveWriter(
+                  workspaceID: workspace.id, sessionID: origin.writer.sessionID
+              ),
+              writer.scope === runtimeSessionStore, writer.session === session, writer.identity == origin.writer,
+              AgentMissingPayloadOrigin(writer: writer.identity, workspace: workspace) == origin,
+              !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: origin.writer.sessionID),
+              !session.bindingTransitionInProgress, !session.isAwaitingWorkspaceAdoption,
+              !session.blocksOwnedSubagentCleanup, !session.isInstallingHandoffWorktreeBindings,
+              session.mcpControlContext == nil, session.runID == nil,
+              !session.isDirty, session.items.isEmpty, session.transcript.turns.isEmpty,
+              session.draftText.isEmpty, tabDraftText[tabID, default: ""].isEmpty,
+              draftRestorationLedger.tabs[tabID]?.pendingFragments.isEmpty != false,
+              session.pendingFileAttachments.isEmpty, session.pendingTaggedFileAttachments.isEmpty,
+              session.attachmentsPendingProviderConsumptionCleanup.isEmpty, session.attachmentTurnState == .idle,
+              session.saveDebounceTask == nil, session.saveDebounceRequestID == nil,
+              !runtimeSessionStore.saveQueue.hasPendingSave(sessionID: origin.writer.sessionID),
+              session.persistedLoadTask == nil, persistedLoadProducerByTabID[tabID] == nil
+        else { return false }
+        return true
+    }
+
+    func removeUnavailableTab(_ target: AgentUnavailableTabRemovalTarget) async -> PromptViewModel.UnavailableTabRemovalOutcome {
+        let tabID = target.carrier.id
+        let workspaceID = target.origin.writer.workspaceID
+        guard let session = sessions[tabID], let promptManager,
+              let membership = runtimeSessionStore.membership(of: session)?.identity
+        else { return .refused }
+        return await promptManager.removeUnavailableComposeTab(
+            target.carrier, workspaceID: workspaceID,
+            validate: {
+                // Deliver will-change before the final admission check, not after carrier commit.
+                self.objectWillChange.send()
+                return self.captureUnavailableTabRemoval(for: session) == target
+            },
+            detach: {
+                guard self.sessions[tabID] === session else { return true }
+                guard self.runtimeSessionStore.holds(membership, for: session),
+                      session.currentRestorationBindingToken == target.origin.writer.restoration
+                else { return false }
+                let workspace = self.workspaceManager?.composeTabCarrierWorkspace(workspaceID: workspaceID)?.workspace
+                if let workspace {
+                    guard !workspace.composeTabs.contains(where: { $0.id == tabID }),
+                          !workspace.stashedTabs.contains(where: { $0.tab.id == tabID })
+                    else { return false }
+                }
+                // The carrier is gone. Finish detaching this object rather than leaving it
+                // behind an absent tab if a publication observer changed its local state.
+                let previous = self.runtimeSessionStore.sessions
+                var remaining = previous
+                remaining.removeValue(forKey: tabID)
+                self.transcriptPresentationRecordsByTabID.removeValue(forKey: tabID)
+                self.persistedLoadAttemptByTabID.removeValue(forKey: tabID)
+                self.persistedLoadProducerByTabID.removeValue(forKey: tabID)
+                self.replacePresentedSessions(remaining, previous: previous, keepsOversight: true)
+                // Presentation can synchronously reacquire this object under a fresh membership.
+                guard self.sessions[tabID] !== session else { return false }
+                self.cancelPersistedLoad(for: session)
+                if self.sessions[tabID] !== session {
+                    session.cancelEphemeralRuntimeState()
+                }
+                if self.sessions[tabID] == nil {
+                    self.removePendingUIRefresh(for: tabID)
+                    self.tabDraftText.removeValue(forKey: tabID)
+                    self.draftRestorationLedger.remove(tabID: tabID)
+                }
+                return self.sessions[tabID] !== session
+            }
+        )
     }
 
     /// Retry restoration of the same identity. An absent payload is never a new-session claim.
