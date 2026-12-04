@@ -83,18 +83,22 @@ public struct MCPBootstrapResponse: Codable, Sendable {
 
     /// Error code for programmatic handling
     public let errorCode: String?
+    public let agentsMapDirectSendVersion: Int?
 
-    public init(type: String, reason: String? = nil, errorCode: String? = nil) {
+    public init(
+        type: String, reason: String? = nil, errorCode: String? = nil, agentsMapDirectSendVersion: Int? = nil
+    ) {
         self.type = type
         self.reason = reason
         self.errorCode = errorCode
+        self.agentsMapDirectSendVersion = agentsMapDirectSendVersion
     }
 
     // MARK: Factory Methods
 
     /// Creates an accepted response.
-    public static func accepted() -> MCPBootstrapResponse {
-        MCPBootstrapResponse(type: "accepted", reason: nil, errorCode: nil)
+    public static func accepted(agentsMapDirectSendVersion: Int? = nil) -> MCPBootstrapResponse {
+        MCPBootstrapResponse(type: "accepted", agentsMapDirectSendVersion: agentsMapDirectSendVersion)
     }
 
     /// Creates a rejected response with reason.

@@ -4,6 +4,19 @@ import Foundation
 /// a workspace, or authorize a send; native owners retain their own Stop/attempt/controller fences.
 @MainActor
 struct AgentProviderLaunchInput {
+    @MainActor
+    final class DispatchFence: Equatable {
+        let isCurrent: @MainActor () -> Bool
+
+        init(_ isCurrent: @escaping @MainActor () -> Bool) {
+            self.isCurrent = isCurrent
+        }
+
+        nonisolated static func == (lhs: DispatchFence, rhs: DispatchFence) -> Bool {
+            lhs === rhs
+        }
+    }
+
     let origin: AgentSessionRuntimeStore.Command
     private let stopFence: AgentRunStartStopFence
     private let codex: Result<CodexRuntimeWorkspacePaths, Error>
@@ -12,6 +25,8 @@ struct AgentProviderLaunchInput {
     private let bindings: [AgentSessionWorktreeBinding]
     private let resourcesAreCurrent: @MainActor () -> Bool
     private let validateResources: (@MainActor () async -> Bool)?
+    private(set) var dispatchObservation: AgentRunDispatchObservation?
+    private(set) var dispatchFence: DispatchFence?
     private var inputSources: [AgentSessionProviderInputRuntime.WorkspaceSource] = []
 
     init(
@@ -39,7 +54,7 @@ struct AgentProviderLaunchInput {
     func isCurrent(for session: AgentTabSession) -> Bool {
         origin.writer.session === session && !Task.isCancelled && stopFence.permitsStart(of: session)
             && (try? origin.requireCurrent()) != nil && resourcesAreCurrent()
-            && inputSources.allSatisfy { $0.isCurrent() }
+            && dispatchFence?.isCurrent() != false && inputSources.allSatisfy { $0.isCurrent() }
     }
 
     func validate(for session: AgentTabSession) async -> Bool {
@@ -55,6 +70,13 @@ struct AgentProviderLaunchInput {
     func retainingInputSources(_ sources: [AgentSessionProviderInputRuntime.WorkspaceSource]) -> Self {
         var captured = self
         captured.inputSources += sources
+        return captured
+    }
+
+    func retainingDispatchAuthority(_ fence: DispatchFence?, observation: AgentRunDispatchObservation?) -> Self {
+        var captured = self
+        captured.dispatchFence = fence
+        captured.dispatchObservation = observation
         return captured
     }
 

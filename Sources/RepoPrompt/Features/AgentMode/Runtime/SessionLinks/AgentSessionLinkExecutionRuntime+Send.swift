@@ -610,6 +610,8 @@ extension AgentSessionLinkExecutionRuntime {
         delegationDecisionBatch: AgentDelegationDecisionBatch? = nil,
         stopFence: AgentRunStartStopFence,
         providerSwitchPreparation: ProviderSwitchSendPreparation? = nil,
+        prePersistIsCurrent: (@MainActor () -> Bool)? = nil,
+        noteAppended: (@MainActor (UUID) -> Void)? = nil,
         dispatchIsCurrent: @MainActor () -> Bool
     ) async -> AgentSessionLinkSendTransactionOutcome {
         guard let owner = scope, !owner.hasReleasedWriterClaims, !owner.isRetiring else {
@@ -655,7 +657,7 @@ extension AgentSessionLinkExecutionRuntime {
             releaseComposerSubmitClaim(claim)
             return .blocked(.providerHandoverNeedsReview)
         }
-        guard command.isCurrent else {
+        guard command.isCurrent, prePersistIsCurrent?() != false else {
             releaseComposerSubmitClaim(claim)
             return .blocked(.endpointPostSession)
         }
@@ -675,6 +677,7 @@ extension AgentSessionLinkExecutionRuntime {
         let anchorRollback = owner.turnTiming.recordAgentTurnUserAnchor(for: liveSession, userItem: userItem)
         switchPreparation = switchPreparation?.accepting(userItem.id, session: liveSession)
         liveSession.appendItem(userItem)
+        noteAppended?(userItem.id)
         updateBindingsFromSession(liveSession)
         requestUIRefresh(tabID: tabID, urgent: true)
 
@@ -708,6 +711,7 @@ extension AgentSessionLinkExecutionRuntime {
             session: liveSession, tabID: tabID, claim: claim, savedItemID: userItem.id,
             acceptedAt: Date(), providerMessage: providerMessage, stopFence: stopFence,
             providerSwitchPreparation: switchPreparation,
+            externalInputFence: prePersistIsCurrent.map { AgentProviderLaunchInput.DispatchFence($0) },
             dispatchIsCurrent: dispatchIsCurrent
         )
     }
@@ -717,6 +721,7 @@ extension AgentSessionLinkExecutionRuntime {
         savedItemID: UUID, acceptedAt: Date, providerMessage: String,
         stopFence: AgentRunStartStopFence,
         providerSwitchPreparation: ProviderSwitchSendPreparation? = nil,
+        externalInputFence: AgentProviderLaunchInput.DispatchFence? = nil,
         dispatchIsCurrent: @MainActor () -> Bool
     ) async -> AgentSessionLinkSendTransactionOutcome {
         let persistedOnly = AgentSessionLinkSendDelivery(
@@ -794,11 +799,14 @@ extension AgentSessionLinkExecutionRuntime {
         // The run service's `nil` return is "not a Codex native send", not "started", so the
         // recorder is what distinguishes a Claude/ACP/headless pre-start failure from success.
         let startRecorder = AgentRunStartOutcomeRecorder()
-        _ = await startAgentRun(
+        let dispatchObservation = externalInputFence != nil && liveSession.selectedAgent != .codexExec
+            ? AgentRunDispatchObservation() : nil
+        startRecorder.dispatchObservation = dispatchObservation
+        let nativeOutcome = await startAgentRun(
             command: command,
             initialMessage: dispatchedProviderMessage,
             directStartOptions: AgentDirectRunStartOptions(
-                ignoresPendingHandoff: true, stopFence: stopFence
+                ignoresPendingHandoff: true, stopFence: stopFence, externalInputFence: externalInputFence
             ),
             startOutcome: startRecorder,
             providerSwitchPreparation: providerSwitchPreparation
@@ -813,12 +821,28 @@ extension AgentSessionLinkExecutionRuntime {
             scheduleSave(for: tabID)
         }
 
+        let physicalDispatch: AgentRunDispatchObservation.Outcome?
+        if externalInputFence == nil {
+            physicalDispatch = nil
+        } else if let nativeOutcome {
+            physicalDispatch = switch nativeOutcome {
+            case .sent: .dispatched
+            case .queuedFallback: .queued
+            case .preDispatchRejected: .notAttempted
+            case .failed, .stale, .cancelled: .unconfirmed
+            }
+        } else if startRecorder.outcome.didStart, let dispatchObservation {
+            physicalDispatch = await dispatchObservation.outcome()
+        } else {
+            physicalDispatch = .notAttempted
+        }
         let resultingRunState = sessions[tabID]?.runState ?? liveSession.runState
         return .delivered(AgentSessionLinkSendDelivery(
             targetItemID: savedItemID,
             acceptedAt: acceptedAt,
             deliveryState: startRecorder.outcome.didStart ? .runStarted : .runStartFailed,
-            resultingRunState: resultingRunState.rawValue
+            resultingRunState: resultingRunState.rawValue,
+            physicalDispatch: physicalDispatch
         ))
     }
 

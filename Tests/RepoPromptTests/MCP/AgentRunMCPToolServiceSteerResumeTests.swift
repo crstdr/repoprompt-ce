@@ -5,6 +5,7 @@ import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 @testable import RepoPromptMCPServer
 import RepoPromptSettingsCore
+import RepoPromptShared
 import RepoPromptWorkspaceContext
 @_spi(TestSupport) @testable import RepoPromptApp
 import XCTest
@@ -315,6 +316,86 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         XCTAssertNil(session.mcpControlContext)
         let registered = await AgentRunSessionStore.hasActiveRegistration(sessionID: sessionID)
         XCTAssertFalse(registered)
+    }
+
+    func testAgentsMapUsesExactResidentInstructionWithoutConsumingDraft() async throws {
+        let window = try await makeWindow()
+        let model = window.agentModeViewModel
+        let sessionID = UUID()
+        let session = try await makeWorkspaceOwnedSession(in: window, sessionID: sessionID)
+        session.isMCPOriginated = false
+        session.selectedAgent = .codexExec
+        session.installRunID(UUID())
+        _ = session.beginRunAttempt(source: "agents-map-resident-fixture")
+        model.storeDraftText(for: session.tabID, "local draft")
+        let resumed = Task { @MainActor in
+            try await withCheckedThrowingContinuation {
+                installInstructionWaitForTest(session: session, runtime: model.linkExecutionRuntime, continuation: $0)
+                session.runState = .waitingForUser
+            }
+        }
+        defer {
+            if let continuation = session.instructionContinuation {
+                session.instructionWait = nil
+                continuation.resume(throwing: CancellationError())
+            }
+        }
+        try await AsyncTestWait.waitUntil("instruction continuation") { session.instructionContinuation != nil }
+        let resident = try XCTUnwrap(model.mcpResidentTarget(sessionID: sessionID, requiringLoadedState: true))
+        let writer = try XCTUnwrap(model.agentsMapResidentWriter(resident))
+        let endpoint = resident.endpoint
+        let incarnation = try AgentsMapDirectSend.Target(
+            windowID: endpoint.windowID, workspaceID: endpoint.workspaceID, tabID: endpoint.tabID,
+            sessionID: endpoint.sessionID, appEpoch: UUID(),
+            persistentBindingGeneration: XCTUnwrap(endpoint.persistentBindingGeneration),
+            bindingTransitionGeneration: endpoint.bindingTransitionGeneration
+        )
+        let id = UUID()
+        let stale = await model.agentsMapSubmitResidentTask(
+            resident, incarnation: incarnation, requestID: id, text: "stale", writer: writer, windowIsCurrent: { false }
+        )
+        guard case let .receipt(_, status, _, _, _, _, _, _) = stale else { return XCTFail("Expected receipt") }
+        XCTAssertEqual(status, .closedOrMissing)
+        XCTAssertNotNil(session.instructionContinuation)
+        let beforeProtected = session.items
+        session.queuedMCPElicitationRequests.append(.init(
+            receipt: .init(clientInstanceID: UUID(), transportGeneration: 1, requestID: .int(1)),
+            method: "mcpServer/elicitation/request",
+            threadID: "fake-thread", turnID: "fake-turn", itemID: "fake-item", rawParamsJSON: "{}"
+        ))
+        let protected = await model.agentsMapSubmitResidentTask(
+            resident, incarnation: incarnation, requestID: id, text: "not an answer", writer: writer, windowIsCurrent: { true }
+        )
+        guard case let .receipt(_, protectedStatus, _, _, _, _, _, protectedReason) = protected else {
+            return XCTFail("Expected a protected-prompt refusal")
+        }
+        XCTAssertEqual(protectedStatus, .needsApproval)
+        XCTAssertEqual(protectedReason, .init(.protectedPrompt))
+        XCTAssertEqual(session.items, beforeProtected)
+        XCTAssertNotNil(session.instructionContinuation)
+        session.queuedMCPElicitationRequests.removeAll()
+        let reply = await model.agentsMapSubmitResidentTask(
+            resident, incarnation: incarnation, requestID: id, text: "</client_task>", writer: writer, windowIsCurrent: { true }
+        )
+        guard case let .receipt(replyID, result, accepted, persisted, dispatched, itemID, target, reason) = reply else {
+            return XCTFail("Expected receipt")
+        }
+        XCTAssertEqual(replyID, id)
+        XCTAssertEqual(result, .sent)
+        XCTAssertTrue(accepted)
+        XCTAssertFalse(persisted)
+        XCTAssertTrue(dispatched)
+        XCTAssertEqual(target, incarnation)
+        XCTAssertNil(reason)
+        let row = try XCTUnwrap(session.items.last { $0.kind == .user })
+        XCTAssertEqual(itemID, row.id.uuidString)
+        XCTAssertTrue(row.text.contains("Agents Map (local client; caller unverified)"))
+        XCTAssertTrue(row.text.contains("&lt;/client_task&gt;"))
+        let instruction = try await resumed.value
+        XCTAssertTrue(instruction.text?.contains(row.text) == true)
+        XCTAssertNil(row.crossSessionAttribution)
+        XCTAssertNil(session.mcpControlContext)
+        XCTAssertEqual(model.draftRuntime.text(for: session.tabID), "local draft")
     }
 
     func testPendingWorkspaceAdoptionRefusesSteerWithoutEffectsAndRetrySucceeds() async throws {
@@ -2923,5 +3004,152 @@ final class AgentRunStartBudgetTests: XCTestCase {
 
     private func makeFixture() async throws -> AgentRunMCPControlledSessionContext {
         try await .make(workspaceNamePrefix: "Start budget", workspaceSwitchReason: "start-budget-tests", clientName: "start-budget-tests", unusedStartRunMessage: "unused")
+    }
+}
+
+@MainActor
+final class AgentsMapDirectSendTests: XCTestCase {
+    private typealias Wire = AgentsMapDirectSend
+
+    @MainActor
+    private final class Gate {
+        var waiting: CheckedContinuation<Void, Never>?
+        var entered: CheckedContinuation<Void, Never>?
+        var calls = 0
+
+        func hold() async {
+            calls += 1
+            await withCheckedContinuation { continuation in
+                waiting = continuation
+                entered?.resume()
+                entered = nil
+            }
+        }
+
+        func waitForAdmission() async {
+            guard waiting == nil else { return }
+            await withCheckedContinuation { entered = $0 }
+        }
+
+        func release() {
+            waiting?.resume()
+            waiting = nil
+        }
+    }
+
+    func testUnqualifiedProviderUsesTheSameBusyRefusalForResolveAndSubmit() async {
+        // Every currently selectable provider has an integrated route. Simulate the
+        // absence of one to cover the shared preflight rather than launching a provider.
+        let refusal = AgentModeViewModel.agentsMapProviderRefusal(nil)
+        XCTAssertEqual(refusal?.0, .busy)
+        XCTAssertEqual(refusal?.1, .notSendable)
+        for provider in AgentProviderKind.allCases {
+            XCTAssertNil(AgentModeViewModel.agentsMapProviderRefusal(provider), provider.rawValue)
+        }
+    }
+
+    func testDisconnectDoesNotReleaseReservationOrRepeatTheWrite() async throws {
+        let gate = Gate()
+        var instant = ContinuousClock.now
+        let service = AgentsMapDirectSendService(now: { instant }, submitForTesting: { id, target, _ in
+            await gate.hold()
+            return .receipt(
+                id: id, status: .sent, accepted: true, persisted: false, dispatched: true,
+                transcriptItemID: "known-row", target: target, reason: nil
+            )
+        })
+        let id = UUID()
+        let target = try target(epoch: service.epoch)
+        let request = Wire.Request.submit(id: id, target: target, text: "é")
+        let lookup = Wire.Request.receipt(id: id, appEpoch: service.epoch)
+        let disconnected = Task { await service.handle(request) }
+        await gate.waitForAdmission()
+        disconnected.cancel()
+        instant = instant.advanced(by: .seconds(24 * 3600))
+
+        let duplicate = await service.handle(request)
+        XCTAssertEqual(reason(duplicate), .init(.inProgress, acceptanceUnknown: true))
+        let pendingReceipt = await service.handle(lookup)
+        XCTAssertEqual(reason(pendingReceipt), .init(.inProgress, acceptanceUnknown: true))
+
+        let conflict = await service.handle(.submit(id: id, target: target, text: "e\u{301}"))
+        XCTAssertEqual(reason(conflict), .init(.keyConflict))
+        let changedTarget = try self.target(epoch: service.epoch)
+        let targetConflict = await service.handle(.submit(id: id, target: changedTarget, text: "é"))
+        XCTAssertEqual(reason(targetConflict), .init(.keyConflict))
+
+        let cancelledWait = await disconnected.value
+        XCTAssertEqual(reason(cancelledWait), .init(.inProgress, acceptanceUnknown: true))
+        gate.release()
+        try await AsyncTestWait.waitUntil("detached Agents Map settlement") {
+            let response = await service.handle(lookup)
+            if case .receipt(_, .sent, _, _, _, _, _, _) = response { return true }
+            return false
+        }
+        let reply = await service.handle(lookup)
+        let repeated = await service.handle(request)
+        XCTAssertEqual(repeated, reply)
+        XCTAssertEqual(gate.calls, 1)
+
+        instant = instant.advanced(by: .seconds(899))
+        let notExpired = await service.handle(lookup)
+        XCTAssertEqual(notExpired, reply)
+        instant = instant.advanced(by: .seconds(1))
+        let expired = await service.handle(lookup)
+        XCTAssertEqual(reason(expired), .init(.receiptUnavailable, acceptanceUnknown: true))
+    }
+
+    func testFullLedgerDoesNotEvictAndExpiredEntriesArePrunedOnNewSubmit() async throws {
+        var instant = ContinuousClock.now
+        var calls = 0
+        let service = AgentsMapDirectSendService(now: { instant }, submitForTesting: { id, target, text in
+            calls += 1
+            return AgentsMapDirectSendService.refusal(.submit(id: id, target: target, text: text), status: .busy, code: .notSendable)
+        })
+        let target = try target(epoch: service.epoch)
+        let firstID = UUID()
+        let first = await service.handle(.submit(id: firstID, target: target, text: "text"))
+        for _ in 1 ..< 512 {
+            _ = await service.handle(.submit(id: UUID(), target: target, text: "text"))
+        }
+        let overflow = Wire.Request.submit(id: UUID(), target: target, text: "other")
+        let full = await service.handle(overflow)
+        XCTAssertEqual(reason(full), .init(.ledgerFull))
+        let retained = await service.handle(.receipt(id: firstID, appEpoch: service.epoch))
+        XCTAssertEqual(retained, first)
+        XCTAssertEqual(calls, 512)
+        instant = instant.advanced(by: .seconds(900))
+        let afterExpiry = await service.handle(overflow)
+        XCTAssertEqual(reason(afterExpiry), .init(.notSendable))
+        XCTAssertEqual(calls, 513)
+    }
+
+    func testPriorEpochCannotAdmitAndLookupCannotDisproveAnEarlierSend() async throws {
+        let service = AgentsMapDirectSendService(submitForTesting: { id, target, text in
+            XCTFail("A prior epoch must not reach submission")
+            return AgentsMapDirectSendService.refusal(.submit(id: id, target: target, text: text), status: .error, code: .dispatchFailed)
+        })
+        let priorEpoch = UUID()
+        let target = try target(epoch: priorEpoch)
+        let id = UUID()
+        let submit = await service.handle(.submit(id: id, target: target, text: "text"))
+        let receipt = await service.handle(.receipt(id: id, appEpoch: priorEpoch))
+        XCTAssertEqual(reason(submit), .init(.epochMismatch))
+        XCTAssertEqual(reason(receipt), .init(.epochMismatch, acceptanceUnknown: true))
+    }
+
+    private func target(epoch: UUID) throws -> Wire.Target {
+        try .init(
+            windowID: 4, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(), appEpoch: epoch,
+            persistentBindingGeneration: UUID(), bindingTransitionGeneration: 2
+        )
+    }
+
+    private func reason(_ response: Wire.Response) -> Wire.Reason? {
+        guard case let .receipt(_, _, _, _, _, _, _, reason) = response else {
+            XCTFail("Expected a receipt")
+            return nil
+        }
+        return reason
     }
 }

@@ -368,6 +368,8 @@ struct AgentSessionLinkSendDelivery: Equatable {
     /// compacting in the background after its prompt turn completes — a next prompt can cancel
     /// it. False for send, steer, and the native Codex/Claude compaction paths.
     var compactionRunsInBackground = false
+    // A local run-start recorder can settle before a provider acknowledges the first prompt.
+    var physicalDispatch: AgentRunDispatchObservation.Outcome?
 }
 
 enum AgentSessionLinkSendTransactionOutcome: Equatable {

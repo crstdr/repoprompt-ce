@@ -549,6 +549,7 @@ final class ACPIntegratedAgentModeRunner {
         operation: @escaping @MainActor (ACPIntegratedAgentModeRunner, AgentTabSession) async -> Void
     ) -> Task<Void, Never> {
         Task { [weak self, weak session] in
+            defer { providerLaunchInput?.dispatchObservation?.finish() }
             guard let session else { return }
             defer {
                 if receipt.disposition(for: session) != .claimLost {
@@ -1621,7 +1622,9 @@ final class ACPIntegratedAgentModeRunner {
             let maximumTextBytes = runRequest.agentKind == .antigravity && carriesSwitchHandover
                 ? AgentProviderHandover.antigravityMaximumPromptBytes : nil
             phase = .providerDispatch
+            providerLaunchInput?.dispatchObservation?.beginAttempt()
             try await controller.prompt(oracle?.decorating(outbound) ?? outbound, request: runRequest, maximumTextBytes: maximumTextBytes)
+            providerLaunchInput?.dispatchObservation?.confirmDispatch()
             session.oracleBackgroundAwareness.accept(oracle)
             // A non-throwing `controller.prompt` return is ACP's acceptance signal.
             session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)

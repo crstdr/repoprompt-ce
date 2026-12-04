@@ -7,9 +7,16 @@ extension AgentSessionProviderInputRuntime {
     final class Admission: Equatable {
         let isCurrent: @MainActor () -> Bool
         let ownsCleanup: @MainActor () -> Bool
-        init(isCurrent: @escaping @MainActor () -> Bool, ownsCleanup: @escaping @MainActor () -> Bool) {
+        let externalInputFence: AgentProviderLaunchInput.DispatchFence?
+
+        init(
+            isCurrent: @escaping @MainActor () -> Bool,
+            ownsCleanup: @escaping @MainActor () -> Bool,
+            externalInputFence: AgentProviderLaunchInput.DispatchFence? = nil
+        ) {
             self.isCurrent = isCurrent
             self.ownsCleanup = ownsCleanup
+            self.externalInputFence = externalInputFence
         }
 
         nonisolated static func == (lhs: Admission, rhs: Admission) -> Bool {

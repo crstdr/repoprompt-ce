@@ -129,6 +129,7 @@ struct AgentDirectRunStartOptions: Equatable {
 
     /// Captured at producer scheduling time so a prior Stop cannot bless deferred work.
     var stopFence: AgentRunStartStopFence?
+    var externalInputFence: AgentProviderLaunchInput.DispatchFence?
     /// Positive, exact retained-row candidate; absent for every non-composer producer.
     var localComposerCandidate: UUID?
     /// Exact row appended by this submission, never inferred from transcript history.
@@ -193,6 +194,40 @@ struct AgentDirectRunStartOptions: Equatable {
 
 // MARK: - Start outcome
 
+/// An idle external submission observes the existing provider admission boundary, not
+/// the earlier transfer of a task to the session. Every provider-owned producer settles it.
+@MainActor
+final class AgentRunDispatchObservation {
+    enum Outcome: Equatable {
+        case dispatched, queued, notAttempted, unconfirmed
+    }
+
+    private let sink = AgentSessionLinkManagedSteerSink()
+    private var attempted = false
+
+    func beginAttempt() { attempted = true }
+
+    func confirmDispatch() {
+        sink.resolve(.delivered(.runStarted))
+    }
+
+    func finish() {
+        if attempted {
+            sink.resolve(.unconfirmed(message: "Initial provider dispatch was not confirmed."))
+        } else {
+            sink.resolve(.notAccepted(message: "Initial provider dispatch was not attempted."))
+        }
+    }
+
+    func outcome() async -> Outcome {
+        switch await sink.awaitOutcome(timeoutSeconds: nil) {
+        case .delivered: .dispatched
+        case .unconfirmed: .unconfirmed
+        case .notAccepted: .notAttempted
+        }
+    }
+}
+
 /// Provider-neutral record of whether a run reached its provider pipeline.
 ///
 /// `AgentModeRunComposition.startRun` returns `CodexAgentModeCoordinator.NativeSendOutcome?`, where
@@ -221,6 +256,8 @@ final class AgentRunStartOutcomeRecorder {
     /// evidence of a successful compact, and another run's task must never resume the parked wake.
     var claudeWakeCompactionTask: Task<Void, Never>?
     var claudeWakeCompactionVerified = false
+
+    var dispatchObservation: AgentRunDispatchObservation?
 
     private(set) var hasRecordedOutcome = false
     private(set) var outcome: Outcome = .startFailed(message: nil) {

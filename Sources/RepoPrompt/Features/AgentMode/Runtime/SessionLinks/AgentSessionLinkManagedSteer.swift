@@ -65,16 +65,18 @@ final class AgentSessionLinkManagedSteerSink {
         pending?.resume(returning: value)
     }
 
-    func awaitOutcome(timeoutSeconds: TimeInterval) async -> AgentSessionLinkManagedSteerOutcome {
+    func awaitOutcome(timeoutSeconds: TimeInterval?) async -> AgentSessionLinkManagedSteerOutcome {
         if let outcome { return outcome }
-        let timeout = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(max(0.1, timeoutSeconds) * 1_000_000_000))
-            guard !Task.isCancelled else { return }
-            self?.resolve(.unconfirmed(
-                message: "RepoPrompt did not observe the provider accept the steer in time."
-            ))
+        let timeout = timeoutSeconds.map { seconds in
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(max(0.1, seconds) * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                self?.resolve(.unconfirmed(
+                    message: "RepoPrompt did not observe the provider accept the steer in time."
+                ))
+            }
         }
-        defer { timeout.cancel() }
+        defer { timeout?.cancel() }
         return await withCheckedContinuation { continuation in
             if let outcome {
                 continuation.resume(returning: outcome)
