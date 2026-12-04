@@ -253,9 +253,9 @@ import XCTest
             let manager = makeManager(windowID: -814)
             await manager.awaitInitialized()
             let created = manager.createWorkspace(name: "Created in this window", repoPaths: [])
-            await manager.finishWorkspaceCreation(workspaceIDs: [created.id])
             let document = try XCTUnwrap(created.relocatableDocumentURL)
             XCTAssertTrue(FileManager.default.fileExists(atPath: document.path))
+            await manager.finishWorkspaceCreation(workspaceIDs: [created.id])
             try await manager.updateGlobalStoragePath(storageRoot.appendingPathComponent("newly-created-moved", isDirectory: true))
             do {
                 _ = try await ChatDataService().saveChatSession(ChatSession(name: "Captured at creation"), for: created)
@@ -308,6 +308,59 @@ import XCTest
                 XCTFail("A stale agent save must not recreate the old workspace directory")
             } catch let error as CocoaError {
                 XCTAssertEqual(error.code, .fileNoSuchFile)
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: oldDocument.deletingLastPathComponent().path))
+        }
+
+        func testStorageMoveDrainsAdmittedDocumentWrite() async throws {
+            let workspace = WorkspaceModel(name: "Workspace with a queued edit", repoPaths: [])
+            try writeWorkspace(workspace)
+            try writeLegacyIndex([workspace])
+            let manager = makeManager(windowID: -815)
+            await manager.awaitInitialized()
+            var edited = try XCTUnwrap(manager.workspace(withID: workspace.id))
+            let document = try XCTUnwrap(edited.registeredDocumentURL)
+            edited.currentPromptText = "Edit admitted before relocation"
+            let writer = manager.workspaceDiskWriter
+            let gate = TestReleaseFence(name: "queued document edit")
+            defer { gate.release() }
+            await writer.setAtomicWriteGateForTesting { await gate.enterAndWait() }
+            try await writer.enqueue(data: JSONEncoder().encode(edited), url: document)
+            let entered = await gate.waitUntilEntered()
+            await writer.setAtomicWriteGateForTesting(nil)
+            guard entered else { return }
+
+            var finished = false
+            let move = Task { @MainActor in
+                defer { finished = true }
+                try await manager.updateGlobalStoragePath(storageRoot.appendingPathComponent("move-after-edit", isDirectory: true))
+            }
+            try await AsyncTestWait.waitUntil("relocation drains the admitted document write") {
+                if finished {
+                    return true
+                }
+                return await writer.hasFlushWaiterForTesting(at: document)
+            }
+            XCTAssertFalse(finished)
+            gate.release()
+            try await move.value
+
+            let moved = try XCTUnwrap(manager.workspace(withID: workspace.id)?.registeredDocumentURL)
+            let saved = try JSONDecoder().decode(WorkspaceModel.self, from: Data(contentsOf: moved))
+            XCTAssertEqual(saved.currentPromptText, edited.currentPromptText)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: document.deletingLastPathComponent().path))
+        }
+
+        func testStaleLegacyManagerCannotLoadMovedGitDataRoot() async throws {
+            let fixture = try await moveWorkspaceWithStaleSecondManager()
+            let oldDocument = try XCTUnwrap(fixture.staleWorkspace.registeredDocumentURL)
+            do {
+                _ = try await WorkspaceFilesViewModel().ensureGitDataRootLoaded(
+                    workspace: fixture.staleWorkspace, workspaceManager: fixture.staleManager
+                )
+                XCTFail("A stale Git root lookup must not recreate the old workspace directory")
+            } catch let error as WorkspaceFilesViewModel.GitDataRootLoadError {
+                XCTAssertEqual(error, .workspaceStorageUnavailable)
             }
             XCTAssertFalse(FileManager.default.fileExists(atPath: oldDocument.deletingLastPathComponent().path))
         }

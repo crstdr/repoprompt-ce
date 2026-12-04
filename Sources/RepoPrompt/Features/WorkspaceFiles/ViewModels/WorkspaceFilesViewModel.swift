@@ -3447,13 +3447,15 @@ class WorkspaceFilesViewModel: ObservableObject {
             throw GitDataRootLoadError.systemWorkspace(workspaceID: workspace.id)
         }
 
-        guard let gitDataURL = workspaceManager.gitDataDirectory(for: workspace),
+        guard let current = workspaceManager.workspace(withID: workspace.id),
+              let gitDataURL = workspaceManager.gitDataDirectory(for: current),
+              current.relocatableDocumentURL.map(WorkspaceManagerViewModel.workspaceDocumentExists(at:)) ?? true,
               expectedWorkspaceDirectory.map({ $0.standardizedFileURL.path == gitDataURL.deletingLastPathComponent().standardizedFileURL.path }) ?? true
         else { throw GitDataRootLoadError.workspaceStorageUnavailable }
         if !isFolderAlreadyLoaded(gitDataURL) {
             try await loadSupplementalRoot(
                 at: gitDataURL,
-                for: workspace,
+                for: current,
                 refreshRootFolderStateAfterLoad: refreshRootFolderStateAfterLoad
             )
         }
@@ -3464,7 +3466,10 @@ class WorkspaceFilesViewModel: ObservableObject {
         ) else {
             throw GitDataRootLoadError.exactRootUnavailable(path: gitDataURL.path)
         }
-        guard workspaceManager.gitDataDirectory(for: workspace) == gitDataURL else {
+        guard let latest = workspaceManager.workspace(withID: workspace.id),
+              workspaceManager.gitDataDirectory(for: latest) == gitDataURL,
+              latest.relocatableDocumentURL.map(WorkspaceManagerViewModel.workspaceDocumentExists(at:)) ?? true
+        else {
             throw GitDataRootLoadError.workspaceStorageUnavailable
         }
         return exactRoot

@@ -5941,6 +5941,13 @@ class WorkspaceManagerViewModel: ObservableObject {
         newWorkspace.isEphemeral = ephemeral
         if !ephemeral, domainWorkspaceAuthorityClient == nil {
             newWorkspace = newWorkspace.withRegisteredDocumentURL(workspaceFileURL(for: newWorkspace), legacy: true)
+            do {
+                try requireLegacyDocumentWriteAdmission()
+                _ = try ensureWorkspaceDirectoryExists(for: newWorkspace)
+                _ = try saveWorkspaceToFile(newWorkspace, source: .createWorkspace)
+            } catch {
+                Self.logger.error("Legacy workspace creation failed: \(error.localizedDescription, privacy: .public)")
+            }
         }
 
         if !ephemeral, domainWorkspaceAuthorityClient != nil {
@@ -6004,29 +6011,14 @@ class WorkspaceManagerViewModel: ObservableObject {
         if !ephemeral, domainWorkspaceAuthorityClient == nil {
             workspaceCreationTasksByID[newWorkspace.id] = Task {
                 defer { workspaceCreationTasksByID.removeValue(forKey: newWorkspace.id) }
-                do {
-                    _ = try ensureWorkspaceDirectoryExists(for: newWorkspace)
-                    // Persist this new workspace file and flush before proceeding
-                    let finalURL = try await saveWorkspaceToFileAsync(newWorkspace, preserveDiskRepoPathsIfUnchangedSinceBaseline: false, source: .createWorkspace)
-                    await self.workspaceDiskWriter.flush(url: finalURL)
-                    await MainActor.run { self.recordRepoPathBaseline(for: newWorkspace) }
-
-                    await rebuildAndSaveIndexAsync()
-                    await self.workspaceDiskWriter.flush(url: workspaceIndexFileURL)
-
-                    // Notify other windows after disk commits
-                    await MainActor.run {
-                        NotificationCenter.default.post(
-                            name: .workspaceListDidChange,
-                            object: nil,
-                            userInfo: ["managerID": instanceID]
-                        )
-                    }
-                } catch {
-                    Self.logger.error(
-                        "Legacy workspace creation failed: \(error.localizedDescription, privacy: .public)"
-                    )
-                }
+                guard let document = newWorkspace.relocatableDocumentURL, Self.workspaceDocumentExists(at: document) else { return }
+                await rebuildAndSaveIndexAsync()
+                await workspaceDiskWriter.flush(url: workspaceIndexFileURL)
+                NotificationCenter.default.post(
+                    name: .workspaceListDidChange,
+                    object: nil,
+                    userInfo: ["managerID": instanceID]
+                )
             }
         } else if ephemeral {
             // For ephemeral workspaces, notify immediately since there's no disk write
@@ -17208,7 +17200,12 @@ class WorkspaceManagerViewModel: ObservableObject {
                 let fm = FileManager.default
 
                 if let registeredDocument = current.registeredDocumentURL {
-                    guard Self.workspaceDocumentExists(at: registeredDocument) else { throw CocoaError(.fileNoSuchFile) }
+                    try WorkspaceUnreadableDocumentBackup.withDocumentLock(at: registeredDocument) {
+                        guard Self.workspaceDocumentExists(at: registeredDocument) else { throw CocoaError(.fileNoSuchFile) }
+                        if !fm.fileExists(atPath: chatsDir.path) {
+                            try fm.createDirectory(at: chatsDir, withIntermediateDirectories: false)
+                        }
+                    }
                 } else {
                     try fm.createDirectory(at: chatsDir, withIntermediateDirectories: true)
                 }
@@ -17249,6 +17246,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             }
             guard let latestIndex = workspaceIndex(for: workspaceID),
                   !workspaces[latestIndex].isEphemeral,
+                  !Self.globalStorageRelocationInProgress,
                   workspaceFileURL(for: workspaces[latestIndex]) == fileURL
             else {
                 return .failure(WorkspacePersistenceFailure(category: .workspaceChanged))
@@ -18288,6 +18286,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             throw WorkspaceDirectWriteError.domainAuthorityRequired
         }
 
+        try requireLegacyDocumentWriteAdmission()
         // Encode JSON only after the authority check so a denied writer has no side effects.
         let encoded = try JSONEncoder().encode(workspace)
         try prepareLegacyWorkspaceSaveDirectory(for: workspace, at: finalURL, baseRoot: baseRoot)
@@ -18339,6 +18338,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                 userInfo: [NSLocalizedDescriptionKey: "Synchronous workspace writes are disabled for runtime-owned managers"]
             )
         }
+        try requireLegacyDocumentWriteAdmission()
         // Encode JSON and prepare file path
         let encoded = try JSONEncoder().encode(workspace)
         try prepareLegacyWorkspaceSaveDirectory(for: workspace, at: finalURL, baseRoot: currentBaseRoot)
@@ -18581,7 +18581,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
     }
 
-    private nonisolated static func workspaceDocumentExists(at document: URL) -> Bool {
+    nonisolated static func workspaceDocumentExists(at document: URL) -> Bool {
         var isDirectory: ObjCBool = false
         return FileManager.default.fileExists(atPath: document.path, isDirectory: &isDirectory) && !isDirectory.boolValue
     }
@@ -18623,6 +18623,14 @@ class WorkspaceManagerViewModel: ObservableObject {
             || (hasAcceptedDomainCatalogForRestoration && domainWorkspaceFileURLsByID.isEmpty && !workspaces.contains(where: { !$0.isEphemeral }))
     }
 
+    private func requireLegacyDocumentWriteAdmission() throws {
+        guard !Self.globalStorageRelocationInProgress else {
+            throw CocoaError(.fileWriteUnknown, userInfo: [
+                NSLocalizedDescriptionKey: "Wait for the workspace storage move to finish before saving."
+            ])
+        }
+    }
+
     private func requireLegacyGlobalStorageRelocation() throws {
         guard supportsGlobalStorageRelocation else {
             throw CocoaError(.featureUnsupported, userInfo: [
@@ -18651,8 +18659,16 @@ class WorkspaceManagerViewModel: ObservableObject {
         let previousRoot = currentBaseRoot.standardizedFileURL
         let destination = (customRoot ?? defaultWorkspaceRoot()).standardizedFileURL
         if domainWorkspaceAuthorityClient == nil, destination.path != previousRoot.path {
-            // This root may have been active earlier; drain older index writes before replacing it.
+            // This root may have been active earlier; drain older index and document writes before moving.
             await workspaceDiskWriter.flush(url: workspaceIndexFileURL(at: destination))
+            for workspace in workspaces where !workspace.isEphemeral && workspace.customStoragePath == nil {
+                let current = workspaceFileURL(for: workspace)
+                let target = destination.appendingPathComponent(directoryName(for: workspace)).appendingPathComponent("workspace.json")
+                await workspaceDiskWriter.flush(url: current)
+                if current.path != target.path {
+                    await workspaceDiskWriter.flush(url: target)
+                }
+            }
         }
         try Task.checkCancellation()
         try requireLegacyGlobalStorageRelocation()
