@@ -342,6 +342,9 @@ import XCTest
                 return await writer.hasFlushWaiterForTesting(at: document)
             }
             XCTAssertFalse(finished)
+            let denied = manager.createWorkspace(name: "Creation during the move", repoPaths: [])
+            XCTAssertNil(denied.registeredDocumentURL)
+            XCTAssertNil(manager.workspace(withID: denied.id), "A denied save must not publish a workspace without a document")
             gate.release()
             try await move.value
 

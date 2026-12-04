@@ -5940,13 +5940,12 @@ class WorkspaceManagerViewModel: ObservableObject {
         // Mark as ephemeral if needed
         newWorkspace.isEphemeral = ephemeral
         if !ephemeral, domainWorkspaceAuthorityClient == nil {
-            newWorkspace = newWorkspace.withRegisteredDocumentURL(workspaceFileURL(for: newWorkspace), legacy: true)
             do {
-                try requireLegacyDocumentWriteAdmission()
-                _ = try ensureWorkspaceDirectoryExists(for: newWorkspace)
-                _ = try saveWorkspaceToFile(newWorkspace, source: .createWorkspace)
+                let document = try saveWorkspaceToFile(newWorkspace, source: .createWorkspace)
+                newWorkspace = newWorkspace.withRegisteredDocumentURL(document, legacy: true)
             } catch {
                 Self.logger.error("Legacy workspace creation failed: \(error.localizedDescription, privacy: .public)")
+                return (newWorkspace, nil)
             }
         }
 
@@ -17199,7 +17198,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                 let chatsDir = workspaceDir.appendingPathComponent("Chats", isDirectory: true)
                 let fm = FileManager.default
 
-                if let registeredDocument = current.registeredDocumentURL {
+                if let registeredDocument = current.relocatableDocumentURL {
                     try WorkspaceUnreadableDocumentBackup.withDocumentLock(at: registeredDocument) {
                         guard Self.workspaceDocumentExists(at: registeredDocument) else { throw CocoaError(.fileNoSuchFile) }
                         if !fm.fileExists(atPath: chatsDir.path) {
