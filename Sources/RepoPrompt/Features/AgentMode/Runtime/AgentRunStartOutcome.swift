@@ -136,8 +136,9 @@ struct AgentDirectRunStartOptions: Equatable {
     var initialUserItemID: UUID?
     /// Original composer snapshot, separate from provider text containing prepared file bytes.
     var restorationDraftText: String?
+    var computerUseAttempt: ComputerUseHelperAttempt?
     var skipsUserAugmentation: Bool {
-        isLaneUpdate || periodicWakeID != nil || providerControlCommand != nil || selfCompactDispatchID != nil
+        isLaneUpdate || periodicWakeID != nil || providerControlCommand != nil || selfCompactDispatchID != nil || computerUseAttempt != nil
     }
 
     var isLaneUpdate: Bool {

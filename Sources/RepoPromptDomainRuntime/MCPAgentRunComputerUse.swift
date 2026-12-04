@@ -2,6 +2,7 @@ import MCP
 
 package enum MCPAgentRunComputerUse {
     package static let parameter = "computer_use"
+    package static let conflictingOptionsMessage = "Computer Use helper options conflict. Use the configured model and inherited workspace."
     package static let description = "[start] Start a Codex Computer Use helper for this app chat. Requires user consent. Reuse with steer."
 
     package static func requested(_ arguments: [String: Value], operation: String) throws -> Bool {
@@ -21,7 +22,7 @@ package enum MCPAgentRunComputerUse {
     package static func validateStartOptions(_ arguments: [String: Value]) throws {
         let allowed: Set<String> = ["op", parameter, "message", "detach", "timeout"]
         guard arguments.keys.allSatisfy(allowed.contains) else {
-            throw MCPError.invalidParams("Computer Use helper options conflict. Use the configured model and inherited workspace.")
+            throw MCPError.invalidParams(conflictingOptionsMessage)
         }
     }
 }

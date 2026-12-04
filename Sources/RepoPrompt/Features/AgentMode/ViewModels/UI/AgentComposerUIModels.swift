@@ -342,6 +342,12 @@ struct AgentComputerUseComposerProps: Equatable {
     let isVisible: Bool
     let isOn: Bool
     let isBusy: Bool
+    var usesHelper = false
+    var actionLabel: String {
+        if usesHelper { return isOn ? "Revoke Computer Use" : "Allow Computer Use" }
+        return "Computer Use \(isOn ? "on" : "off") for this chat"
+    }
+
     static let hidden = Self(isVisible: false, isOn: false, isBusy: false)
 }
 

@@ -75,6 +75,25 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         scalarPreferences.agentMode?.computerUseMasterEnabled ?? true
     }
 
+    package struct ComputerUseHelperPolicy: Equatable {
+        package let enabled: Bool
+        package let model: String?
+
+        fileprivate init(agentMode: GlobalScalarPreferences.AgentModeSettings?) {
+            enabled = (agentMode?.computerUseMasterEnabled ?? true) && (agentMode?.computerUseSubagentEnabled ?? false)
+            model = agentMode?.computerUseModel
+        }
+    }
+
+    package var computerUseHelperPolicy: ComputerUseHelperPolicy {
+        ComputerUseHelperPolicy(agentMode: scalarPreferences.agentMode)
+    }
+
+    private let computerUseHelperPolicySubject = PassthroughSubject<ComputerUseHelperPolicy, Never>()
+    package var computerUseHelperPolicyChanges: AnyPublisher<ComputerUseHelperPolicy, Never> {
+        computerUseHelperPolicySubject.eraseToAnyPublisher()
+    }
+
     private let computerUseMasterSubject = PassthroughSubject<Bool, Never>()
     package var computerUseMasterChanges: AnyPublisher<Bool, Never> {
         computerUseMasterSubject.eraseToAnyPublisher()
@@ -90,6 +109,10 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
             let masterEnabled = computerUseMasterEnabled
             if masterEnabled != (oldValue.agentMode?.computerUseMasterEnabled ?? true) {
                 computerUseMasterSubject.send(masterEnabled)
+            }
+            let helper = computerUseHelperPolicy
+            if helper != ComputerUseHelperPolicy(agentMode: oldValue.agentMode) {
+                computerUseHelperPolicySubject.send(helper)
             }
         }
     }

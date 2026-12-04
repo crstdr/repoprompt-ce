@@ -5716,6 +5716,11 @@ final class CodexNativeSessionController {
 
     @discardableResult
     func respondToServerRequest(receipt: CodexServerRequestReceipt, result: [String: Any]) async -> CodexServerResponseDelivery {
+        if computerUseHumanOnly {
+            guard !Task.isCancelled, await MainActor.run(body: {
+                options.computerUseMasterEnabledProvider() && options.computerUseEnabledProvider()
+            }) else { return .refused }
+        }
         #if DEBUG
             writeRawEventLogRecord(
                 kind: "serverRequest.respond",

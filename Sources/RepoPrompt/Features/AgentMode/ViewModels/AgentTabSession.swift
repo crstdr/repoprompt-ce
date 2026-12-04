@@ -265,6 +265,7 @@ final class AgentTabSession: ObservableObject {
             }
             noteMonitorObservationInputsChanged()
             onRunStateChanged?(self)
+            computerUseHelperAttempt?.terminalStateChanged(self)
         }
     }
 
@@ -669,7 +670,15 @@ final class AgentTabSession: ObservableObject {
     }
 
     /// Persisted logical-root to worktree bindings for this Agent session.
-    var worktreeBindings: [AgentSessionWorktreeBinding] = []
+    var worktreeBindings: [AgentSessionWorktreeBinding] = [] {
+        didSet {
+            guard computerUseParentGrant != nil || computerUseParentRequestID != nil || computerUseHelperAttempt != nil,
+                  oldValue != worktreeBindings else { return }
+            invalidateComputerUseParent()
+            computerUseHelperAttempt?.revoke()
+        }
+    }
+
     /// Persisted resumable worktree-merge operations for this Agent session.
     var worktreeMergeOperations: [AgentSessionWorktreeMergeOperation] = []
     /// Permission profile for the current session. Set to `.mcpSafeDefaults`
@@ -1032,6 +1041,8 @@ final class AgentTabSession: ObservableObject {
         didSet {
             // Usage recorded under another provider must never be reported as this provider's load.
             if selectedAgent != oldValue {
+                invalidateComputerUseParent()
+                computerUseHelperAttempt?.revoke()
                 selectedClaudeEffortRaw = nil
                 // The cap came from the previous provider's process; the next process reports its own.
                 claudeAutoCompactWindowTokens = nil
@@ -1048,6 +1059,8 @@ final class AgentTabSession: ObservableObject {
         didSet {
             // A different model can have a different window; wait for its own report.
             if selectedModelRaw != oldValue {
+                invalidateComputerUseParent()
+                computerUseHelperAttempt?.revoke()
                 if selectedAgent.usesClaudeTooling,
                    let effort = ClaudeModelSpecifier(raw: selectedModelRaw).explicitEffortLevel
                 {
@@ -1069,7 +1082,12 @@ final class AgentTabSession: ObservableObject {
         ClaudeContextUsageEstimator.reconcileContextWindow(session: self, createsUsage: false)
     }
 
-    var selectedReasoningEffortRaw: String?
+    var selectedReasoningEffortRaw: String? {
+        didSet {
+            if selectedReasoningEffortRaw != oldValue { computerUseHelperAttempt?.revoke() }
+        }
+    }
+
     /// Session-owned Claude effort; shared preferences only seed a missing selection.
     var selectedClaudeEffortRaw: String?
     var persistedReasoningEffortRaw: String? {
@@ -1801,10 +1819,42 @@ final class AgentTabSession: ObservableObject {
     private(set) var persistenceMutationGeneration: UInt64 = 0
     var saveRequestGeneration: UInt64 = 0
     var purpose: String?
+    var computerUseHelperAttempt: ComputerUseHelperAttempt?
+    var computerUseParentGrant: ComputerUseHelperCoordinator.Grant?
+    var computerUseParentRequestID: UUID?
+    private var computerUseProviderBinding = UUID()
+
+    var canOfferComputerUseHelper: Bool {
+        parentSessionID == nil && !isMCPOriginated && mcpControlContext == nil && purpose == nil
+            && !bindingTransitionInProgress && !isAwaitingWorkspaceAdoption
+            && selectedAgent != .codexExec && selectedAgent.requiresExpectedPIDOwnedAgentModeMCPRouting
+    }
+
+    var computerUseParentIdentity: ComputerUseHelperCoordinator.Parent? {
+        guard canOfferComputerUseHelper, let binding = persistentSessionBindingIdentity,
+              let workspaceID = binding.workspaceID else { return nil }
+        return .init(
+            workspaceID: workspaceID, sessionID: binding.sessionID, tab: ObjectIdentifier(self),
+            writerIncarnation: bindingTransitionGeneration, providerBinding: computerUseProviderBinding,
+            persistentBindingGeneration: binding.generation
+        )
+    }
+
+    func invalidateComputerUseParent() {
+        guard computerUseParentRequestID != nil || computerUseParentGrant != nil else { return }
+        let grant = computerUseParentGrant
+        computerUseParentRequestID = nil
+        computerUseParentGrant = nil
+        computerUseProviderBinding = UUID()
+        if let grant { AppDomainRuntimeComposition.computerUseHelper.revoke(grant) }
+    }
 
     var parentSessionID: UUID? {
         didSet {
-            if parentSessionID != nil { oversight.overseerActivation = nil }
+            if parentSessionID != nil {
+                invalidateComputerUseParent()
+                oversight.overseerActivation = nil
+            }
             if (oldValue == nil) != (parentSessionID == nil) { AgentSessionLinkCandidateReadinessSignal.didChange() }
         }
     }
@@ -2046,6 +2096,8 @@ final class AgentTabSession: ObservableObject {
 
     @discardableResult
     func beginPersistentBindingTransition() -> UInt64 {
+        invalidateComputerUseParent()
+        computerUseHelperAttempt?.revoke()
         // The existing full endpoint is retired by this generation change. No saved verdicts.
         resetQuietLedgerForBinding()
         oversight.clearWakeSuppression()
@@ -2068,6 +2120,7 @@ final class AgentTabSession: ObservableObject {
     func installPersistentSessionBinding(_ binding: AgentPersistentSessionBindingIdentity?) {
         precondition(binding == nil || binding?.tabID == tabID)
         if persistentSessionBindingIdentity != binding {
+            invalidateComputerUseParent()
             invalidateLocalInputStructure()
             oversight.overseerActivation = nil
             oversight.clearWakeSuppression()

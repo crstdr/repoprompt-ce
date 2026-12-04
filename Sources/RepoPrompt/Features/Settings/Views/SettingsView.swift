@@ -450,7 +450,7 @@ struct SettingsView: View {
             )
             .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .computerUse:
-            ComputerUseSettingsView()
+            ComputerUseSettingsView(apiSettingsViewModel: apiSettingsViewModel)
         case .agentWorkflows:
             AgentModeWorkflowsSettingsView(
                 workflowStore: .shared,

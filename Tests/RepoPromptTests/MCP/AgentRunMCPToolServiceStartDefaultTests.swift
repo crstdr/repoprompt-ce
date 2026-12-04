@@ -1,9 +1,101 @@
 import Foundation
 import MCP
+import RepoPromptAIContracts
 @testable import RepoPromptApp
+import RepoPromptDomainRuntime
+import RepoPromptMCPServer
 import RepoPromptSecureStorage
 @testable import RepoPromptWorkspaceContext
 import XCTest
+
+@MainActor
+final class ComputerUseHelperRoutingTests: XCTestCase {
+    func testCurrentHostAndTransportCanBeConsumedOnlyOnce() {
+        let candidate = makeCandidate { true }
+        XCTAssertFalse(candidate.accept { XCTFail("Unqualified route admitted")
+            return true
+        })
+        XCTAssertTrue(candidate.arm())
+        var accepted = 0
+        XCTAssertTrue(candidate.accept { accepted += 1
+            return true
+        })
+        XCTAssertFalse(candidate.accept { accepted += 1
+            return true
+        })
+        XCTAssertEqual(accepted, 1)
+        XCTAssertTrue(candidate.mayReadResult)
+        candidate.invalidate()
+        XCTAssertFalse(candidate.mayReadResult, "Transport withdrawal also fences the accepted call's result")
+    }
+
+    func testOwnerClosureAndTransportWithdrawalCannotBeUndone() {
+        final class Owner { var isCurrent = true }
+        let owner = Owner()
+        let candidate = makeCandidate { owner.isCurrent }
+        XCTAssertTrue(candidate.arm())
+        owner.isCurrent = false
+        XCTAssertFalse(candidate.accept { XCTFail("Closed route admitted")
+            return true
+        })
+        owner.isCurrent = true
+        XCTAssertFalse(candidate.arm())
+        XCTAssertFalse(candidate.accept { XCTFail("Old route resurrected")
+            return true
+        })
+
+        let duringQualification = makeCandidate { true }
+        duringQualification.invalidate()
+        XCTAssertFalse(duringQualification.arm())
+        XCTAssertFalse(duringQualification.accept { true })
+    }
+
+    func testAcceptedResultRemainsWithdrawnAfterHostReturns() {
+        final class Owner { var isCurrent = true }
+        let owner = Owner()
+        let candidate = makeCandidate { owner.isCurrent }
+        XCTAssertTrue(candidate.arm())
+        XCTAssertTrue(candidate.accept { true })
+        owner.isCurrent = false
+        XCTAssertFalse(candidate.mayReadResult)
+        owner.isCurrent = true
+        XCTAssertFalse(candidate.mayReadResult)
+    }
+
+    func testProviderParentsUseExactBindingAndNeverAllowSubagents() throws {
+        for provider: AgentProviderKind in [.claudeCode, .cursor, .antigravity, .openCode] {
+            let session = AgentTabSession(tabID: UUID())
+            session.selectedAgent = provider
+            let binding = AgentPersistentSessionBindingIdentity(tabID: session.tabID, sessionID: UUID(), workspaceID: UUID())
+            session.installPersistentSessionBinding(binding)
+            let eligible = try XCTUnwrap(session.computerUseParentIdentity, provider.rawValue)
+            XCTAssertEqual(eligible.persistentBindingGeneration, binding.generation)
+            session.parentSessionID = UUID()
+            XCTAssertNil(session.computerUseParentIdentity, provider.rawValue)
+            session.parentSessionID = nil
+            session.selectedAgent = .codexExec
+            XCTAssertNil(session.computerUseParentIdentity)
+        }
+    }
+
+    func testRestrictedPurposeDoesNotAuthorizeEvenAdministrativeIngress() {
+        let id = UUID()
+        for operation in DomainAgentSessionTargetOperation.allCases {
+            XCTAssertFalse(OverseerAuthorizationEngine.current.authorizesTargetOperation(
+                operation, caller: .administrativePrincipal, provenance: .restricted(targetSessionID: id)
+            ), operation.rawValue)
+        }
+    }
+
+    private func makeCandidate(host: @escaping @MainActor @Sendable () -> Bool) -> MCPComputerUseRouteCandidate {
+        .init(invocationID: UUID(), route: .init(
+            runID: UUID(), observerEndpoint: .init(
+                windowID: 42, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
+                persistentBindingGeneration: UUID(), bindingTransitionGeneration: 10
+            ), connectionID: UUID(), routingAuthorityGeneration: 12, connectionLifecycleGeneration: 14
+        ), hostIsCurrent: host)
+    }
+}
 
 @MainActor
 final class AgentRunMCPToolServiceStartDefaultTests: XCTestCase {

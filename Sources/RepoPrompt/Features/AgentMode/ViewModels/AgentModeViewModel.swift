@@ -470,6 +470,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     private func canSelectAgent(_ candidate: AgentProviderKind, for session: TabSession) -> Bool {
+        if session.purpose != nil { return false }
         if session.pendingHandoff.providerSwitchDelivery != nil { return candidate == session.selectedAgent }
         guard session.isProviderSelectionLocked else { return true }
         if candidate == session.selectedAgent {
@@ -3611,7 +3612,15 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     func toggleComputerUse(tabID: UUID, expectedSessionIdentity: ObjectIdentifier) async {
         guard let session = sessions[tabID], ObjectIdentifier(session) == expectedSessionIdentity,
               currentTabID == tabID, computerUseComposerProps(session: session).isVisible else { return }
-        if session.isCodexComputerUseArmed {
+        if session.selectedAgent != .codexExec {
+            if computerUseComposerProps(session: session).isOn {
+                session.invalidateComputerUseParent()
+            } else if let message = await armComputerUseHelperForLocalUser(session), !message.isEmpty,
+                      sessions[tabID] === session
+            {
+                session.appendItem(.error(message, sequenceIndex: session.nextSequenceIndex))
+            }
+        } else if session.isCodexComputerUseArmed {
             await codexCoordinator.revokeCodexComputerUse(session: session, reason: "user-off")
         } else if let message = await armComputerUseForLocalUser(session: session), !message.isEmpty {
             guard sessions[tabID] === session else { return }
@@ -3689,13 +3698,61 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         } catch { return error.localizedDescription }
     }
 
-    private func presentComputerUseOptIn() async -> Bool {
+    func armComputerUseHelperForLocalUser(
+        _ session: TabSession,
+        confirmOptIn: (() async -> Bool)? = nil
+    ) async -> String? {
+        let settings = GlobalSettingsStore.shared
+        guard settings.computerUseHelperPolicy.enabled else { return CodexComputerUseWorkflow.masterDisabledMessage }
+        guard let identity = session.computerUseParentIdentity,
+              sessions[session.tabID] === session, currentTabID == session.tabID,
+              workspaceManager?.activeWorkspaceID == identity.workspaceID,
+              session.operationAdmissionFailureMessage == nil, session.computerUseParentRequestID == nil
+        else {
+            return ComputerUseHelperCoordinator.exactParentMessage
+        }
+        let coordinator = AppDomainRuntimeComposition.computerUseHelper
+        let epoch = coordinator.policyEpoch
+        let requestID = UUID()
+        session.computerUseParentRequestID = requestID
+        defer {
+            if session.computerUseParentRequestID == requestID {
+                session.computerUseParentRequestID = nil
+            }
+            requestUIRefresh(tabID: session.tabID, urgent: true)
+        }
+        requestUIRefresh(tabID: session.tabID, urgent: true)
+        func current() -> Bool {
+            !Task.isCancelled && coordinator.policyEpoch == epoch && settings.computerUseHelperPolicy.enabled
+                && sessions[session.tabID] === session && currentTabID == session.tabID
+                && workspaceManager?.activeWorkspaceID == identity.workspaceID
+                && session.computerUseParentIdentity == identity && session.computerUseParentRequestID == requestID
+                && session.operationAdmissionFailureMessage == nil
+        }
+        let runtimeMessage = await codexCoordinator.computerUseRuntimeRequirementMessage()
+        guard current() else { return ComputerUseHelperCoordinator.withdrawnMessage }
+        if let runtimeMessage { return runtimeMessage }
+        let accepted = if let confirmOptIn { await confirmOptIn() } else { await presentComputerUseOptIn(forHelper: true) }
+        guard accepted else { return "" }
+        guard current() else { return ComputerUseHelperCoordinator.withdrawnMessage }
+        if let workspace = workspaceManager?.activeWorkspace {
+            await AgentSessionDataService.shared.prepareRestrictedChildLookup(for: workspace)
+        }
+        guard current() else { return ComputerUseHelperCoordinator.withdrawnMessage }
+        if let oldGrant = session.computerUseParentGrant { coordinator.revoke(oldGrant) }
+        session.computerUseParentGrant = coordinator.issueGrant(for: identity)
+        return nil
+    }
+
+    private func presentComputerUseOptIn(forHelper: Bool = false) async -> Bool {
         guard let window = WindowStatesManager.shared.window(withID: windowID)?.nsWindow,
               window.attachedSheet == nil else { return false }
         let alert = NSAlert()
-        alert.messageText = "Turn on Computer Use?"
-        alert.informativeText = "Codex can control apps on your Mac in this chat when you ask. macOS may ask you to allow RepoPrompt CE to use Apple Events."
-        alert.addButton(withTitle: "Turn On")
+        alert.messageText = forHelper ? "Allow Computer Use" : "Turn on Computer Use?"
+        alert.informativeText = forHelper
+            ? "This chat can ask a Codex helper to see and control apps on your Mac. You answer the helper’s prompts in RepoPrompt. Revoking access does not undo actions already taken."
+            : "Codex can control apps on your Mac in this chat when you ask. macOS may ask you to allow RepoPrompt CE to use Apple Events."
+        alert.addButton(withTitle: forHelper ? "Allow Computer Use" : "Turn On")
         alert.addButton(withTitle: "Cancel")
         return await withCheckedContinuation { continuation in
             alert.beginSheetModal(for: window) { response in
@@ -3705,6 +3762,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     private func observeCodexComputerUseSetting() {
+        _ = AppDomainRuntimeComposition.computerUseHelper
+        GlobalSettingsStore.shared.computerUseHelperPolicyChanges.sink { [weak self] _ in
+            self?.syncComposerUIState()
+        }.store(in: &cancellables)
         // The subscription is owned by this presenter. Passing self as the publisher's
         // object filter would retain it even after its presentation lease is released.
         NotificationCenter.default.publisher(for: .agentSessionLinkOverseerProjectionDidChange)
@@ -4797,6 +4858,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     private func prepareSessionForWindowClose(_ session: TabSession) async {
+        session.invalidateComputerUseParent()
+        session.computerUseHelperAttempt?.revoke()
         if let drain = runtimeSessionStore.interactions(routeID: windowID, approvalStore: applyEditsApprovalStore).closeOracleBackground(for: session), !OracleBackgroundInvocationRegistry.shared.isShuttingDown {
             await drain.value
         }
@@ -8719,6 +8782,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             createIfNeeded: createIfNeeded,
             expectedWorkspaceID: expectedWorkspaceID
         )
+        if case let .computerUse(attempt) = creationKind {
+            guard attempt.owner === self, attempt.permitsPreparation,
+                  parentSessionID == attempt.identity.sessionID, case .fresh = selector
+            else {
+                throw MCPError.invalidParams(ComputerUseHelperCoordinator.exactParentMessage)
+            }
+        }
         if creationKind.retainsPublishedSession {
             guard parentSessionID == nil, !inheritWorktreeBindings, case .fresh = selector else {
                 throw MCPError.invalidParams("An oversight lane must be a new top-level session.")
@@ -9202,6 +9272,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 creationHandle: creation.freshSession
             )
             registerOutstandingProvisionalMCPSessionTarget(provisionalTarget)
+            if case let .computerUse(attempt) = creationKind {
+                AppDomainRuntimeComposition.computerUseHelper.recordProvisionalRecovery(
+                    creation.recoveryClaim.identity.recoveryID, for: attempt.reservation
+                )
+            }
             let publishedFreshSession = creation.freshSession
             do {
                 #if DEBUG
@@ -9220,7 +9295,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                     hydrated.createdByOverseerSessionID = creatorSessionID
                 case .mcpControlled:
                     hydrated.ownedSubagentOf = parentSessionID
-                case .human:
+                case .human, .computerUse:
                     break
                 }
                 provisionalTarget = MCPSessionTarget(
@@ -9453,7 +9528,18 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             onCreated: { [self] tab in
                 if let freshCreation {
                     capturedFreshSession = captureFreshSessionCreation(tab: tab, claim: freshCreation)
-                    return capturedFreshSession != nil
+                    guard let session = capturedFreshSession?.session else { return false }
+                    if case let .computerUse(attempt) = creationKind {
+                        guard attempt.permitsPreparation else { return false }
+                        session.purpose = AgentSession.computerUsePurpose
+                        session.parentSessionID = attempt.identity.sessionID
+                        session.worktreeBindings = attempt.parent.worktreeBindings
+                        session.selectedAgent = .codexExec
+                        session.selectedModelRaw = attempt.model.model
+                        session.selectedReasoningEffortRaw = attempt.model.effort.rawValue
+                        guard attempt.install(on: session) else { return false }
+                    }
+                    return true
                 }
                 return true
             }
@@ -9729,7 +9815,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         requireInactiveRunState: Bool = false,
         expectedTarget: PersistentBindingTransitionToken? = nil,
         workspaceAuthority: MCPWorkspaceTargetAuthority? = nil,
-        creationHandle: AgentSessionCreationHandle? = nil
+        creationHandle: AgentSessionCreationHandle? = nil,
+        computerUseAttempt: ComputerUseHelperAttempt? = nil
     ) async throws {
         if let expectedTarget, !persistentBindingTransitionIsCurrent(expectedTarget) {
             throw MCPError.invalidParams("The agent session binding changed before model configuration.")
@@ -9738,6 +9825,15 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         let expectedSessionID = session.activeAgentSessionID
         let configurationBindingToken = session.currentRestorationBindingToken
         func requireConfigurationAdmission() throws {
+            if session.purpose != nil {
+                guard let computerUseAttempt, session.computerUseHelperAttempt === computerUseAttempt,
+                      creationHandle != nil, computerUseAttempt.permitsPreparation,
+                      agentRaw == AgentProviderKind.codexExec.rawValue, modelRaw == computerUseAttempt.model.model,
+                      reasoningEffortRaw == computerUseAttempt.model.effort.rawValue, modelParameterSelections.isEmpty
+                else {
+                    throw MCPError.invalidParams(ComputerUseHelperCoordinator.exactParentMessage)
+                }
+            }
             try requireSessionConfigurationAdmission(session, creationHandle: creationHandle)
             guard sessions[tabID] === session,
                   session.currentRestorationBindingToken == configurationBindingToken
@@ -10016,11 +10112,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         startPending: Bool = false,
         markSessionAsMCPOriginated: Bool = true,
         requireInactiveRunState: Bool = false,
-        creationHandle: AgentSessionCreationHandle? = nil
+        creationHandle: AgentSessionCreationHandle? = nil,
+        computerUseAttempt: ComputerUseHelperAttempt? = nil
     ) async throws -> AgentMCPControlContext {
         let admittedWindow = WindowStatesManager.shared.window(withID: windowID)
         var residentActivationTarget: MCPResidentTarget? = nil
-        if creationHandle == nil {
+        if creationHandle == nil, computerUseAttempt == nil {
             residentActivationTarget = try await mcpPreflightResidentActivation(sessionID: sessionID, admittedWindow: admittedWindow)
         }
         let session = await ensureSessionReady(tabID: tabID)
@@ -10030,6 +10127,16 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         else {
             throw MCPError.invalidParams("The requested agent session binding changed before MCP control activation.")
         }
+        func requireComputerUseActivation() throws {
+            if session.purpose != nil || computerUseAttempt != nil {
+                guard let computerUseAttempt, session.purpose == AgentSession.computerUsePurpose,
+                      session.computerUseHelperAttempt === computerUseAttempt, computerUseAttempt.permitsPreparation
+                else {
+                    throw MCPError.invalidParams(ComputerUseHelperCoordinator.exactParentMessage)
+                }
+            }
+        }
+        try requireComputerUseActivation()
         try requireSessionConfigurationAdmission(session, creationHandle: creationHandle)
         guard let activationCommand = try runtimeCommand(
             sessionID: sessionID, requirement: creationHandle.map { .creation($0) } ?? .restored
@@ -10045,7 +10152,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         if let residentActivationTarget {
             try mcpRequireResidentActivationFence(residentActivationTarget)
         }
-        if creationHandle == nil, residentActivationTarget == nil, Self.isMCPResidentAppOwned(session) {
+        if creationHandle == nil, computerUseAttempt == nil, residentActivationTarget == nil, Self.isMCPResidentAppOwned(session) {
             residentActivationTarget = try await mcpPreflightResidentActivation(sessionID: sessionID, admittedWindow: admittedWindow)
             guard residentActivationTarget?.session === session else {
                 throw MCPError.invalidParams(Self.mcpResidentTargetError)
@@ -10053,6 +10160,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
         let activationBindingToken = session.currentRestorationBindingToken
         func requireActivationOwner() throws {
+            try requireComputerUseActivation()
             guard activationCommand.isCurrent else {
                 throw MCPError.invalidParams("The requested agent session writer changed during MCP control activation.")
             }
@@ -10062,7 +10170,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 throw MCPError.invalidParams(Self.mcpResidentTargetError)
             }
             try requireSessionConfigurationAdmission(session, creationHandle: creationHandle)
-            if creationHandle == nil {
+            if creationHandle == nil, computerUseAttempt == nil {
                 try mcpRequireActivationOwnerFence(
                     residentActivationTarget, session: session, ownership: .resident
                 )
@@ -10116,8 +10224,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 perfRecorder: perfRecorder
             ),
             revalidateAdmission: { ownership in
+                try requireComputerUseActivation()
                 try self.requireSessionConfigurationAdmission(session, creationHandle: creationHandle)
-                if creationHandle == nil {
+                if creationHandle == nil, computerUseAttempt == nil {
                     try self.mcpRequireActivationOwnerFence(residentActivationTarget, session: session, ownership: ownership)
                 }
             }
@@ -10512,6 +10621,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         if outstandingProvisionalMCPSessionTargetMatches(target) {
             mcpRuntime.outstandingProvisionalTargets.removeValue(forKey: recoveryID)
             provisionalRuntimeTargetIdentityByRecoveryID.removeValue(forKey: recoveryID)
+            if target.recoveryClaim?.state == .complete {
+                AppDomainRuntimeComposition.computerUseHelper.confirmProvisionalRecovery(recoveryID)
+            }
         }
         bindingOnlyMCPSessionTargetRecoveryIDs.remove(recoveryID)
         guard let sessionID = target.sessionID,
@@ -11073,6 +11185,61 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         default:
             break
         }
+    }
+
+    func openComputerUseTarget(sessionID: UUID) -> TabSession? {
+        guard case let .unique(tabID) = persistentBindingResolution(for: sessionID, includeIndexFallback: false),
+              workspaceManager?.activeAgentSessionID(forTabID: tabID) == sessionID,
+              !hasPreparedForWindowClose else { return nil }
+        return session(for: tabID)
+    }
+
+    func enqueueComputerUseInstruction(
+        _ message: String, sessionID: UUID, attempt: ComputerUseHelperAttempt
+    ) throws -> MCPInstructionDispatch {
+        guard let writer = mcpRuntime.controlledWriter(sessionID: sessionID), writer.ownsPersistentClaim,
+              !writer.scope.isRetiring, attempt.child === writer.session,
+              writer.session.operationAdmissionFailureMessage == nil
+        else {
+            throw MCPError.invalidParams(ComputerUseHelperCoordinator.exactParentMessage)
+        }
+        let session = writer.session
+        let activation = session.mcpControlContext?.activationID
+        let stopFence = AgentRunStartStopFence(session: session)
+        guard attempt.enqueue(on: session, start: { [self] in
+            defer {
+                if writer.ownsPersistentClaim, session.computerUseHelperAttempt === attempt,
+                   session.mcpControlContext?.activationID == activation,
+                   !session.runState.isActive, session.mcpFollowUpRunPending || session.runState == .idle
+                {
+                    session.mcpFollowUpRunPending = false
+                    if session.runState == .idle { session.runState = Task.isCancelled ? .cancelled : .failed }
+                    mcpRuntime.handleObservedMCPStateChange(for: session)
+                }
+            }
+            guard writer.ownsPersistentClaim, writer.session === session, !writer.scope.isRetiring,
+                  attempt.permitsExecution(on: session), stopFence.permitsStart(of: session) else { return }
+            let userItem = AgentChatItem.user(message, sequenceIndex: session.nextSequenceIndex)
+            session.appendItem(userItem)
+            let outcome = AgentRunStartOutcomeRecorder()
+            _ = await startAgentRun(
+                tabID: session.tabID, initialMessage: message,
+                directStartOptions: .init(
+                    skipsSlashExpansion: true,
+                    ignoresPendingHandoff: true,
+                    stopFence: stopFence,
+                    initialUserItemID: userItem.id,
+                    computerUseAttempt: attempt
+                ),
+                startOutcome: outcome
+            )
+        }) else { throw MCPError.invalidRequest(ComputerUseHelperCoordinator.withdrawnMessage) }
+        if let target = attempt.provisionalTarget {
+            mcpAcceptSessionTarget(target)
+            attempt.provisionalTarget = nil
+        }
+        mcpRuntime.handleObservedMCPStateChange(for: session)
+        return .startedRun
     }
 
     func mcpDispatchInstruction(
@@ -12846,6 +13013,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         worktreeBindingSummaries: [AgentSessionWorktreeBindingSummary] = [],
         activeWorktreeMergeSummaries: [AgentSessionWorktreeMergeSummary] = []
     ) {
+        let purpose = sessions[tabID].flatMap { $0.activeAgentSessionID == sessionID ? $0.purpose : nil }
+            ?? ownerValidatedSessionIndex[sessionID]?.purpose
         applyLocalSessionIndexUpsert(AgentSessionIndexEntry(
             id: sessionID,
             tabID: tabID,
@@ -12866,6 +13035,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             periodicIdleWakeEnabled: periodicIdleWakeEnabled,
             periodicIdleWakeIntervalSeconds: AgentSessionLinkPeriodicWakeInterval.normalized(periodicIdleWakeIntervalSeconds),
             parentSessionID: parentSessionID,
+            purpose: purpose,
             createdByOverseerSessionID: createdByOverseerSessionID,
             organizationalParentID: organizationalParentID,
             delegationScopeID: delegationScopeID,
@@ -15074,6 +15244,28 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         guard repromptedText == nil || isLocalComposerInput else { return .blocked(message: "Re-prompt is local composer input only.") }
         let attachmentsToSend = session.pendingFileAttachments
         let taggedFilesToSend = session.pendingTaggedFileAttachments
+        if session.selectedAgent != .codexExec, ["/computer-use", "/computer-use off"].contains(trimmedText.lowercased()) {
+            guard isLocalComposerInput, codexAttemptID == nil, currentTabID == tabID,
+                  sessions[tabID] === session, session.canOfferComputerUseHelper
+            else {
+                return .blocked(message: ComputerUseHelperCoordinator.exactParentMessage)
+            }
+            guard attachmentsToSend.isEmpty, taggedFilesToSend.isEmpty else {
+                return .blocked(message: "/computer-use does not accept attachments or tagged files.")
+            }
+            if trimmedText.lowercased() == "/computer-use off" {
+                session.invalidateComputerUseParent()
+                requestUIRefresh(tabID: tabID, urgent: true)
+            } else {
+                Task { @MainActor [weak self] in
+                    guard let self, let message = await armComputerUseHelperForLocalUser(session), !message.isEmpty,
+                          sessions[tabID] === session else { return }
+                    session.appendItem(.error(message, sequenceIndex: session.nextSequenceIndex))
+                    requestUIRefresh(tabID: tabID, urgent: true)
+                }
+            }
+            return .submitted
+        }
         if AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session) {
             return .blocked(message: AgentSessionLinkSendFailure.providerSwitchUnconfirmed.message)
         }

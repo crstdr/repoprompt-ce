@@ -2635,7 +2635,9 @@ struct AgentModeChatDetailView: View {
                 request: request,
                 onResponse: { response in
                     guard let command else { return }
-                    runtime.submitMCPElicitationResponse(command: command, requestID: request.id, response: response)
+                    runtime.submitMCPElicitationResponse(
+                        command: command, requestID: request.id, response: response, isLocalUserAction: true
+                    )
                 }
             )
             .id("pendingMCPElicitation")
@@ -2651,7 +2653,9 @@ struct AgentModeChatDetailView: View {
                 pendingFocusTabID: currentTabID,
                 onSubmit: { response in
                     guard let command else { return }
-                    runtime.submitUserInputResponse(command: command, requestID: request.id, response: response)
+                    runtime.submitUserInputResponse(
+                        command: command, requestID: request.id, response: response, isLocalUserAction: true
+                    )
                 },
                 onStop: {
                     guard let cancelTarget else { return }

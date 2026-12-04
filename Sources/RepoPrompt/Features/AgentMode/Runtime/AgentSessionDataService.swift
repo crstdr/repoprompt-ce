@@ -1193,6 +1193,12 @@ actor AgentSessionDataService {
         return header
     }
 
+    /// Local consent may request the existing maintenance path. Model reads never schedule it.
+    func prepareRestrictedChildLookup(for workspace: WorkspaceModel) {
+        guard let folder = try? existingAgentSessionsFolder(for: workspace) else { return }
+        scheduleMetadataIndexReconciliationIfNeeded(folder: folder, reason: "computerUseConsent", workspaceID: workspace.id)
+    }
+
     /// Check for existing restricted children without rebuilding an index or reading transcripts.
     func cachedRestrictedChild(of parentID: UUID, for workspace: WorkspaceModel) -> AgentSessionMetadataIndex.RestrictedChildLookup {
         let folder = resolvedWorkspaceFolderURL(for: workspace).appendingPathComponent("AgentSessions")

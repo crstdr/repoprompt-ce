@@ -702,7 +702,12 @@ struct AgentManageMCPToolService {
         // Everything below is synchronous: captured metadata cannot be mixed with another
         // activation's live/index rows or disclosed after the requesting caller changed.
         var entriesByID: [UUID: [String: Value]] = [:]
+        var restrictedIDs: Set<UUID> = []
         for meta in persisted {
+            if meta.purpose != nil {
+                restrictedIDs.insert(meta.id)
+                continue
+            }
             entriesByID[meta.id] = AgentManageSessionSummary.object(
                 sessionID: meta.id,
                 name: meta.name,
@@ -719,6 +724,11 @@ struct AgentManageMCPToolService {
         }
 
         for entry in agentModeVM.sessionIndex.values {
+            if entry.purpose != nil {
+                restrictedIDs.insert(entry.id)
+                entriesByID.removeValue(forKey: entry.id)
+            }
+            guard !restrictedIDs.contains(entry.id) else { continue }
             entriesByID[entry.id] = AgentManageSessionSummary.object(
                 sessionID: entry.id,
                 name: entry.name,
@@ -736,6 +746,10 @@ struct AgentManageMCPToolService {
 
         for session in agentModeVM.sessions.values {
             guard let activeSessionID = session.activeAgentSessionID else { continue }
+            if session.purpose != nil { entriesByID.removeValue(forKey: activeSessionID)
+                continue
+            }
+            guard !restrictedIDs.contains(activeSessionID) else { continue }
             let tabName = targetWindow.workspaceManager.composeTab(with: session.tabID)?.name
             entriesByID[activeSessionID] = AgentManageSessionSummary.object(
                 sessionID: activeSessionID,

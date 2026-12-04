@@ -146,7 +146,7 @@ final class AgentSessionLinkExecutionRuntime {
             test_endpointRead?()
         #endif
         guard let scope, !scope.hasReleasedWriterClaims,
-              let session = scope.sessions[tabID], let sessionID = session.activeAgentSessionID,
+              let session = scope.sessions[tabID], session.purpose == nil, let sessionID = session.activeAgentSessionID,
               case let .unique(writer) = scope.resolveWriter(sessionID: sessionID),
               writer.scope === scope, writer.session === session else { return nil }
         return DomainAgentSessionLinkEndpointIdentity(

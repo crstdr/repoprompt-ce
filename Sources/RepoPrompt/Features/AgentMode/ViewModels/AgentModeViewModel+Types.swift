@@ -402,13 +402,14 @@ extension AgentModeViewModel {
 
     enum MCPSessionCreationKind {
         case mcpControlled
+        case computerUse(ComputerUseHelperAttempt)
         case oversightLane(creatorSessionID: UUID)
         case human
 
         /// User-visible top-level creation retains a published identity on partial failure.
         var retainsPublishedSession: Bool {
             switch self {
-            case .mcpControlled: false
+            case .mcpControlled, .computerUse: false
             case .oversightLane, .human: true
             }
         }

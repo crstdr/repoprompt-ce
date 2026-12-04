@@ -409,6 +409,34 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
         await controller.shutdown()
     }
 
+    func testColdHelperResumeRefusesWhenFreshConsentIsWithdrawnDuringInventoryRead() async throws {
+        let allowed = OSAllocatedUnfairLock(initialState: true)
+        let requests = OffStartupRequestRecorder()
+        var options = CodexNativeSessionController.Options.agentModeDefault(
+            computerUseEnabledProvider: { allowed.withLock { $0 } },
+            computerUseClientPathProvider: { "/fixture/companion" }, mcpServerEntriesProvider: { [] }
+        )
+        options.computerUseHelperProfile = .init(model: "fixture-model", effort: "high")
+        let controller = makeController(options: options, requestExecutor: { method, _, _ in
+            requests.record(method)
+            XCTAssertEqual(method, "config/read")
+            allowed.withLock { $0 = false }
+            return ["config": [:]]
+        })
+        _ = try await controller.test_computerUseApprovalPolicy()
+        do {
+            _ = try await controller.test_resumeThreadBinding(
+                existing: .init(conversationID: "persisted-thread", rolloutPath: nil, model: "fixture-model", reasoningEffort: "high"),
+                model: "fixture-model"
+            )
+            XCTFail("A cold resume must recheck live consent after the inventory read")
+        } catch is CancellationError {
+            // No thread/resume or fresh-start fallback follows the withdrawn scope.
+        }
+        XCTAssertEqual(requests.methods, ["config/read"])
+        await controller.shutdown()
+    }
+
     func testHelperInventoryRefusesReservedAliasAndAmbiguousShape() {
         XCTAssertThrowsError(try CodexNativeSessionController.computerUseHelperServerNames([
             "config": ["mcp_servers": ["Computer_Use": ["command": "/untrusted"]]]
@@ -1201,6 +1229,48 @@ final class ComputerUseHelperSafetyTests: XCTestCase {
         XCTAssertNil(owner.reserve(fresh, parent: parent, requiresDiscard: true))
         owner.confirmProvisionalDiscard(attempt)
         XCTAssertNotNil(owner.reserve(fresh, parent: parent, requiresDiscard: true))
+    }
+
+    func testHelperModelRequiresAdvertisedTerraHighAndNeverRewritesAnIncompatibleSavedModel() throws {
+        func advertised(_ model: String, efforts: [String]) -> CodexAppServerClient.RemoteModel {
+            .init(
+                id: model,
+                model: model,
+                displayName: model,
+                description: "",
+                isDefault: true,
+                supportedReasoningEfforts: efforts.map { .init(reasoningEffort: $0, description: "") },
+                defaultReasoningEffort: nil
+            )
+        }
+        let other = advertised("gpt-6.1-sol", efforts: ["high"])
+        let lowTerra = advertised("gpt-6.1-terra", efforts: ["low"])
+        XCTAssertNil(ComputerUseHelperModel.resolve(saved: nil, in: [other, lowTerra]))
+        let highTerra = advertised("gpt-6.1-terra", efforts: ["high"])
+        XCTAssertNil(ComputerUseHelperModel.resolve(saved: "missing", in: [other, highTerra]))
+        let selected = try XCTUnwrap(ComputerUseHelperModel.resolve(saved: nil, in: [other, highTerra]))
+        XCTAssertEqual(selected.id, "codexExec:gpt-6.1-terra-high")
+        XCTAssertTrue(selected.matches(modelRaw: "gpt-6.1-terra", effortRaw: "high"))
+        XCTAssertFalse(selected.matches(modelRaw: "gpt-6.1-sol", effortRaw: "high"))
+        XCTAssertFalse(selected.matches(modelRaw: "gpt-6.1-terra", effortRaw: "low"))
+    }
+
+    func testOnlyMatchingRetriedProvisionalRecoveryReleasesSlot() throws {
+        let owner = ComputerUseHelperCoordinator()
+        let tab = NSObject()
+        let parent = identity(tab: tab)
+        let grant = owner.issueGrant(for: parent)
+        let attempt = try XCTUnwrap(owner.reserve(grant, parent: parent, requiresDiscard: true))
+        let producer = UUID()
+        let recovery = UUID()
+        XCTAssertTrue(owner.installProducer(producer, for: attempt))
+        owner.recordProvisionalRecovery(recovery, for: attempt)
+        owner.settleProducer(producer, for: attempt)
+        owner.confirmNativeRetired(attempt)
+        owner.confirmProvisionalRecovery(UUID())
+        XCTAssertNil(owner.reserve(grant, parent: parent, requiresDiscard: false))
+        owner.confirmProvisionalRecovery(recovery)
+        XCTAssertNotNil(owner.reserve(grant, parent: parent, requiresDiscard: false))
     }
 
     func testGrantDoesNotFollowAReboundWriter() {
