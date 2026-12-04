@@ -152,7 +152,6 @@ final class AgentSessionRunStartRuntime {
             return .preDispatchRejected(message: message)
         }
         guard await admitHostResources(originalStopFence) else { return nil }
-        if let refusal = activeFileRefusal() { return refusal }
         var preparedClaudeEvents: ClaudeAttemptEventReservation?
         var claudeEventsTransferred = false
         defer {
@@ -183,10 +182,10 @@ final class AgentSessionRunStartRuntime {
                 }
             }
             guard await admitHostResources(originalStopFence) else { return nil }
-            if let refusal = activeFileRefusal() { return refusal }
             // The resource authority hop can admit a new provider adoption. Do not reserve
             // events or steer through that operation's preparation ownership.
             guard claudeCoordinator.pendingProviderAdoption(for: session) == nil else {
+                if let refusal = activeFileRefusal() { return refusal }
                 recordClaudeStartRefusal()
                 return nil
             }
@@ -199,9 +198,16 @@ final class AgentSessionRunStartRuntime {
                       !directStartOptions.skipsUserAugmentation, !directStartOptions.ignoresPendingHandoff,
                       codexFallbackContext == nil
                 else {
+                    if let refusal = activeFileRefusal() { return refusal }
                     recordClaudeStartRefusal()
                     return nil
                 }
+                // Only this handoff gives the files to the existing Claude steering owner.
+                // The fresh-start path below must not claim them while another turn is active.
+                if !attachments.isEmpty,
+                   session.terminalCommitInProgress || (session.runState != .running && session.runState != .waitingForApproval),
+                   let refusal = activeFileRefusal()
+                { return refusal }
                 let existingItem = directStartOptions.initialUserItemID.flatMap { id in session.items.first { $0.id == id } }
                 let userItem = existingItem ?? AgentChatItem.user(initialMessage, sequenceIndex: session.nextSequenceIndex)
                 if existingItem == nil { session.appendItem(userItem) }
@@ -225,6 +231,7 @@ final class AgentSessionRunStartRuntime {
                 owner.presentation.requestUIRefresh(for: session, urgent: true)
                 return nil
             }
+            if let refusal = activeFileRefusal() { return refusal }
             if session.claudeController != nil {
                 guard let reservation = claudeCoordinator.reserveEventsForHostPreparation(for: session) else {
                     recordClaudeStartRefusal()
@@ -232,6 +239,8 @@ final class AgentSessionRunStartRuntime {
                 }
                 preparedClaudeEvents = reservation
             }
+        } else if let refusal = activeFileRefusal() {
+            return refusal
         }
         await environment.prepareSession(session)
         guard isCurrent(), originalStopFence.permitsStart(of: session) else { return nil }

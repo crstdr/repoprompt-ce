@@ -159,7 +159,9 @@ extension AgentSessionComposerSubmitRuntime {
             let result: CodexAgentModeCoordinator.NativeSendOutcome? = if command.isCurrent, isCurrent(claim), session.selectedAgent == agent,
                                                                           stop.permitsStart(of: session), !Task.isCancelled
             {
-                if let refusal = AgentSessionAttachmentRuntime.activeSendRefusal(for: session, attachments: turn.attachments) {
+                if !agent.usesClaudeNativeRuntime,
+                   let refusal = AgentSessionAttachmentRuntime.activeSendRefusal(for: session, attachments: turn.attachments)
+                {
                     .preDispatchRejected(message: refusal)
                 } else {
                     await host.startCanonicalRequest(
