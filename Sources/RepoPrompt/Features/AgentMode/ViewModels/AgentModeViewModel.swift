@@ -15050,16 +15050,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     }
 
-    private func activeAttachmentDeliveryRefusal(for session: TabSession, attachments: [AgentFileAttachment]) -> String? {
-        guard !attachments.isEmpty,
-              session.runState.isActive || session.activeRunOwnership != nil || session.terminalCommitInProgress
-        else { return nil }
-        // Claude's wait-tool restart already sends a new turn with the original files.
-        if session.runState == .waitingForUser, session.selectedAgent.usesClaudeNativeRuntime { return nil }
-        // Active paths cannot yet own a file-bearing payload independently of the current turn's cleanup.
-        return "Files are still attached to your draft. Send them after this turn finishes."
-    }
-
     @discardableResult
     func submitUserTurn(
         text: String,
@@ -15118,7 +15108,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         if let message = session.operationAdmissionFailureMessage {
             return .blocked(message: message)
         }
-        if let message = activeAttachmentDeliveryRefusal(for: session, attachments: attachmentsToSend) {
+        if let message = AgentSessionAttachmentRuntime.activeSendRefusal(for: session, attachments: attachmentsToSend) {
             return .blocked(message: message)
         }
         guard AgentModelCatalog.isAgentAvailable(session.selectedAgent, availability: agentAvailabilityContext) else {
@@ -15934,7 +15924,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         scheduledProviderSwitchSubmission: ((Task<UserTurnSubmissionResult, Never>) -> Void)? = nil
     ) -> UserTurnSubmissionResult {
         guard repromptedText == nil || (isLocalComposerInput && managedTurn == nil) else { return .blocked(message: "Re-prompt is local composer input only.") }
-        if let message = activeAttachmentDeliveryRefusal(for: session, attachments: attachmentsToSend) {
+        if let message = AgentSessionAttachmentRuntime.activeSendRefusal(for: session, attachments: attachmentsToSend) {
             return .blocked(message: message)
         }
         let trimmedText = repromptedText ?? originalText
@@ -16451,7 +16441,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                             && session.runID == managedSteerRunID
                             && session.activeRunAttemptID == managedSteerAttemptID
                     } ?? true
-                let sendOutcome: CodexAgentModeCoordinator.NativeSendOutcome? = if dispatchIsCurrent {
+                let sendOutcome: CodexAgentModeCoordinator.NativeSendOutcome? = if dispatchIsCurrent,
+                                                                                   let refusal = AgentSessionAttachmentRuntime.activeSendRefusal(for: session, attachments: attachmentsToSend)
+                {
+                    .preDispatchRejected(message: refusal)
+                } else if dispatchIsCurrent {
                     await self.startAgentRun(
                         tabID: tabID,
                         initialMessage: wrappedText,

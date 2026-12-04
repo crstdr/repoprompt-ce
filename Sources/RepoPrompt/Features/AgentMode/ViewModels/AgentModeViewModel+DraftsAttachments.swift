@@ -358,7 +358,8 @@ extension AgentModeViewModel {
                       attachmentWorkspaceDirectoryURL() == workspaceDirectory
                 else { return }
                 _ = session(for: tabID)
-                await attachImagesIfAllowed(tabID: tabID, urls: urls, failures: failures, admission: admission)
+                let intake = prepareAttachmentIntake(tabID: tabID, allowCreatingSession: false, admission: admission)
+                await intake?(urls, failures)
             }
         }
         guard allowsAttachmentIntake(session) else { return nil }

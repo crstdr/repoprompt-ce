@@ -440,6 +440,34 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         XCTAssertNil(session.agentTask)
     }
 
+    func testCodexRunnerRejectsFilesBeforeReplacingTheNewlyActiveTurnReservation() async throws {
+        let fixture = try makeFixture()
+        let session = fixture.session
+        let command = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: fixture.sessionID))
+        let original = AgentFileAttachment(source: .localFile(path: "/tmp/active-image.png"))
+        let later = AgentFileAttachment(source: .localFile(path: "/tmp/waiting-image.png"))
+        let owner = session.beginRunAttempt(source: "test.codex.earlierProducer")
+        session.runState = .running
+        let reservation = try XCTUnwrap(fixture.viewModel.attachmentRuntime.reserveAttachmentsForTurn([original], session: session))
+        let harness = AgentSessionLinkRunnerHarness(headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() })
+        let runner = CodexIntegratedAgentModeRunner(
+            mcpServerEnabler: { XCTFail("Refusal must happen before provider preparation")
+                return false
+            }, codexCoordinator: fixture.coordinator, hooks: harness.hooks
+        )
+        let result = await runner.startRun(
+            tabID: session.tabID, session: session, origin: command,
+            initialMessageForRun: "look at this too", attachments: [later], fallbackContext: nil
+        )
+        guard case let .preDispatchRejected(message) = result,
+              case let .reserved(heldID, heldFiles) = session.attachmentTurnState
+        else { return XCTFail("The delayed file send must be refused without taking the current reservation") }
+        XCTAssertEqual(message, AgentSessionAttachmentRuntime.activeSendRefusalMessage)
+        XCTAssertEqual(heldID, reservation)
+        XCTAssertEqual(heldFiles, [original])
+        XCTAssertEqual(session.activeRunOwnership, owner)
+    }
+
     func testCodexEarlyWaitsCannotPublishThroughAReplacementWriterOrAttempt() async throws {
         for boundary in ["observer", "drain"] {
             for drift in ["none", "reacquire", "retire", "successor", "cancelReacquired", "stop"] {

@@ -416,7 +416,7 @@ struct AgentComposerView: View, Equatable {
     @State private var showClaudeToolsPopover: Bool = false
     @State private var steeringUnsupportedMessage: String? = nil
     @State private var steeringUnsupportedDismissTask: Task<Void, Never>?
-    @State private var attachmentNoticeRevision: UInt64?
+    @State private var presentedAttachmentNotice: (tabID: UUID, revision: UInt64)?
     @State private var modelMenuSnapshotByAgent: [AgentProviderKind: [AgentModelOption]]? = nil
     @State private var modelMenuSnapshotReleaseTask: Task<Void, Never>? = nil
 
@@ -705,12 +705,14 @@ struct AgentComposerView: View, Equatable {
             modelMenuSnapshotByAgent = nil
         }
         .onChange(of: currentTabID) { oldTabID, newTabID in
-            if let attachmentNoticeRevision, attachmentNoticeRevision == submissionLatch.noticeRevision {
-                steeringUnsupportedDismissTask?.cancel()
-                steeringUnsupportedDismissTask = nil
-                steeringUnsupportedMessage = nil
+            if let presentedAttachmentNotice, presentedAttachmentNotice.tabID != newTabID {
+                if presentedAttachmentNotice.revision == submissionLatch.noticeRevision {
+                    steeringUnsupportedDismissTask?.cancel()
+                    steeringUnsupportedDismissTask = nil
+                    steeringUnsupportedMessage = nil
+                }
+                self.presentedAttachmentNotice = nil
             }
-            attachmentNoticeRevision = nil
             composerFocusRestoreRequest = nil
             // Switch drafts when tab changes
             if let oldTabID {
@@ -823,7 +825,7 @@ struct AgentComposerView: View, Equatable {
         .onChange(of: props.imageAttachmentNotice, initial: true) { _, notice in
             guard let notice, notice.tabID == currentTabID else { return }
             showSteeringUnsupportedNotice(notice.message)
-            attachmentNoticeRevision = submissionLatch.noticeRevision
+            presentedAttachmentNotice = (notice.tabID, submissionLatch.noticeRevision)
             actions.acknowledgeAttachmentNotice(notice)
         }
     }
