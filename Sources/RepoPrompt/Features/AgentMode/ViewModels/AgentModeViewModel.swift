@@ -16194,7 +16194,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         let turnRuntimeAnchorRollback = recordAgentTurnUserAnchor(for: session, userItem: userItem)
         session.appendItem(userItem)
         if isLocalComposerInput, managedTurn == nil, codexAttemptID == nil {
-            session.composerStartCancellation?.recordOptimisticInput(userItem.id, on: session)
+            session.composerStartCancellation?.recordOptimisticInput(userItem.id, on: session, workflow: restorationSelectedWorkflow)
         }
         // Only the validated composer ingress supplies this positive token. Shared MCP/API
         // defaults and attachment-only synthetic bubble labels never qualify.
@@ -16461,6 +16461,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                         message: "Codex did not send because the tab session changed before provider dispatch."
                     )
                 }
+                // Pending-start Stop already restored the input and withdrew its row.
+                guard composerStart?.isWithdrawn != true else { return }
                 if sendOutcome?.didSend != true {
                     if codexAttemptID != nil {
                         self.removeUnconfirmedOptimisticCodexUserItem(
@@ -16650,7 +16652,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                     directStartOptions: AgentDirectRunStartOptions(skipsSlashExpansion: providerSkipsSlashExpansion, stopFence: producerStopFence, localComposerCandidate: localComposerCandidate, initialUserItemID: userItem.id, restorationDraftText: restorationDraftText),
                     providerSwitchPreparation: acceptedSwitchPreparation
                 )
-                if case let .preDispatchRejected(message)? = outcome, isLocalComposerInput, !attachmentsToSend.isEmpty,
+                if case let .preDispatchRejected(message)? = outcome, composerStart?.isWithdrawn != true,
+                   isLocalComposerInput, !attachmentsToSend.isEmpty,
                    sessions[tabID] === session, session.persistentSessionBindingIdentity == producerStopFence.binding
                 {
                     restoreRejectedManualSubmissionComposerState(

@@ -172,6 +172,8 @@ extension AgentSessionComposerSubmitRuntime {
             } else {
                 .preDispatchRejected(message: "The originating session changed before provider dispatch.")
             }
+            // Pending-start Stop owns recovery before the provider acquires the input.
+            guard !claim.cancellation.isWithdrawn else { return result }
             // Ordinary non-Codex startup keeps its retained-row settlement. A file-bearing
             // input explicitly refused before dispatch still owes the composer its input.
             let filesRefused: Bool = if case .preDispatchRejected? = result { !turn.attachments.isEmpty } else { false }

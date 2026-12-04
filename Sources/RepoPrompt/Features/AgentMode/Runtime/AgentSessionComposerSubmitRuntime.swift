@@ -225,7 +225,23 @@ final class AgentSessionComposerSubmitRuntime {
     fileprivate func withdrawOptimisticInput(_ cancellation: AgentComposerStartCancellation) {
         guard let scope, let session = cancellation.runTarget,
               scope.sessions[session.tabID] === session,
-              let itemID = cancellation.optimisticUserItemID else { return }
+              let itemID = cancellation.optimisticUserItemID,
+              let item = session.items.first(where: { $0.id == itemID }) else { return }
+        let targetBinding = session.currentRestorationBindingToken
+        if !item.attachments.isEmpty || !item.taggedFileAttachments.isEmpty || cancellation.optimisticWorkflow != nil {
+            let source = cancellation.source.flatMap { scope.sessions[$0.tabID] === $0 ? $0 : nil }
+            // An aliased first send normally returns input to its compose source. If that
+            // source closed, keep the files on the exact destination rather than lose them.
+            let recipient = source ?? session
+            scope.drafts.restoreRejectedSubmission(
+                session: recipient, draftText: source == nil ? "" : cancellation.takeOwedDraft() ?? "",
+                attachments: item.attachments, taggedFiles: item.taggedFileAttachments,
+                workflow: source == nil ? nil : cancellation.optimisticWorkflow,
+                workflowMutationGeneration: cancellation.sourceWorkflowGeneration,
+                message: "Send cancelled. Your draft was restored."
+            )
+        }
+        guard scope.sessions[session.tabID] === session, session.currentRestorationBindingToken == targetBinding else { return }
         if let index = session.items.firstIndex(where: { $0.id == itemID }) { _ = session.removeItem(at: index) }
         session.pendingTurnRuntimeAnchors.removeAll { $0.userItemID == itemID }
         session.isDirty = true
@@ -285,6 +301,8 @@ final class AgentComposerStartCancellation {
     private var owedDraft: String?
     private var stopFence: AgentRunStartStopFence
     private(set) var optimisticUserItemID: UUID?
+    private(set) var optimisticWorkflow: AgentWorkflowDefinition?
+    let sourceWorkflowGeneration: UInt64
     private var executorEntered: Bool
     private var executionClaimed = false
     private var releaseRequested = false
@@ -301,6 +319,7 @@ final class AgentComposerStartCancellation {
         sourceTabID = source.tabID
         sourceObjectIdentity = ObjectIdentifier(source)
         sourceWriterIdentity = attempt.target.expectedWriterIdentity
+        sourceWorkflowGeneration = source.userWorkflowSelectionMutationGeneration
         self.source = source
         self.runtime = runtime
         self.allowsPendingStartWithdrawal = allowsPendingStartWithdrawal
@@ -387,9 +406,10 @@ final class AgentComposerStartCancellation {
         return stopFence
     }
 
-    func recordOptimisticInput(_ itemID: UUID, on session: AgentTabSession) {
+    func recordOptimisticInput(_ itemID: UUID, on session: AgentTabSession, workflow: AgentWorkflowDefinition? = nil) {
         guard session === runTarget, !isWithdrawn else { return }
         optimisticUserItemID = itemID
+        optimisticWorkflow = workflow
     }
 
     func ownsInitialPreparation(on session: AgentTabSession) {

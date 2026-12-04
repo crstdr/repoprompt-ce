@@ -106,9 +106,16 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         guard case let .claimed(claim) = f.scope.submissions.claim(attempt, command: command) else { return XCTFail("Expected claim") }
         claim.cancellation.oweDraftRestoration("unsent")
         f.session.draftText = "new typing"
-        let item = AgentChatItem.user("unsent", sequenceIndex: f.session.nextSequenceIndex)
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("stop-before-start-\(UUID()).txt")
+        let bytes = Data("unsent attachment".utf8)
+        try bytes.write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let attachment = AgentFileAttachment(source: .localFile(path: file.path))
+        let tagged = AgentTaggedFileAttachment(relativePath: "Sources/Note.swift", displayName: "Note.swift")
+        let item = AgentChatItem.user("unsent", attachments: [attachment], taggedFileAttachments: [tagged], sequenceIndex: f.session.nextSequenceIndex)
         f.session.appendItem(item)
-        claim.cancellation.recordOptimisticInput(item.id, on: f.session)
+        let workflow = AgentWorkflowDefinition(customID: UUID(), displayName: "Unsent workflow", template: "$ARGUMENTS")
+        claim.cancellation.recordOptimisticInput(item.id, on: f.session, workflow: workflow)
         let gate = AutoWakeCatalogAuthorityGate()
         let environment = AgentSessionRunStartRuntime.Environment(
             currentWorkspaceID: { f.endpoint.workspaceID },
@@ -135,7 +142,8 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         let starting = Task {
             defer { claim.cancellation.releaseProducer() }
             _ = await f.scope.startup.start(
-                session: f.session, initialMessage: "unsent", directStartOptions: .init(stopFence: stopFence),
+                session: f.session, initialMessage: "unsent", attachments: [attachment], taggedFileAttachments: [tagged],
+                directStartOptions: .init(stopFence: stopFence),
                 claudeCoordinator: coordinator, links: f.runtime, environment: environment
             )
         }
@@ -145,13 +153,23 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertFalse(claim.cancellation.isFinalized)
         XCTAssertEqual(f.session.draftText, "unsent\nnew typing")
         XCTAssertFalse(f.session.items.contains { $0.id == item.id })
+        XCTAssertEqual(f.session.pendingFileAttachments, [attachment])
+        XCTAssertEqual(f.session.pendingTaggedFileAttachments, [tagged])
+        XCTAssertEqual(f.session.selectedWorkflow, workflow)
+        let newerWorkflow = AgentWorkflowDefinition(customID: UUID(), displayName: "New workflow", template: "$ARGUMENTS")
+        f.session.selectedWorkflow = newerWorkflow
+        f.session.draftText += "\nafter Stop"
         await gate.open()
         await starting.value
         XCTAssertTrue(claim.cancellation.isFinalized)
         XCTAssertNil(f.session.activeRunOwnership)
         XCTAssertNil(f.session.activeRunAttemptID)
         XCTAssertNil(f.session.lastTerminalCommitRevision)
-        XCTAssertEqual(f.session.draftText, "unsent\nnew typing")
+        XCTAssertEqual(f.session.draftText, "unsent\nnew typing\nafter Stop")
+        XCTAssertEqual(f.session.pendingFileAttachments, [attachment])
+        XCTAssertEqual(f.session.pendingTaggedFileAttachments, [tagged])
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
+        XCTAssertEqual(f.session.selectedWorkflow, newerWorkflow)
     }
 
     func testStartupRetainsExactScopeAndRefusesChangesAcrossPreparationWithoutPresentation() async throws {
