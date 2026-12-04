@@ -617,12 +617,15 @@ class WorkspaceFilesViewModel: ObservableObject {
 
     enum GitDataRootLoadError: LocalizedError, Equatable {
         case systemWorkspace(workspaceID: UUID)
+        case workspaceStorageUnavailable
         case exactRootUnavailable(path: String)
 
         var errorDescription: String? {
             switch self {
             case let .systemWorkspace(workspaceID):
                 "Git-data roots are unavailable for system workspace \(workspaceID.uuidString)."
+            case .workspaceStorageUnavailable:
+                "Workspace storage is unavailable or changed during the Git operation."
             case let .exactRootUnavailable(path):
                 "The loaded Git-data root does not have the expected workspace Git-data identity: \(path)"
             }
@@ -3417,13 +3420,20 @@ class WorkspaceFilesViewModel: ObservableObject {
         await workspaceFileContextStore.unloadRoots(ids: roots.map(\.id))
     }
 
+    #if DEBUG
+        var testBeforeSupplementalRootDirectoryCreation: ((URL) throws -> Void)?
+    #endif
+
     @MainActor
     func loadSupplementalRoot(
         at url: URL,
         for workspace: WorkspaceModel,
         refreshRootFolderStateAfterLoad: Bool = true
     ) async throws {
-        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: nil)
+        #if DEBUG
+            try testBeforeSupplementalRootDirectoryCreation?(url)
+        #endif
+        try WorkspaceManagerViewModel.ensureSidecarDirectory(url)
         try await loadFolder(
             at: url,
             for: workspace,
@@ -3437,17 +3447,22 @@ class WorkspaceFilesViewModel: ObservableObject {
     func ensureGitDataRootLoaded(
         workspace: WorkspaceModel,
         workspaceManager: WorkspaceManagerViewModel,
-        refreshRootFolderStateAfterLoad: Bool = true
+        refreshRootFolderStateAfterLoad: Bool = true,
+        expectedWorkspaceDirectory: URL? = nil
     ) async throws -> WorkspaceRootRef {
         guard workspace.isSystemWorkspace == false else {
             throw GitDataRootLoadError.systemWorkspace(workspaceID: workspace.id)
         }
 
-        let gitDataURL = workspaceManager.gitDataDirectory(for: workspace)
+        guard let current = workspaceManager.workspace(withID: workspace.id),
+              let gitDataURL = workspaceManager.gitDataDirectory(for: current),
+              current.legacyDocumentURL.map(WorkspaceManagerViewModel.workspaceDocumentExists(at:)) ?? true,
+              expectedWorkspaceDirectory.map({ $0.standardizedFileURL.path == gitDataURL.deletingLastPathComponent().standardizedFileURL.path }) ?? true
+        else { throw GitDataRootLoadError.workspaceStorageUnavailable }
         if !isFolderAlreadyLoaded(gitDataURL) {
             try await loadSupplementalRoot(
                 at: gitDataURL,
-                for: workspace,
+                for: current,
                 refreshRootFolderStateAfterLoad: refreshRootFolderStateAfterLoad
             )
         }
@@ -3457,6 +3472,12 @@ class WorkspaceFilesViewModel: ObservableObject {
             kind: .workspaceGitData
         ) else {
             throw GitDataRootLoadError.exactRootUnavailable(path: gitDataURL.path)
+        }
+        guard let latest = workspaceManager.workspace(withID: workspace.id),
+              workspaceManager.gitDataDirectory(for: latest) == gitDataURL,
+              latest.legacyDocumentURL.map(WorkspaceManagerViewModel.workspaceDocumentExists(at:)) ?? true
+        else {
+            throw GitDataRootLoadError.workspaceStorageUnavailable
         }
         return exactRoot
     }

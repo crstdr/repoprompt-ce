@@ -42,7 +42,7 @@ struct DomainWorkspaceAuthorityClient {
     let windowID: Int
     var metadataPathPolicy: AppMetadataPathPolicy?
 
-    /// Admit through the same policy the runtime writer uses, before UI relocation mutates disk.
+    /// Admit the selected root through the same policy the runtime writer uses.
     func admitStorageRoot(_ root: URL) throws {
         try metadataPathPolicy?.admitWorkspaceRoot(root)
     }
@@ -647,17 +647,15 @@ final class DomainWorkspacePresentationBridge {
             let fileURL = workspaceManager?.workspaceFileURL(for: candidate)
             if let fileURL {
                 do {
-                    let outcome: DomainCommandOutcome
-                    #if DEBUG
-                        if let override = initialDefaultCreateOverride {
-                            override.observeCandidate(candidate)
-                            outcome = override.outcome
-                        } else {
-                            outcome = try await client.create(candidate, fileURL: fileURL)
-                        }
-                    #else
-                        outcome = try await client.create(candidate, fileURL: fileURL)
-                    #endif
+                    let outcome = try await WorkspaceManagerViewModel.trackWorkspaceCreation {
+                        #if DEBUG
+                            if let override = initialDefaultCreateOverride {
+                                override.observeCandidate(candidate)
+                                return override.outcome
+                            }
+                        #endif
+                        return try await client.create(candidate, fileURL: fileURL)
+                    }
                     guard isCurrentRun(runID) else { return }
                     if !outcome.isSuccessfulDomainMutation {
                         workspaceManager?.reportDomainAuthorityIssue(outcome, operation: "create_default")

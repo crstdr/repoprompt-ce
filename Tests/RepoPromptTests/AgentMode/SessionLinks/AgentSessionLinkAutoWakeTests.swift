@@ -1730,7 +1730,9 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 try ACPAgentSessionController(provider: $0, runRequest: $1, allowsProviderProcessLaunchForTesting: true)
             }), runRoutingCleaner: { _, _, _ in }, runToolCanceller: { _, _ in 0 }
         )
-        var workspace = WorkspaceModel(name: "Host startup", repoPaths: [], customStoragePath: directory.appendingPathComponent("saved"))
+        let workspaceDirectory = directory.appendingPathComponent("saved", isDirectory: true)
+        let documentURL = workspaceDirectory.appendingPathComponent("workspace.json")
+        var workspace = WorkspaceModel(name: "Host startup", repoPaths: [], customStoragePath: workspaceDirectory)
         let sessionID = UUID()
         var tab = ComposeTabState()
         tab.activeAgentSessionID = boundCanonicalCarrier ? sessionID : nil
@@ -1738,7 +1740,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         var unrelated = ComposeTabState()
         unrelated.promptText = "Unrelated tab prompt"
         workspace.composeTabs = [unrelated, tab]
-        let document = try DomainWorkspaceDocument.decode(documentBytes: JSONEncoder().encode(workspace), fileURL: directory.appendingPathComponent("workspace.json"))
+        let document = try DomainWorkspaceDocument.decode(documentBytes: JSONEncoder().encode(workspace), fileURL: documentURL)
         var authority = DomainWorkspaceAuthorityClient(store: domain.workspaceStore, windowID: host.routeID)
         if canonicalWorkspace {
             let created = try await authority.create(workspace, fileURL: document.fileURL)
@@ -1764,7 +1766,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             try await host.installWorkspaceActivation(.init(
                 windowID: host.routeID, authority: authority, activations: activations,
                 resources: .init(files: files, contexts: domain.contextStore), settings: settingsLease
-            ), attachmentWorkspaceDirectory: directory, suppressesAttachmentPersistence: false)
+            ), attachmentWorkspaceDirectory: workspaceDirectory, suppressesAttachmentPersistence: false)
         }
         if canonicalInput {
             XCTAssertTrue(host.scope.sessions.isEmpty)
@@ -1777,7 +1779,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         let resources = try AgentSessionHostStartupResources(scope: host.scope, session: f.session, lease: lease, settings: settingsLease, activations: activations)
         host.scope.persistence.composition = AgentSessionStorageInputs(
             workspaceID: workspace.id, workspaceWithID: { $0 == workspace.id ? workspace : nil },
-            displayName: { _ in "Host startup" }, isSuppressed: { false }, attachmentWorkspaceDirectory: { directory }
+            displayName: { _ in "Host startup" }, isSuppressed: { false }, attachmentWorkspaceDirectory: { workspaceDirectory }
         ).persistenceComposition(scope: host.scope, canonicalStorage: .init(workspaceID: workspace.id, contexts: domain.contextStore))
         _ = host.scope.interactions(routeID: host.routeID, approvalStore: ApplyEditsApprovalStore())
         let execution = host.makeExecution(
@@ -1805,7 +1807,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         return (host, f, resources, provider, activations, {
             var replacement = workspace
             replacement.composeTabs[1].promptText = "Changed after resource capture"
-            let document = try DomainWorkspaceDocument.decode(documentBytes: JSONEncoder().encode(replacement), fileURL: directory.appendingPathComponent("workspace.json"))
+            let document = try DomainWorkspaceDocument.decode(documentBytes: JSONEncoder().encode(replacement), fileURL: documentURL)
             _ = await domain.workspaceStore.registerReadDocument(document)
         }, authority)
     }

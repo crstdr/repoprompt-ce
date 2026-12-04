@@ -191,11 +191,12 @@ extension AgentSavedSessionTargetLoader {
         }
     }
 
-    private static func sameStorage(_ lhs: WorkspaceModel, _ rhs: WorkspaceModel) -> Bool {
-        lhs.id == rhs.id && WorkspaceSessionSidecarMigration.workspaceDirectory(
-            for: lhs, root: AgentSessionDataService.defaultWorkspaceRootURL()
-        ).standardizedFileURL == WorkspaceSessionSidecarMigration.workspaceDirectory(
-            for: rhs, root: AgentSessionDataService.defaultWorkspaceRootURL()
-        ).standardizedFileURL
+    static func sameStorage(_ lhs: WorkspaceModel, _ rhs: WorkspaceModel) -> Bool {
+        lhs.id == rhs.id && lhs.hasQualifiedSidecarLocation && rhs.hasQualifiedSidecarLocation
+            && WorkspaceSessionSidecarMigration.workspaceDirectory(
+                for: lhs, root: AgentSessionDataService.defaultWorkspaceRootURL()
+            ).standardizedFileURL == WorkspaceSessionSidecarMigration.workspaceDirectory(
+                for: rhs, root: AgentSessionDataService.defaultWorkspaceRootURL()
+            ).standardizedFileURL
     }
 }

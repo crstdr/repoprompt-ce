@@ -344,6 +344,35 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
     var dateModified: Date
     var customStoragePath: URL?
 
+    /// Runtime witness from the accepted workspace document, never part of the document itself.
+    private(set) var registeredDocumentURL: URL?
+    private(set) var requiresRegisteredDocument = false
+    private var usesLegacyDocument = false
+
+    func withRegisteredDocumentURL(_ url: URL?, legacy: Bool = false) -> Self {
+        var workspace = self
+        workspace.requiresRegisteredDocument = true
+        workspace.registeredDocumentURL = url?.standardizedFileURL
+        workspace.usesLegacyDocument = legacy
+        return workspace
+    }
+
+    /// The domain catalog can authorize a journal-backed document. A legacy workspace instead
+    /// requires a live workspace.json at sidecar commit.
+    var legacyDocumentURL: URL? {
+        usesLegacyDocument && !isEphemeral ? registeredDocumentURL : nil
+    }
+
+    var hasQualifiedSidecarLocation: Bool {
+        if isEphemeral || !requiresRegisteredDocument {
+            return true
+        }
+        guard let registeredDocumentURL else { return false }
+        return customStoragePath.map {
+            $0.standardizedFileURL.path == registeredDocumentURL.deletingLastPathComponent().path
+        } ?? true
+    }
+
     var isSystemWorkspace: Bool
     var isHiddenInMenus: Bool
     /// Library membership is independent of persistence: automation can retain history without
@@ -528,6 +557,9 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
     /// **Partial decoding** to handle missing fields and type mismatches gracefully.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        // Document bytes establish identity, not placement. Only the caller that resolved the
+        // document may attach its location. Never use a decoded display name as a storage path.
+        requiresRegisteredDocument = true
 
         id = (try? c.decode(UUID.self, forKey: .id)) ?? WorkspaceDecodeSynthesis.mark(UUID())
         schemaVersion = (try? c.decode(Int.self, forKey: .schemaVersion)) ?? 1

@@ -94,6 +94,35 @@ final class AgentSavedSessionTargetLoaderTests: XCTestCase {
         assertFailure(moved, .changed)
     }
 
+    func testSavedTargetAllowsDisplayRenameButRejectsDirectoryChangeDuringLookup() async throws {
+        let sessionID = UUID()
+        let tab = ComposeTabState()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let old = root.appendingPathComponent("Old/workspace.json")
+        let moved = root.appendingPathComponent("Moved/workspace.json")
+        for move in [false, true] {
+            let original = WorkspaceModel(name: "Old", repoPaths: [], composeTabs: [tab]).withRegisteredDocumentURL(old)
+            var current = original
+            let result = await AgentSavedSessionTargetLoader.load(
+                sessionID: sessionID, workspaces: [original],
+                readRecord: { _, _ in
+                    current.name = "Renamed"
+                    if move {
+                        current = current.withRegisteredDocumentURL(moved)
+                    }
+                    return nil
+                },
+                currentMetadata: { _ in .init(entry: self.entry(sessionID, tab.id), isAuthoritative: false) },
+                currentWorkspace: { _ in current }, isAvailable: { true }, isCurrent: { _ in true }
+            )
+            if move {
+                assertFailure(result, .changed)
+            } else {
+                XCTAssertEqual(try result.get().workspace.registeredDocumentURL, old.standardizedFileURL)
+            }
+        }
+    }
+
     func testDistinctMissingAmbiguousAndUnreadableOutcomes() async {
         let id = UUID(), tab = ComposeTabState()
         var workspace = WorkspaceModel(name: "Outcomes", repoPaths: [])

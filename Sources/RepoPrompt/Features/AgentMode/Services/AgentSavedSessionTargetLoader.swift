@@ -41,6 +41,7 @@ enum AgentSavedSessionTargetLoader {
         guard Set(workspaces.map(\.id)).count == workspaces.count else { return .failure(.ambiguous) }
         var found: Target?
         for workspace in workspaces {
+            guard workspace.hasQualifiedSidecarLocation else { return .failure(.changed) }
             let entry: AgentSessionIndexEntry?
             if let live = currentMetadata(workspace.id), live.isAuthoritative {
                 // Saving failure does not veto an already authoritative live runtime.
@@ -61,9 +62,10 @@ enum AgentSavedSessionTargetLoader {
                 let live = currentMetadata(workspace.id)
                 entry = live?.isAuthoritative == true ? live?.entry : record?.sidebarEntry() ?? live?.entry
             }
+            guard let current = currentWorkspace(workspace.id), current.hasQualifiedSidecarLocation,
+                  sameStorage(workspace, current) else { return .failure(.changed) }
             guard let entry else { continue }
             guard entry.id == sessionID else { return .failure(.ambiguous) }
-            guard let current = currentWorkspace(workspace.id), current.id == workspace.id else { return .failure(.changed) }
             let tabs = current.composeTabs.filter { $0.id == entry.tabID }
             let stashes = current.stashedTabs.filter { $0.tab.id == entry.tabID }
             guard tabs.count + stashes.count == 1 else {
@@ -80,7 +82,8 @@ enum AgentSavedSessionTargetLoader {
         guard let found else { return .failure(.missing) }
         // A later workspace read may have suspended after the first match was captured.
         guard !Task.isCancelled, isAvailable(), isCurrent(found),
-              let current = currentWorkspace(found.workspace.id), current.id == found.workspace.id
+              let current = currentWorkspace(found.workspace.id), current.hasQualifiedSidecarLocation,
+              sameStorage(found.workspace, current)
         else { return .failure(.changed) }
         let tabs = current.composeTabs.filter { $0.id == found.tab.id }
         let stashes = current.stashedTabs.filter { $0.tab.id == found.tab.id }

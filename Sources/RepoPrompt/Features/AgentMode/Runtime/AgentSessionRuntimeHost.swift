@@ -57,7 +57,7 @@ final class AgentSessionRuntimeHost {
             guard let snapshot = await activation.authority.canonicalWorkspaceSnapshot(id), snapshot.health != .removed,
                   let workspace = try? JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes),
                   workspace.id == id else { return nil }
-            return workspace
+            return workspace.withRegisteredDocumentURL(snapshot.document.fileURL)
         }
         let attachments = try await AgentSessionStorageInputs.canonicalAttachmentConfiguration(
             storage: storage, workspaceDirectory: attachmentWorkspaceDirectory,

@@ -1901,9 +1901,16 @@ final class AgentOraclePillRoutingTests: XCTestCase {
     }
 
     private func makeFixture() async throws -> Fixture {
+        let storageRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AgentOraclePillRoutingTests-\(UUID().uuidString)", isDirectory: true)
+        let previousStorage = UserDefaults.standard.object(forKey: WorkspaceStoragePreference.key)
         let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+        UserDefaults.standard.set(storageRoot.path, forKey: WorkspaceStoragePreference.key)
         GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
-        defer { GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false) }
+        defer {
+            UserDefaults.standard.set(previousStorage, forKey: WorkspaceStoragePreference.key)
+            GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false)
+        }
         let composition = WindowStateCompositionFactory.make(
             windowID: Self.allocateFixtureWindowID(),
             deferredInitialAgentSystemWorkspaceRefresh: true,
@@ -1911,14 +1918,14 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         )
         await composition.workspaceManager.awaitInitialized()
 
-        let storageRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AgentOraclePillRoutingTests-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: storageRoot, withIntermediateDirectories: true)
-
-        var workspace = try XCTUnwrap(composition.workspaceManager.activeWorkspace)
+        let manager = composition.workspaceManager
+        let created = manager.createWorkspace(name: "Oracle pill routing", repoPaths: [])
+        await manager.finishWorkspaceCreation(workspaceIDs: [created.id])
+        var workspace = try XCTUnwrap(manager.workspace(withID: created.id))
+        let documentURL = try XCTUnwrap(workspace.registeredDocumentURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: documentURL.path))
         let tabID = UUID()
         let otherTabID = UUID()
-        workspace.customStoragePath = storageRoot
         workspace.composeTabs = [ComposeTabState(id: tabID), ComposeTabState(id: otherTabID)]
         workspace.activeComposeTabID = tabID
         if let index = composition.workspaceManager.workspaces.firstIndex(where: { $0.id == workspace.id }) {

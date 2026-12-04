@@ -6996,7 +6996,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             #endif
             return
         }
-        guard let workspace = workspaceManager?.activeWorkspace ?? lastKnownWorkspaceSnapshot else {
+        let currentWorkspace = if let workspaceManager {
+            workspaceManager.activeWorkspace
+        } else {
+            lastKnownWorkspaceSnapshot
+        }
+        guard let workspace = currentWorkspace, workspace.hasQualifiedSidecarLocation else {
+            settlePersistedLoadAttempt(attempt, exit: .cancelled)
             #if DEBUG
                 logPerform(outcome: "noWorkspace")
             #endif
@@ -7027,6 +7033,19 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             let prepareStartMS = restorePerfRecorder.timestampMSIfEnabled()
         #endif
         let outcome = await AgentSessionHydrationRuntime.read(request, attempt: hydration, dataService: dataService)
+        let workspaceAfterRead = if let workspaceManager {
+            workspaceManager.activeWorkspace
+        } else {
+            lastKnownWorkspaceSnapshot
+        }
+        guard let workspaceAfterRead,
+              AgentSavedSessionTargetLoader.sameStorage(workspace, workspaceAfterRead)
+        else {
+            if hydration.isCurrent {
+                settlePersistedLoadAttempt(attempt, exit: .cancelled)
+            }
+            return
+        }
         #if DEBUG
             if let prepareStartMS {
                 prepareDurationMS = restorePerfRecorder.elapsedMS(since: prepareStartMS)
@@ -7119,7 +7138,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             #if DEBUG
                 let applyStartMS = restorePerfRecorder.timestampMSIfEnabled()
             #endif
-            guard await applyPersistedHydration(payload, to: session, token: hydrationToken, hydration: hydration) else {
+            guard applyPersistedHydration(payload, to: session, token: hydrationToken, hydration: hydration) else {
                 #if DEBUG
                     logPerform(outcome: "staleBeforeApply")
                 #endif
@@ -7141,7 +7160,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         to session: TabSession,
         token: PersistedHydrationCommitToken,
         hydration: AgentSessionHydrationRuntime.Attempt
-    ) async -> Bool {
+    ) -> Bool {
         guard hydration.writer.session === session, hydration.isCurrent,
               payload.sessionID == token.requestedSessionID,
               persistentBindingTransitionIsCurrent(token.transition)
@@ -7428,8 +7447,15 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 restoreReadinessAfterRefusedTransition(previousReadiness, for: session, expectedTransition: transitionToken)
             }
         }
+        guard let storageWorkspace = workspaceManager?.workspace(withID: workspace.id),
+              storageWorkspace.hasQualifiedSidecarLocation
+        else { return .sessionNotFound }
+        func routeStorageIsCurrent() -> Bool {
+            guard let current = workspaceManager?.workspace(withID: workspace.id) else { return false }
+            return AgentSavedSessionTargetLoader.sameStorage(storageWorkspace, current)
+        }
         let hydrationRequest = AgentSessionHydrationRequest(
-            workspace: workspace,
+            workspace: storageWorkspace,
             tabID: tabID,
             sessionID: sessionID,
             resolvedDisplayName: resolvedSessionDisplayName(for: tabID),
@@ -7490,6 +7516,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
 
         guard payload.sessionID == sessionID,
+              routeStorageIsCurrent(),
               persistentBindingTransitionIsCurrent(transitionToken)
         else {
             return .sessionNotFound
@@ -7554,7 +7581,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             commitToken: hydrationToken,
             sourceItemsRevision: session.sourceItemsRevision
         )
-        guard await applyPersistedHydration(payload, to: session, token: hydrationToken, hydration: hydration) else {
+        guard routeStorageIsCurrent(),
+              applyPersistedHydration(payload, to: session, token: hydrationToken, hydration: hydration)
+        else {
+            settlePersistedLoadAttempt(routeAttempt, exit: .cancelled)
             return .sessionNotFound
         }
         settlePersistedLoadAttempt(routeAttempt, exit: .payloadApplied)

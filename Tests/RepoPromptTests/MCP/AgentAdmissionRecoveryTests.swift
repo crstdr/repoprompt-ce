@@ -4219,13 +4219,15 @@ import XCTest
                 rootMapPolicy: .snapshotMetadata
             ).receipt)
             XCTAssertEqual(receipt.kind, .full)
+            let acceptedWorkspaceA = try XCTUnwrap(manager.workspace(withID: workspaceA.id))
+            let acceptedWorkspaceB = try XCTUnwrap(manager.workspace(withID: workspaceB.id))
             return Fixture(
                 runtime: runtime,
                 client: client,
                 manager: manager,
                 prompt: prompt,
-                workspaceA: workspaceA,
-                workspaceB: workspaceB,
+                workspaceA: acceptedWorkspaceA,
+                workspaceB: acceptedWorkspaceB,
                 workspaceAURL: workspaceAURL,
                 workspaceBURL: workspaceBURL,
                 profileIdentifier: profileIdentifier,

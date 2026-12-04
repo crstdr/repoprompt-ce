@@ -116,15 +116,13 @@ package actor GitDiffSnapshotPublisher {
         let backend = await vcsService.backend(forRepoRoot: repo.rootURL)
         let commitGraph = try await backend.getCommitGraph(maxLines: 20, at: repo.rootURL)
         try await beforeWrite?()
-        // Allocate the ID only after the final suspension. Allocation and writes are synchronous
-        // on this publisher, so another admitted publication cannot claim the same automatic ID.
         let snapshotID = resolveSnapshotID(
             override: snapshotIDOverride,
             workspaceDirectory: workspaceDirectory,
             repoKey: repo.repoKey
         )
-        var snapshotWriteCompleted = false
         let manifest: GitDiffSnapshotManifest
+        var snapshotWriteCompleted = false
         do {
             manifest = try store.writeSnapshot(
                 workspaceDirectory: workspaceDirectory,
@@ -143,7 +141,6 @@ package actor GitDiffSnapshotPublisher {
                 repoRoot: repo.rootPath,
                 tabID: tabID
             )
-
             snapshotWriteCompleted = true
             try store.writeCurrentSnapshotID(snapshotID, workspaceDirectory: workspaceDirectory, repoKey: repo.repoKey)
         } catch {

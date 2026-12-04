@@ -128,6 +128,10 @@ enum WorkspaceUnreadableDocumentBackup {
         let documentLock = lock(for: url)
         documentLock.lock()
         defer { documentLock.unlock() }
+        try replaceWorkspaceDocument(data, at: url)
+    }
+
+    private static func replaceWorkspaceDocument(_ data: Data, at url: URL) throws {
         let current: Data?
         do {
             current = try DomainRecoveryBackup.existingBytes(at: url)

@@ -203,8 +203,8 @@ actor ChatDataService {
         from sourceWorkspace: WorkspaceModel,
         to destinationWorkspace: WorkspaceModel
     ) async throws -> WorkspaceSessionSidecarPreparedBatch? {
-        let sourceWorkspaceDirectory = resolvedWorkspaceFolderURL(for: sourceWorkspace)
-        let destinationWorkspaceDirectory = resolvedWorkspaceFolderURL(for: destinationWorkspace)
+        let sourceWorkspaceDirectory = try resolvedWorkspaceFolderURL(for: sourceWorkspace)
+        let destinationWorkspaceDirectory = try resolvedWorkspaceFolderURL(for: destinationWorkspace)
         let canonicalWorkspaceID = destinationWorkspace.id
         return try await withCheckedThrowingContinuation {
             (continuation: CheckedContinuation<WorkspaceSessionSidecarPreparedBatch?, Error>) in
@@ -309,27 +309,26 @@ actor ChatDataService {
         _ session: ChatSession,
         for workspace: WorkspaceModel
     ) async throws -> URL {
-        // 1) Get "Chats" folder
-        let chatsFolder = try ensureChatsFolder(for: workspace)
+        let chatsFolder = try Self.resolvedWorkspaceFolderURL(for: workspace).appendingPathComponent("Chats")
+        let registeredDocument = workspace.legacyDocumentURL
 
-        // 2) Build file URL
         let filename = "ChatSession-\(session.id.uuidString).json"
         let fileURL = chatsFolder.appendingPathComponent(filename)
 
-        // 3) Update session with file path & timestamp and capture it as a constant copy
         var sessionToSave = session
         sessionToSave.fileURL = fileURL
         sessionToSave.savedAt = Date()
         let sessionCopy = sessionToSave // constant copy to capture in the closure
 
-        // 4) Encode & write using a fresh encoder inside the shared static queue
+        // Commit on the same queue as Chat history rehomes.
         return try await withCheckedThrowingContinuation { continuation in
             Self.fileSaveQueue.async {
                 do {
                     let freshEncoder = JSONEncoder() // Use a fresh encoder
                     let data = try freshEncoder.encode(sessionCopy)
-                    try AppProfileLocations.current.validateMetadataFile(fileURL)
-                    try data.write(to: fileURL, options: .atomic)
+                    try WorkspaceManagerViewModel.writeSessionSidecar(
+                        data, to: fileURL, registeredDocument: registeredDocument, createFolder: true
+                    )
                     continuation.resume(returning: fileURL)
                 } catch {
                     continuation.resume(throwing: error)
@@ -480,7 +479,7 @@ actor ChatDataService {
 
     /// Returns a list of "ChatSession-xxx.json" files in the workspace’s Chats folder, sorted by mod date desc.
     func listChatSessions(for workspace: WorkspaceModel) async throws -> [URL] {
-        let chatsFolder = Self.resolvedWorkspaceFolderURL(for: workspace).appendingPathComponent("Chats")
+        let chatsFolder = try Self.resolvedWorkspaceFolderURL(for: workspace).appendingPathComponent("Chats")
         try AppProfileLocations.current.validateMetadataFile(chatsFolder)
         guard FileManager.default.fileExists(atPath: chatsFolder.path) else { return [] }
         let sortedFiles = try await Self.listChatSessionURLs(in: chatsFolder)
@@ -672,33 +671,11 @@ actor ChatDataService {
 
     // MARK: - Folder Helpers
 
-    /// Creates (if needed) and returns the "Chats" subfolder for the given workspace.
-    /// Uses workspace.customStoragePath if set, else the default ~Library location.
-    private func ensureChatsFolder(for workspace: WorkspaceModel) throws -> URL {
-        let baseFolder = try workspaceFolderURL(for: workspace)
-        let chatsFolder = baseFolder.appendingPathComponent("Chats")
-
-        try AppProfileLocations.current.validateMetadataFile(chatsFolder)
-        if !FileManager.default.fileExists(atPath: chatsFolder.path) {
-            try FileManager.default.createDirectory(at: chatsFolder, withIntermediateDirectories: true)
-        }
-        return chatsFolder
-    }
-
-    private nonisolated static func resolvedWorkspaceFolderURL(for workspace: WorkspaceModel) -> URL {
-        WorkspaceSessionSidecarMigration.workspaceDirectory(
+    private nonisolated static func resolvedWorkspaceFolderURL(for workspace: WorkspaceModel) throws -> URL {
+        guard workspace.hasQualifiedSidecarLocation else { throw CocoaError(.fileReadNoSuchFile) }
+        return WorkspaceSessionSidecarMigration.workspaceDirectory(
             for: workspace,
             root: workspaceRootURL()
         )
-    }
-
-    /// Return the main folder for the workspace.
-    private func workspaceFolderURL(for workspace: WorkspaceModel) throws -> URL {
-        let workspaceDir = Self.resolvedWorkspaceFolderURL(for: workspace)
-        try AppProfileLocations.current.validateMetadataFile(workspaceDir)
-        if !FileManager.default.fileExists(atPath: workspaceDir.path) {
-            try FileManager.default.createDirectory(at: workspaceDir, withIntermediateDirectories: true)
-        }
-        return workspaceDir
     }
 }

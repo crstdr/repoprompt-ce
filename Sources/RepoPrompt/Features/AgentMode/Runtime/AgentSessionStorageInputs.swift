@@ -73,6 +73,7 @@ struct AgentSessionStorageInputs {
     ) async throws -> AgentSessionAttachmentRuntime.Configuration {
         guard resourcesAreCurrent(),
               let workspace = await storage.readWorkspace(storage.workspaceID), workspace.id == storage.workspaceID,
+              workspace.hasQualifiedSidecarLocation,
               resourcesAreCurrent(), !Task.isCancelled
         else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
         let location = AgentSessionAttachmentLocation(
@@ -87,7 +88,8 @@ struct AgentSessionStorageInputs {
         }, locationIsCurrent: { captured, session in
             guard resourcesAreCurrent(), captured == location,
                   session.persistentSessionBindingIdentity?.workspaceID == storage.workspaceID,
-                  let current = await storage.readWorkspace(storage.workspaceID), current.id == storage.workspaceID
+                  let current = await storage.readWorkspace(storage.workspaceID), current.id == storage.workspaceID,
+                  current.hasQualifiedSidecarLocation
             else { return false }
             return resourcesAreCurrent()
                 && session.persistentSessionBindingIdentity?.workspaceID == storage.workspaceID
@@ -99,7 +101,7 @@ struct AgentSessionStorageInputs {
     }
 
     static func retainedAttachmentsRoot(workspace: WorkspaceModel?, isSuppressed: Bool) -> URL? {
-        guard !isSuppressed, let workspace else { return nil }
+        guard !isSuppressed, let workspace, workspace.hasQualifiedSidecarLocation else { return nil }
         let folder = WorkspaceSessionSidecarMigration
             .workspaceDirectory(for: workspace, root: AgentSessionDataService.defaultWorkspaceRootURL())
             .appendingPathComponent("AgentSessions", isDirectory: true)

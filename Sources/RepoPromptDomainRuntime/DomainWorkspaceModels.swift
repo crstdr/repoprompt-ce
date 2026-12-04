@@ -3,6 +3,15 @@ import CryptoKit
 import Foundation
 
 package enum DomainWorkspaceStoragePath {
+    package static func indexedDirectoryName(_ stored: String?, name: String, id: UUID) -> String {
+        if let stored, stored.hasPrefix("Workspace-"), stored.hasSuffix("-\(id.uuidString)"),
+           !stored.contains("/"), !stored.contains("\0")
+        {
+            return stored
+        }
+        return directoryName(name: name, id: id)
+    }
+
     package static func directoryName(name: String, id: UUID) -> String {
         let safeName = name
             .replacingOccurrences(of: "/", with: "_")

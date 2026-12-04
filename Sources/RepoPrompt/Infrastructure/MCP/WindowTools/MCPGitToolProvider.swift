@@ -505,14 +505,30 @@ final class MCPGitToolProvider {
         // non-domain path may fall back to the window's active workspace.
         let capturedWorkspaceID = appContext?.resolvedTabContext.snapshot.workspaceID
         let routedWorkspace: WorkspaceModel? = if let capturedWorkspaceID {
-            workspaceManager.workspaces.first { $0.id == capturedWorkspaceID }
+            workspaceManager.workspace(withID: capturedWorkspaceID)
         } else {
             workspaceManager.activeWorkspace
         }
         guard let workspace = routedWorkspace else {
             throw MCPError.invalidParams("No active workspace in this window. Use manage_workspaces action='list' to see available workspaces, then action='switch' to load one.")
         }
-        let workspaceDirectory = workspaceManager.workspaceDirectory(for: workspace)
+        let workspaceID = workspace.id
+        let capturedSidecarDirectory = workspaceManager.qualifiedSidecarDirectory(for: workspace)
+        @Sendable func requireSidecarDirectory() throws -> URL {
+            guard let capturedSidecarDirectory else {
+                throw MCPError.invalidParams("Workspace storage is unavailable for Git snapshots.")
+            }
+            return capturedSidecarDirectory
+        }
+        let requireCurrentWorkspaceDirectory: @MainActor @Sendable (Bool) throws -> Void = { artifactsWritten in
+            let workspaceDirectory = try requireSidecarDirectory()
+            guard workspaceManager.currentWorkspaceForGitArtifact(id: workspaceID, directory: workspaceDirectory) != nil else {
+                let detail = artifactsWritten
+                    ? "Git artifacts were written to the original storage, but the workspace location changed before they could be advertised."
+                    : "Workspace storage changed during the Git operation."
+                throw MCPError.invalidParams(detail)
+            }
+        }
         let store = GitDiffSnapshotStore()
         let vcsService = VCSService.shared
 
@@ -746,7 +762,9 @@ final class MCPGitToolProvider {
             var warningParts: [String: [String]] = [:]
             let root: WorkspaceRootRef
             do {
+                try requireCurrentWorkspaceDirectory(false)
                 root = try await dependencies.context.ensureGitDataRootLoaded(workspace, workspaceManager)
+                try requireCurrentWorkspaceDirectory(false)
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
@@ -866,6 +884,7 @@ final class MCPGitToolProvider {
         typealias SnapshotRef = GitDiffSnapshotStore.GitDiffSnapshotRef
 
         func resolveCurrentSnapshotRef(for repo: GitRepoDescriptor) throws -> SnapshotRef {
+            let workspaceDirectory = try requireSidecarDirectory()
             if let currentID = store.readCurrentSnapshotID(workspaceDirectory: workspaceDirectory, repoKey: repo.repoKey, fallbackToLegacy: false) {
                 return SnapshotRef(repoKey: repo.repoKey, snapshotID: currentID)
             }
@@ -877,6 +896,7 @@ final class MCPGitToolProvider {
             snapshotDirRaw: String?,
             preferredRepo: GitRepoDescriptor?
         ) throws -> SnapshotRef {
+            let workspaceDirectory = try requireSidecarDirectory()
             if let snapshotDirRaw, !snapshotDirRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 let trimmed = snapshotDirRaw.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard trimmed.hasPrefix("repos/") else {
@@ -975,6 +995,7 @@ final class MCPGitToolProvider {
             }
 
             if lowered == "last" {
+                let workspaceDirectory = try requireSidecarDirectory()
                 // Try repo-scoped CURRENT only
                 guard let currentID = store.readCurrentSnapshotID(workspaceDirectory: workspaceDirectory, repoKey: repo.repoKey, fallbackToLegacy: false) else {
                     throw MCPError.invalidParams("No CURRENT snapshot available for compare: \"last\" in repo: \(repo.displayName)")
@@ -988,11 +1009,14 @@ final class MCPGitToolProvider {
 
             // Try to resolve as snapshot ID (repo-scoped only)
             if let normalized = GitDiffSnapshotStore.normalizeSnapshotID(rawInput) {
-                if let manifest = try? store.readManifest(workspaceDirectory: workspaceDirectory, repoKey: repo.repoKey, snapshotID: normalized) {
+                if let capturedSidecarDirectory,
+                   let manifest = try? store.readManifest(workspaceDirectory: capturedSidecarDirectory, repoKey: repo.repoKey, snapshotID: normalized)
+                {
                     let spec = GitDiffCompareSpec.uncommitted(base: manifest.fingerprint.headSHA)
                     return (spec, spec.displayString, rawInput)
                 }
                 if looksLikeSnapshotID(normalized) {
+                    _ = try requireSidecarDirectory()
                     throw MCPError.invalidParams("Snapshot not found for compare: \(rawInput) in repo: \(repo.displayName)")
                 }
             }
@@ -1213,6 +1237,7 @@ final class MCPGitToolProvider {
 
             // If artifacts requested, use the publisher
             if artifacts {
+                let workspaceDirectory = try requireSidecarDirectory()
                 let modeRaw = args["mode"]?.stringValue?.lowercased() ?? "standard"
                 guard let mode = GitDiffPublishMode(rawValue: modeRaw) else {
                     throw MCPError.invalidParams("Invalid mode: \(modeRaw)")
@@ -1269,6 +1294,7 @@ final class MCPGitToolProvider {
                 }
 
                 let publisher = GitDiffSnapshotPublisher.shared
+                let beforeWrite: @Sendable () async throws -> Void = { try await requireCurrentWorkspaceDirectory(false) }
 
                 // Multi-root artifact diff
                 if isMultiRepo {
@@ -1333,8 +1359,10 @@ final class MCPGitToolProvider {
                                 contextLines: contextLines,
                                 detectRenames: detectRenames,
                                 snapshotIDOverride: snapshotIDOverride,
-                                tabID: tabID
+                                tabID: tabID,
+                                beforeWrite: beforeWrite
                             )
+                            try await requireCurrentWorkspaceDirectory(true)
                             let snapshotID = manifest.snapshotID
                             let snapshotDirURL = store.snapshotDir(
                                 workspaceDirectory: workspaceDirectory,
@@ -1445,8 +1473,10 @@ final class MCPGitToolProvider {
                     contextLines: contextLines,
                     detectRenames: detectRenames,
                     snapshotIDOverride: snapshotIDOverride,
-                    tabID: tabID
+                    tabID: tabID,
+                    beforeWrite: beforeWrite
                 )
+                try requireCurrentWorkspaceDirectory(true)
 
                 let snapshotID = manifest.snapshotID
                 let snapshotDirURL = store.snapshotDir(workspaceDirectory: workspaceDirectory, repoKey: primaryRepo.repoKey, snapshotID: snapshotID)

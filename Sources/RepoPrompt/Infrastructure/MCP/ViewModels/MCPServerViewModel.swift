@@ -4111,7 +4111,8 @@ final class MCPServerViewModel: ObservableObject {
             let workspaceContext: ContextBuilderWorkspaceContext?
             if purpose == .agentModeRun {
                 guard let workspaceID = context.workspaceID,
-                      let workspace = targetWindow.workspaceManager.workspaces.first(where: { $0.id == workspaceID })
+                      let workspace = targetWindow.workspaceManager.workspace(withID: workspaceID),
+                      let workspaceDirectory = targetWindow.workspaceManager.qualifiedSidecarDirectory(for: workspace)
                 else {
                     throw MCPError.invalidParams(ContextBuilderWorkspaceContextError.readiness(
                         WorkspaceRootReadinessFailure(reason: .workspaceUnavailable, expectedCount: 0, loadedCount: 0, missingCount: 0)
@@ -4121,7 +4122,7 @@ final class MCPServerViewModel: ObservableObject {
                     workspaceContext = try await ContextBuilderWorkspaceContext.resolve(
                         from: context,
                         workspaceRepoPaths: workspace.repoPaths,
-                        workspaceDirectoryPath: targetWindow.workspaceManager.workspaceDirectory(for: workspace).path,
+                        workspaceDirectoryPath: workspaceDirectory.path,
                         workspaceManager: targetWindow.workspaceManager
                     )
                 } catch is CancellationError {

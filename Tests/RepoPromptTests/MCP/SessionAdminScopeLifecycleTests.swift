@@ -9283,7 +9283,104 @@ final class SessionAdminInventoryReadTests: XCTestCase {
     }
 
     func testExactTargetApprovalContinuesColdSavedLinkAndManagedTaskWithoutUserTurn() async throws {
-        try await assertExactTargetFlow(placement: "current")
+        try await assertExactTargetFlow(placement: "current", renameTargetWorkspace: true)
+    }
+
+    func testColdSQLiteOversightRegrantsAfterRegisteredWorkspaceRename() async throws {
+        let observerID = UUID()
+        let targetID = UUID()
+        let observer = try await LoadedWindowFixture.make(activeID: observerID, parentID: nil)
+        addTeardownBlock { @MainActor in await observer.cleanup() }
+        let target = try await LoadedWindowFixture.make(activeID: targetID, parentID: nil, processRuntime: observer.runtime)
+        addTeardownBlock { @MainActor in await target.cleanup() }
+        try observer.installCarriers()
+        try target.installCarriers()
+        _ = try await observer.persistActiveCarriers()
+        let document = try await target.persistActiveCarriers()
+        let targetManager = target.window.workspaceManager
+        let targetVM = target.window.agentModeViewModel
+        let workspace = try XCTUnwrap(targetManager.activeWorkspace)
+        let targetTab = try XCTUnwrap(workspace.composeTabs.first)
+        let observerTab = try XCTUnwrap(observer.carriers?.composeTabs.first)
+        let observerVM = observer.window.agentModeViewModel
+        let observerSession = observerVM.session(for: observerTab.id)
+        _ = try XCTUnwrap(observerVM.test_installPersistentSessionBinding(sessionID: observerID, on: observerSession, updateWorkspaceMetadata: true))
+        observerSession.hasLoadedPersistedState = true
+        observerSession.recordRestorationAuthoritative(.persistedPayloadApplied)
+
+        let payload = AgentSession(id: targetID, workspaceID: workspace.id, composeTabID: targetTab.id, name: "Registered oversight target")
+        let payloadURL = try await AgentSessionDataService.shared.saveAgentSession(payload, for: workspace)
+        let originalDirectory = document.deletingLastPathComponent().standardizedFileURL
+        XCTAssertEqual(payloadURL.deletingLastPathComponent().deletingLastPathComponent().standardizedFileURL, originalDirectory)
+        let renamed = "Cold oversight \(targetID.uuidString)"
+        targetManager.renameWorkspace(workspace, newName: renamed)
+        try await AsyncTestWait.waitUntil("rename is committed in the original workspace document") {
+            let saved = (try? Data(contentsOf: document)).flatMap {
+                try? WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(documentBytes: $0, fileURL: document)
+            }
+            return saved?.name == renamed && targetManager.activeWorkspace?.name == renamed
+        }
+        let current = try XCTUnwrap(targetManager.activeWorkspace)
+        let peer = originalDirectory.deletingLastPathComponent()
+            .appendingPathComponent(targetManager.directoryName(for: current), isDirectory: true)
+            .appendingPathComponent("AgentSessions", isDirectory: true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: peer.path))
+        if let prior = targetVM.sessions[targetTab.id] {
+            prior.saveDebounceTask?.cancel()
+            prior.persistedLoadTask?.cancel()
+            await prior.persistedLoadTask?.value
+        }
+        targetVM.test_removeSession(tabID: targetTab.id)
+
+        let directory = observer.directory
+        let legacyURL = directory.appendingPathComponent(AgentSessionOversightIntentStore.filename)
+        let database = OverseerContinuityStore(databaseURL: directory.appendingPathComponent("Overseer/continuity.sqlite"), profile: "temporary-overseer")
+        let pair = AgentSessionOversightIntent(observerSessionID: observerID, targetSessionID: targetID)
+        func makeIntentStore() -> AgentSessionOversightIntentStore {
+            .init(fileURL: legacyURL, backupsDirectoryURL: directory, mode: .enabled)
+        }
+        do {
+            let seed = makeIntentStore()
+            _ = await seed.loadForLaunch()
+            _ = await seed.insert(pair)
+            await seed.serializationBarrier()
+        }
+        let savedLink = try XCTUnwrap(database.rows(kind: .link).first { $0.id == pair.continuityID })
+        XCTAssertFalse(savedLink.terminal)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyURL.path), "The cold store must have only the SQLite row to restore")
+
+        let host = WindowStatesManager.makeForTesting(windowSessionFileURL: directory.appendingPathComponent("window-state.json"))
+        let autoRestoreKey = "autoRestoreWorkspacesEnabled_v2"
+        let previousAutoRestore = UserDefaults.standard.object(forKey: autoRestoreKey)
+        defer { UserDefaults.standard.set(previousAutoRestore, forKey: autoRestoreKey) }
+        host.autoRestoreWorkspacesEnabled = true
+        host.allWindows = [observer.window, target.window]
+        host.loadWindowRestoreSessionIfNeeded()
+        try await AsyncTestWait.waitUntil("isolated window restore topology admits oversight recovery") {
+            host.agentSessionLinkRestoreTopologyState().admitsAutomaticRestore
+        }
+        let authority = DomainAgentSessionLinkAuthority(identity: .init(runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date()))
+        let bridge = AgentSessionLinkRuntimeBridge(authority: authority, host: host, toolAdvertisementInvalidator: { _ in })
+        bridge.attach(host: host)
+        defer {
+            bridge.freezeForTermination()
+            WindowStatesManager.shared.attachAgentSessionLinkBridge()
+        }
+        XCTAssertNil(targetVM.sessions[targetTab.id], "The launch coordinator must hydrate the saved target")
+        await bridge.bootstrapIntentStore(makeIntentStore())
+        try await AsyncTestWait.waitUntil("cold SQLite link establishes a fresh grant", timeout: 10) {
+            await bridge.test_settleLaunchReconciliation()
+            return bridge.test_launchEntryState(for: pair) == .active
+        }
+        let links = await authority.links(forObserver: observerID)
+        XCTAssertEqual(links.items.count, 1)
+        let restored = try XCTUnwrap(targetVM.sessions[targetTab.id])
+        XCTAssertTrue(restored.qualifiedRestorationReadiness.isAuthoritative)
+        XCTAssertEqual(restored.activeAgentSessionID, targetID)
+        let restoredRow = try XCTUnwrap(database.rows(kind: .link).first { $0.id == pair.continuityID })
+        XCTAssertFalse(restoredRow.terminal)
+        XCTAssertEqual(restoredRow.payload, savedLink.payload)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: peer.path))
     }
 
     func testExactTargetApprovalPreparesHistoricalSessionWithoutRebindingVisibleTab() async throws {
@@ -9659,7 +9756,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
         try await assertExactTargetFlow(placement: "historical", duringRun: "shutdown-active", longWatch: true)
     }
 
-    private func assertExactTargetFlow(placement: String, retirement: String = "revoke", checksConnectionChanges: Bool = false, duringRun: String? = nil, longWatch: Bool = false, terminalStatus: NativeAgentRuntimeTurnStatus = .completed, reconnectBeforeActivation: Bool = false, deferredFixturePublication: Bool = false, checksLookout: Bool = false) async throws {
+    private func assertExactTargetFlow(placement: String, retirement: String = "revoke", checksConnectionChanges: Bool = false, duringRun: String? = nil, longWatch: Bool = false, terminalStatus: NativeAgentRuntimeTurnStatus = .completed, reconnectBeforeActivation: Bool = false, deferredFixturePublication: Bool = false, checksLookout: Bool = false, renameTargetWorkspace: Bool = false) async throws {
         // This is the full-access OFF approval-card flow. Never inherit the machine's real setting.
         let previousFullAccess = OverseerGlobalAutoApprove.isEnabled
         OverseerGlobalAutoApprove.isEnabled = { false }
@@ -9820,9 +9917,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                     && observerFixture.window.apiSettingsViewModel.agentAvailability.claudeCodeAvailable
             }
             let targetTab = try XCTUnwrap(targetFixture.carriers?.composeTabs.first)
-            let workspaceIndex = try XCTUnwrap(targetFixture.window.workspaceManager.workspaces.firstIndex { $0.id == targetFixture.carriers?.id })
-            targetFixture.window.workspaceManager.workspaces[workspaceIndex].customStoragePath = targetFixture.directory.appendingPathComponent("sessions")
-            let workspace = targetFixture.window.workspaceManager.workspaces[workspaceIndex]
+            let workspace = try XCTUnwrap(targetFixture.window.workspaceManager.activeWorkspace)
             // Unlike the read-only inventory fixtures, this test dispatches a real write. Publish
             // both carriers through the workspace owner so a save cannot reload their older disk tabs.
             let targetManager = targetFixture.window.workspaceManager
@@ -9860,7 +9955,30 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 id: targetID, workspaceID: workspace.id, composeTabID: targetTab.id, name: "Never visited idle target",
                 agentKind: "claudeCode", agentModel: "", isMCPOriginated: false
             ), for: workspace)
+            XCTAssertEqual(
+                savedURL.deletingLastPathComponent().deletingLastPathComponent().standardizedFileURL,
+                sourceWorkspaceURL.deletingLastPathComponent().standardizedFileURL
+            )
             addTeardownBlock { try? FileManager.default.removeItem(at: savedURL) }
+            if renameTargetWorkspace {
+                let renamed = "Renamed target \(targetID.uuidString)"
+                targetManager.renameWorkspace(workspace, newName: renamed)
+                try await AsyncTestWait.waitUntil("authoritative rename is saved to the original document") {
+                    let bytes = try? Data(contentsOf: sourceWorkspaceURL)
+                    let disk = bytes.flatMap { try? WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(documentBytes: $0, fileURL: sourceWorkspaceURL) }
+                    return disk?.name == renamed && targetManager.activeWorkspace?.name == renamed
+                }
+                let registered = try XCTUnwrap(targetManager.activeWorkspace)
+                XCTAssertEqual(targetManager.workspaceFileURL(for: registered), sourceWorkspaceURL)
+                XCTAssertEqual(
+                    try XCTUnwrap(targetManager.gitDataDirectory(for: registered)).deletingLastPathComponent().standardizedFileURL,
+                    sourceWorkspaceURL.deletingLastPathComponent().standardizedFileURL
+                )
+                let index = try XCTUnwrap(targetManager.workspaces.firstIndex { $0.id == registered.id })
+                targetManager.workspaces[index].customStoragePath = targetFixture.directory.appendingPathComponent("Disagrees")
+                XCTAssertNil(targetManager.gitDataDirectory(for: registered), "An earlier model cannot mask a current storage conflict")
+                targetManager.workspaces[index] = registered
+            }
             // Workspace activation can materialize the selected row. Remove only this disposable
             // runtime to reproduce the never-visited saved carrier, not a fake live endpoint.
             targetVM.test_removeSession(tabID: targetTab.id)

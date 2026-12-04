@@ -662,6 +662,30 @@ final class AgentSessionMetadataIndexCoalescingTests: XCTestCase {
         XCTAssertEqual(afterSave, .absent)
     }
 
+    func testFirstRestrictedChildSaveUsesRenamedLegacyWorkspaceDirectory() async throws {
+        let fixture = Fixture()
+        defer { fixture.cleanUp() }
+        try FileManager.default.createDirectory(at: fixture.root, withIntermediateDirectories: true)
+        let document = fixture.root.appendingPathComponent("workspace.json")
+        let original = WorkspaceModel(id: fixture.workspace.id, name: "Original", repoPaths: [])
+        try JSONEncoder().encode(original).write(to: document)
+        var renamed = original.withRegisteredDocumentURL(document, legacy: true)
+        renamed.name = "Renamed"
+
+        let parentID = UUID()
+        var helper = fixture.session(name: "Helper")
+        helper.parentSessionID = parentID
+        helper.purpose = AgentSession.computerUsePurpose
+        let saved = try await fixture.service.saveAgentSession(helper, for: renamed)
+        XCTAssertEqual(saved.deletingLastPathComponent().deletingLastPathComponent().path, fixture.root.path)
+        let indexed = await fixture.service.cachedRestrictedChild(of: parentID, for: renamed)
+        XCTAssertEqual(indexed, .unique(helper.id))
+        let unqualified = await fixture.service.cachedRestrictedChild(
+            of: parentID, for: renamed.withRegisteredDocumentURL(nil, legacy: true)
+        )
+        XCTAssertEqual(unqualified, .unavailable)
+    }
+
     func testRestrictedChildIndexRequiresReconciliationAndTracksMembershipDeltas() async throws {
         let fixture = Fixture()
         defer { fixture.cleanUp() }

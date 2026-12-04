@@ -274,6 +274,7 @@ package struct DomainPersistenceCoordinator {
         let id: UUID
         let name: String
         let customStoragePath: URL?
+        let storageDirectoryName: String?
         let isSystemWorkspace: Bool
         let isHiddenInMenus: Bool
     }
@@ -1131,7 +1132,7 @@ package struct DomainPersistenceCoordinator {
             let fileURL = entry.customStoragePath?.appendingPathComponent("workspace.json")
                 ?? workspaceRoot
                 .appendingPathComponent(
-                    DomainWorkspaceStoragePath.directoryName(name: entry.name, id: entry.id),
+                    DomainWorkspaceStoragePath.indexedDirectoryName(entry.storageDirectoryName, name: entry.name, id: entry.id),
                     isDirectory: true
                 )
                 .appendingPathComponent("workspace.json")
@@ -2250,7 +2251,7 @@ package struct DomainPersistenceCoordinator {
                 let url = entry.customStoragePath?.appendingPathComponent("workspace.json")
                     ?? workspaceRoot
                     .appendingPathComponent(
-                        DomainWorkspaceStoragePath.directoryName(name: entry.name, id: entry.id),
+                        DomainWorkspaceStoragePath.indexedDirectoryName(entry.storageDirectoryName, name: entry.name, id: entry.id),
                         isDirectory: true
                     )
                     .appendingPathComponent("workspace.json")

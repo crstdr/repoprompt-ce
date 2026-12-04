@@ -72,7 +72,20 @@ enum WorkspaceStoragePaths {
         MCPFilesystemIdentity.current.buildFlavor == .debug ? "RepoPrompt-Debug-Backup" : "RepoPrompt-Backup"
     }
 
-    static let defaultRoot: URL = {
+    #if DEBUG
+        @TaskLocal static var test_defaultRoot: URL?
+    #endif
+
+    static var defaultRoot: URL {
+        #if DEBUG
+            if let test_defaultRoot {
+                return test_defaultRoot
+            }
+        #endif
+        return profileDefaultRoot
+    }
+
+    private static let profileDefaultRoot: URL = {
         let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
         return home
             .appendingPathComponent("Library", isDirectory: true)
@@ -380,6 +393,7 @@ struct WorkspaceIndexEntry: Codable {
     let id: UUID
     var name: String
     var customStoragePath: URL?
+    var storageDirectoryName: String? = nil
     var isSystemWorkspace: Bool
     var isHiddenInMenus: Bool
 }
@@ -1210,6 +1224,21 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
     }
 
+    /// A payload-only replacement can omit placement, but cannot choose a new document URL.
+    private var legacyWorkspaceFileURLsByID: [UUID: URL] = [:]
+
+    private func refreshLegacyWorkspaceFileURLs() {
+        guard domainWorkspaceAuthorityClient == nil else { return }
+        let previousURLs = legacyWorkspaceFileURLsByID
+        let candidates = workspaces.lazy.map { workspace -> (UUID, URL?) in
+            guard !workspace.isEphemeral else { return (workspace.id, nil) }
+            let url = workspace.legacyDocumentURL
+                ?? (workspace.requiresRegisteredDocument ? previousURLs[workspace.id] : nil)
+            return (workspace.id, url)
+        }
+        legacyWorkspaceFileURLsByID = Dictionary(candidates, uniquingKeysWith: { _, _ in nil }).compactMapValues { $0 }
+    }
+
     private func rebuildSessionCarrierIndexes() {
         // Workspace IDs should be unique, but a corrupted index or
         // migration bug must not SIGTRAP every workspace assignment.
@@ -1431,6 +1460,7 @@ class WorkspaceManagerViewModel: ObservableObject {
               previous[publication.index] == publication.previous,
               workspaces[publication.index] == publication.replacement
         else {
+            refreshLegacyWorkspaceFileURLs()
             rebuildSessionCarrierIndexes()
             refreshSelectionMirrorContextRevision()
             refreshChooserRowsAfterLocalMutation(from: previous)
@@ -3712,7 +3742,22 @@ class WorkspaceManagerViewModel: ObservableObject {
     /// Uses index-based lookup for O(1) performance without duplication.
     func workspace(withID id: UUID?) -> WorkspaceModel? {
         guard let id, let idx = workspaceIndexMap[id], workspaces.indices.contains(idx) else { return nil }
-        return workspaces[idx]
+        return workspaceWithRegisteredLocation(workspaces[idx])
+    }
+
+    func workspaceWithRegisteredLocation(_ workspace: WorkspaceModel) -> WorkspaceModel {
+        if domainWorkspaceAuthorityClient != nil {
+            return workspace.withRegisteredDocumentURL(domainWorkspaceFileURLsByID[workspace.id])
+        }
+        return workspaceWithLegacyDocumentLocation(workspace)
+    }
+
+    private func workspaceWithLegacyDocumentLocation(_ workspace: WorkspaceModel) -> WorkspaceModel {
+        guard !workspace.isEphemeral, workspace.requiresRegisteredDocument,
+              workspace.registeredDocumentURL == nil,
+              let documentURL = legacyWorkspaceFileURLsByID[workspace.id]
+        else { return workspace }
+        return workspace.withRegisteredDocumentURL(documentURL, legacy: true)
     }
 
     /// Returns one canonical routing snapshot. Production callers read the runtime authority;
@@ -3852,15 +3897,7 @@ class WorkspaceManagerViewModel: ObservableObject {
     /// A small sub-view-model (draft) for capturing "in-progress" workspace creation data
     @Published var creationDraft = WorkspaceCreationDraft()
 
-    @Published var globalCustomStorageURL: URL? {
-        didSet {
-            if let url = globalCustomStorageURL {
-                UserDefaults.standard.set(url.path, forKey: "GlobalCustomStorageURL")
-            } else {
-                UserDefaults.standard.removeObject(forKey: "GlobalCustomStorageURL")
-            }
-        }
-    }
+    @Published private(set) var globalCustomStorageURL: URL?
 
     private var currentBaseRoot: URL {
         globalCustomStorageURL ?? defaultWorkspaceRoot()
@@ -4307,6 +4344,12 @@ class WorkspaceManagerViewModel: ObservableObject {
     private var rootRefreshOperationID: UUID?
     // Tracked reload tasks and tokens
     private var reloadWorkspacesTask: Task<Void, Never>?
+    #if DEBUG
+        @TaskLocal static var test_beforeLegacyWorkspaceReloadApply: (@Sendable () async -> Void)?
+        var test_pendingWorkspaceReload: Task<Void, Never>? {
+            reloadWorkspacesTask
+        }
+    #endif
     private var reloadPresetsTask: Task<Void, Never>?
     private var reloadWorkspacesToken: UUID?
     private var reloadPresetsToken: UUID?
@@ -4319,7 +4362,11 @@ class WorkspaceManagerViewModel: ObservableObject {
     // MARK: - Files/Directories
 
     private var workspaceIndexFileURL: URL {
-        currentBaseRoot.appendingPathComponent("workspacesIndex.json")
+        workspaceIndexFileURL(at: currentBaseRoot)
+    }
+
+    private func workspaceIndexFileURL(at root: URL) -> URL {
+        root.appendingPathComponent("workspacesIndex.json")
     }
 
     private func shouldShowWorkspaceSwitchOverlay(for workspace: WorkspaceModel) -> Bool {
@@ -4824,8 +4871,21 @@ class WorkspaceManagerViewModel: ObservableObject {
         DomainWorkspaceStoragePath.directoryName(name: workspace.name, id: workspace.id)
     }
 
-    func workspaceDirectory(for workspace: WorkspaceModel) -> URL {
-        workspaceDirectory(for: workspace, baseRoot: currentBaseRoot)
+    func qualifiedSidecarDirectory(for workspace: WorkspaceModel) -> URL? {
+        let current = if domainWorkspaceAuthorityClient != nil {
+            self.workspace(withID: workspace.id)
+        } else {
+            Optional(workspaceWithLegacyDocumentLocation(workspace))
+        }
+        guard let current, current.hasQualifiedSidecarLocation else { return nil }
+        return workspaceDirectory(for: current, baseRoot: currentBaseRoot).standardizedFileURL
+    }
+
+    func currentWorkspaceForGitArtifact(id: UUID, directory: URL) -> WorkspaceModel? {
+        guard let workspace = workspace(withID: id), qualifiedSidecarDirectory(for: workspace) == directory,
+              workspace.legacyDocumentURL.map(Self.workspaceDocumentExists(at:)) ?? true
+        else { return nil }
+        return workspace
     }
 
     nonisolated func workspaceDirectory(for workspace: WorkspaceModel, baseRoot: URL) -> URL {
@@ -4833,15 +4893,16 @@ class WorkspaceManagerViewModel: ObservableObject {
     }
 
     func workspaceFileURL(for workspace: WorkspaceModel) -> URL {
-        if domainWorkspaceAuthorityClient != nil,
-           let authoritativeURL = domainWorkspaceFileURLsByID[workspace.id]
-        {
+        if let authoritativeURL = domainWorkspaceFileURLsByID[workspace.id] {
             return authoritativeURL
         }
-        return workspaceFileURL(for: workspace, baseRoot: currentBaseRoot)
+        return workspaceFileURL(for: workspaceWithLegacyDocumentLocation(workspace), baseRoot: currentBaseRoot)
     }
 
     nonisolated func workspaceFileURL(for workspace: WorkspaceModel, baseRoot: URL) -> URL {
+        if let registeredDocumentURL = workspace.registeredDocumentURL {
+            return registeredDocumentURL
+        }
         // Keep document identity separate from transient sidecars, including read-only lookup
         // of legacy ephemeral documents. Save admission still rejects ephemeral workspaces.
         let directory = workspace.customStoragePath ?? baseRoot.appendingPathComponent(directoryName(for: workspace))
@@ -4853,22 +4914,8 @@ class WorkspaceManagerViewModel: ObservableObject {
             .appendingPathComponent("Chats", isDirectory: true)
     }
 
-    func gitDataDirectory(for workspace: WorkspaceModel) -> URL {
-        gitDataDirectory(for: workspace, baseRoot: currentBaseRoot)
-    }
-
-    nonisolated func gitDataDirectory(for workspace: WorkspaceModel, baseRoot: URL) -> URL {
-        workspaceDirectory(for: workspace, baseRoot: baseRoot)
-            .appendingPathComponent("_git_data", isDirectory: true)
-    }
-
-    func gitDataTabDirectory(for workspace: WorkspaceModel, tabID: UUID) -> URL {
-        gitDataTabDirectory(for: workspace, tabID: tabID, baseRoot: currentBaseRoot)
-    }
-
-    nonisolated func gitDataTabDirectory(for workspace: WorkspaceModel, tabID: UUID, baseRoot: URL) -> URL {
-        gitDataDirectory(for: workspace, baseRoot: baseRoot)
-            .appendingPathComponent(tabID.uuidString, isDirectory: true)
+    func gitDataDirectory(for workspace: WorkspaceModel) -> URL? {
+        qualifiedSidecarDirectory(for: workspace)?.appendingPathComponent("_git_data", isDirectory: true)
     }
 
     private nonisolated func ensureBaseRootExists(at baseRoot: URL) throws {
@@ -4918,8 +4965,8 @@ class WorkspaceManagerViewModel: ObservableObject {
         self.promptViewModel.attachWorkspaceManager(self)
         self.fileManager.setWorkspaceManager(self)
 
-        if let path = WorkspaceStoragePreference.customStoragePath() {
-            globalCustomStorageURL = AppProfileLocations.current.customWorkspaceDirectory(selectedDirectory: URL(fileURLWithPath: path))
+        if let sharedStorageURL = Self.sharedCustomStorageURL() {
+            globalCustomStorageURL = sharedStorageURL
         }
 
         if let sessionRuntimeWorkspace {
@@ -5029,7 +5076,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                     wURL = customURL.appendingPathComponent("workspace.json")
                 } else {
                     let folder = base.appendingPathComponent(
-                        DomainWorkspaceStoragePath.directoryName(name: entry.name, id: entry.id)
+                        DomainWorkspaceStoragePath.indexedDirectoryName(entry.storageDirectoryName, name: entry.name, id: entry.id)
                     )
                     wURL = folder.appendingPathComponent("workspace.json")
                 }
@@ -5414,14 +5461,13 @@ class WorkspaceManagerViewModel: ObservableObject {
     }
 
     private func saveWorkspaceIndex(_ entries: [WorkspaceIndexEntry]) throws {
-        guard domainWorkspaceAuthorityClient == nil else { return }
+        guard domainWorkspaceAuthorityClient == nil, usesSharedStorageRoot else { return }
         try ensureBaseRootExists(at: currentBaseRoot)
-        let data = try JSONEncoder().encode(entries)
-        try data.write(to: workspaceIndexFileURL, options: .atomic)
+        try WorkspaceUnreadableDocumentBackup.replaceDocument(JSONEncoder().encode(entries), at: workspaceIndexFileURL)
     }
 
     private func saveWorkspaceIndexAsync(_ entries: [WorkspaceIndexEntry]) async throws {
-        guard domainWorkspaceAuthorityClient == nil else { return }
+        guard domainWorkspaceAuthorityClient == nil, usesSharedStorageRoot else { return }
         try ensureBaseRootExists(at: currentBaseRoot)
         let data = try JSONEncoder().encode(entries)
         await workspaceDiskWriter.enqueue(data: data, url: workspaceIndexFileURL)
@@ -5430,18 +5476,26 @@ class WorkspaceManagerViewModel: ObservableObject {
     /// Reloads the workspace list from disk, preserving the active workspace
     func reloadWorkspacesFromDisk() {
         if let domainWorkspaceAuthorityClient {
+            let customRoot = Self.sharedCustomStorageURL()
+            if globalCustomStorageURL != customRoot {
+                globalCustomStorageURL = customRoot
+            }
             reloadWorkspacesTask?.cancel()
             let token = UUID()
             reloadWorkspacesToken = token
             reloadWorkspacesTask = Task { @MainActor [weak self] in
                 guard let self else { return }
-                defer { if reloadWorkspacesToken == token { reloadWorkspacesTask = nil } }
+                defer {
+                    if self.reloadWorkspacesToken == token {
+                        self.reloadWorkspacesTask = nil
+                    }
+                }
                 let attempt = beginDomainCatalogAttempt()
                 let snapshot = await domainWorkspaceAuthorityClient.snapshot()
                 guard !Task.isCancelled, !isPreparingForWindowClose else { return }
                 let loaded: [WorkspaceModel]
                 do {
-                    loaded = try snapshot.workspaces.map { try decodeDomainWorkspaceCatalogRecord($0) }
+                    loaded = try snapshot.workspaces.map { try self.decodeDomainWorkspaceCatalogRecord($0) }
                 } catch {
                     // All-or-nothing: a partially decoded catalog must never remove membership.
                     reportDomainCatalogFailure(
@@ -5457,8 +5511,9 @@ class WorkspaceManagerViewModel: ObservableObject {
             return
         }
         let currentActiveID = activeWorkspaceID
-        let base = currentBaseRoot
-        let indexURL = workspaceIndexFileURL
+        let customRoot = Self.sharedCustomStorageURL()
+        let base = customRoot ?? defaultWorkspaceRoot()
+        let indexURL = workspaceIndexFileURL(at: base)
 
         // Cancel any existing task and start a fresh one
         reloadWorkspacesTask?.cancel()
@@ -5466,6 +5521,9 @@ class WorkspaceManagerViewModel: ObservableObject {
         reloadWorkspacesToken = token
 
         let diskWriter = workspaceDiskWriter
+        #if DEBUG
+            let beforeApply = Self.test_beforeLegacyWorkspaceReloadApply
+        #endif
         reloadWorkspacesTask = Task.detached(priority: .utility) { [weak self, indexURL, base, currentActiveID, token, diskWriter] in
             let indexEntries = Self.loadWorkspaceIndex(from: indexURL)
             var loadedMutable: [WorkspaceModel] = []
@@ -5480,7 +5538,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                     wURL = customURL.appendingPathComponent("workspace.json")
                 } else {
                     let folder = base.appendingPathComponent(
-                        DomainWorkspaceStoragePath.directoryName(name: entry.name, id: entry.id)
+                        DomainWorkspaceStoragePath.indexedDirectoryName(entry.storageDirectoryName, name: entry.name, id: entry.id)
                     )
                     wURL = folder.appendingPathComponent("workspace.json")
                 }
@@ -5508,21 +5566,28 @@ class WorkspaceManagerViewModel: ObservableObject {
                 return
             }
 
+            #if DEBUG
+                await beforeApply?()
+            #endif
             await MainActor.run { [weak self, loaded, token, currentActiveID] in
                 guard let self else { return }
                 // Only apply if this is the latest issued task
                 guard reloadWorkspacesToken == token else { return }
+                defer { reloadWorkspacesTask = nil }
+                guard Self.sharedCustomStorageURL() == customRoot else { return }
 
-                workspaces = loaded
+                if globalCustomStorageURL != customRoot {
+                    globalCustomStorageURL = customRoot
+                    workspaces = Self.preservingLocalEphemeralWorkspaces(in: loaded, currentWorkspaces: workspaces)
+                } else {
+                    workspaces = loaded
+                }
                 recordRepoPathBaselines(for: loaded)
                 if let currentActiveID,
-                   loaded.contains(where: { $0.id == currentActiveID })
+                   workspace(withID: currentActiveID) != nil
                 {
                     activeWorkspaceID = currentActiveID
                 }
-
-                // Clear running task reference
-                reloadWorkspacesTask = nil
             }
         }
     }
@@ -5643,7 +5708,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                     wURL = customURL.appendingPathComponent("workspace.json")
                 } else {
                     let folder = base.appendingPathComponent(
-                        DomainWorkspaceStoragePath.directoryName(name: entry.name, id: entry.id)
+                        DomainWorkspaceStoragePath.indexedDirectoryName(entry.storageDirectoryName, name: entry.name, id: entry.id)
                     )
                     wURL = folder.appendingPathComponent("workspace.json")
                 }
@@ -5693,7 +5758,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                     wURL = customURL.appendingPathComponent("workspace.json")
                 } else {
                     let folder = base.appendingPathComponent(
-                        DomainWorkspaceStoragePath.directoryName(name: entry.name, id: entry.id)
+                        DomainWorkspaceStoragePath.indexedDirectoryName(entry.storageDirectoryName, name: entry.name, id: entry.id)
                     )
                     wURL = folder.appendingPathComponent("workspace.json")
                 }
@@ -5752,42 +5817,51 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
     }
 
+    private nonisolated static func normalizingLegacyWorkspaceStorage(
+        _ workspace: WorkspaceModel,
+        baseRoot: URL
+    ) -> WorkspaceModel {
+        guard let directory = workspace.legacyDocumentURL?.deletingLastPathComponent() else { return workspace }
+        let isInLibrary = directory.deletingLastPathComponent().path == baseRoot.standardizedFileURL.path
+        let usesAcceptedCustomDirectory = workspace.customStoragePath?.standardizedFileURL.path == directory.path
+        var normalized = workspace
+        // Keep explicit custom storage when it agrees with the registered location, even in the library.
+        normalized.customStoragePath = !isInLibrary || usesAcceptedCustomDirectory ? directory : nil
+        return normalized
+    }
+
+    private func legacyWorkspaceIndexEntries() -> [WorkspaceIndexEntry] {
+        let baseRoot = currentBaseRoot
+        return workspaces.compactMap { model in
+            guard !model.isEphemeral else { return nil }
+            let registered = workspaceWithLegacyDocumentLocation(model)
+            let workspace = Self.normalizingLegacyWorkspaceStorage(registered, baseRoot: baseRoot)
+            let directory = workspace.registeredDocumentURL?.deletingLastPathComponent().standardizedFileURL
+            let relativeLookup = workspace.customStoragePath == nil && directory?.lastPathComponent != directoryName(for: workspace)
+                ? directory?.lastPathComponent : nil
+            return WorkspaceIndexEntry(
+                id: workspace.id,
+                name: workspace.name,
+                customStoragePath: workspace.customStoragePath,
+                storageDirectoryName: relativeLookup,
+                isSystemWorkspace: workspace.isSystemWorkspace,
+                isHiddenInMenus: workspace.isHiddenInMenus
+            )
+        }
+    }
+
     /// Legacy synchronous version - only used during initialization
     private func rebuildAndSaveIndex() {
-        // Exclude ephemeral workspaces from the index
-        let entries: [WorkspaceIndexEntry] = workspaces
-            .filter { !$0.isEphemeral }
-            .map {
-                WorkspaceIndexEntry(
-                    id: $0.id,
-                    name: $0.name,
-                    customStoragePath: $0.customStoragePath,
-                    isSystemWorkspace: $0.isSystemWorkspace,
-                    isHiddenInMenus: $0.isHiddenInMenus
-                )
-            }
         do {
-            try saveWorkspaceIndex(entries)
+            try saveWorkspaceIndex(legacyWorkspaceIndexEntries())
         } catch {
             print("Error saving index: \(error)")
         }
     }
 
     private func rebuildAndSaveIndexAsync() async {
-        // Exclude ephemeral workspaces from the index
-        let entries: [WorkspaceIndexEntry] = workspaces
-            .filter { !$0.isEphemeral }
-            .map {
-                WorkspaceIndexEntry(
-                    id: $0.id,
-                    name: $0.name,
-                    customStoragePath: $0.customStoragePath,
-                    isSystemWorkspace: $0.isSystemWorkspace,
-                    isHiddenInMenus: $0.isHiddenInMenus
-                )
-            }
         do {
-            try await saveWorkspaceIndexAsync(entries)
+            try await saveWorkspaceIndexAsync(legacyWorkspaceIndexEntries())
         } catch {
             print("Error saving index: \(error)")
         }
@@ -5919,17 +5993,35 @@ class WorkspaceManagerViewModel: ObservableObject {
 
         // Mark as ephemeral if needed
         newWorkspace.isEphemeral = ephemeral
+        guard ephemeral || usesSharedStorageRoot else {
+            reloadWorkspacesFromDisk()
+            Self.logger.error("The workspace storage preference changed before workspace creation.")
+            return (newWorkspace, nil)
+        }
+        if !ephemeral, domainWorkspaceAuthorityClient == nil {
+            do {
+                let document = try saveWorkspaceToFile(newWorkspace, source: .createWorkspace)
+                newWorkspace = newWorkspace.withRegisteredDocumentURL(document, legacy: true)
+            } catch {
+                Self.logger.error("Legacy workspace creation failed: \(error.localizedDescription, privacy: .public)")
+                return (newWorkspace, nil)
+            }
+        }
 
         if !ephemeral, domainWorkspaceAuthorityClient != nil {
             let fileURL = workspaceFileURL(for: newWorkspace)
             let operationID = UUID()
+            Self.pendingWorkspaceCreationCount += 1
             let creationTask = Task<DomainCommandOutcome, Error> { @MainActor [self] in
-                defer { removePendingPersistentWorkspacePublications(operationID: operationID) }
+                defer {
+                    Self.pendingWorkspaceCreationCount -= 1
+                    removePendingPersistentWorkspacePublications(operationID: operationID)
+                }
                 do {
                     #if DEBUG
                         try await persistentWorkspaceCreationWillExecuteHandlerForTesting?(newWorkspace.id, operationID)
                     #endif
-                    _ = try ensureWorkspaceDirectoryExists(for: newWorkspace)
+                    _ = try ensureWorkspaceDirectoryExists(for: newWorkspace.withRegisteredDocumentURL(fileURL))
                     let result = try await persistWorkspaceThroughDomainAuthority(
                         newWorkspace,
                         targetURL: fileURL,
@@ -5979,31 +6071,20 @@ class WorkspaceManagerViewModel: ObservableObject {
 
         // Legacy persistence has no runtime publication to expose or join.
         if !ephemeral, domainWorkspaceAuthorityClient == nil {
+            Self.pendingWorkspaceCreationCount += 1
             workspaceCreationTasksByID[newWorkspace.id] = Task {
-                defer { workspaceCreationTasksByID.removeValue(forKey: newWorkspace.id) }
-                do {
-                    _ = try ensureWorkspaceDirectoryExists(for: newWorkspace)
-                    // Persist this new workspace file and flush before proceeding
-                    let finalURL = try await saveWorkspaceToFileAsync(newWorkspace, preserveDiskRepoPathsIfUnchangedSinceBaseline: false, source: .createWorkspace)
-                    await self.workspaceDiskWriter.flush(url: finalURL)
-                    await MainActor.run { self.recordRepoPathBaseline(for: newWorkspace) }
-
-                    await rebuildAndSaveIndexAsync()
-                    await self.workspaceDiskWriter.flush(url: workspaceIndexFileURL)
-
-                    // Notify other windows after disk commits
-                    await MainActor.run {
-                        NotificationCenter.default.post(
-                            name: .workspaceListDidChange,
-                            object: nil,
-                            userInfo: ["managerID": instanceID]
-                        )
-                    }
-                } catch {
-                    Self.logger.error(
-                        "Legacy workspace creation failed: \(error.localizedDescription, privacy: .public)"
-                    )
+                defer {
+                    Self.pendingWorkspaceCreationCount -= 1
+                    workspaceCreationTasksByID.removeValue(forKey: newWorkspace.id)
                 }
+                guard let document = newWorkspace.legacyDocumentURL, Self.workspaceDocumentExists(at: document) else { return }
+                await rebuildAndSaveIndexAsync()
+                await workspaceDiskWriter.flush(url: workspaceIndexFileURL)
+                NotificationCenter.default.post(
+                    name: .workspaceListDidChange,
+                    object: nil,
+                    userInfo: ["managerID": instanceID]
+                )
             }
         } else if ephemeral {
             // For ephemeral workspaces, notify immediately since there's no disk write
@@ -8042,7 +8123,7 @@ class WorkspaceManagerViewModel: ObservableObject {
     /// Runs git data maintenance when a workspace is opened.
     /// This handles version upgrades, legacy purge, and retention enforcement (max 25 snapshots, 7 day expiry).
     private func runGitDataMaintenanceOnWorkspaceOpen(_ workspace: WorkspaceModel) {
-        let workspaceDir = workspaceDirectory(for: workspace)
+        guard let workspaceDir = qualifiedSidecarDirectory(for: workspace) else { return }
         let workspaceName = workspace.name
         Task.detached(priority: .utility) {
             let result = await GitDiffDataMaintenance.shared.runOnWorkspaceOpen(workspaceDirectory: workspaceDir)
@@ -8427,6 +8508,7 @@ class WorkspaceManagerViewModel: ObservableObject {
     }
 
     func runtimeOwnedDefaultWorkspaceCandidate() -> WorkspaceModel? {
+        guard usesSharedStorageRoot else { return nil }
         if let existing = workspaces.first(where: { $0.isSystemWorkspace }) {
             return existing
         }
@@ -10144,7 +10226,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             decodedWorkspaceIDs: decodedWorkspaceIDs,
             projectedDigestsByWorkspaceID: digestsByWorkspaceID
         )
-        let reconciledWorkspaces = recoveryOverlay.workspaces
+        let reconciledWorkspaces = recoveryOverlay.workspaces.map(workspaceWithRegisteredLocation)
         for projected in reconciledWorkspaces
             where decodedWorkspaceIDs.contains(projected.id) && !staleWorkspaceIDs.contains(projected.id)
             && !recoveryOverlay.heldWorkspaceIDs.contains(projected.id)
@@ -14719,18 +14801,19 @@ class WorkspaceManagerViewModel: ObservableObject {
             }
             guard !commitDuplicates.isEmpty else { continue }
 
-            let canonicalBeforeMerge = workspaces[canonicalIndex]
+            let canonicalBeforeMerge = workspaceWithRegisteredLocation(workspaces[canonicalIndex])
             var sidecarReadyDuplicates: [WorkspaceModel] = []
             for duplicate in commitDuplicates {
                 let agentBatch: WorkspaceSessionSidecarPreparedBatch?
                 let chatBatch: WorkspaceSessionSidecarPreparedBatch?
                 do {
+                    let source = workspaceWithRegisteredLocation(duplicate)
                     agentBatch = try await AgentSessionDataService.shared.prepareWorkspaceSessionRehome(
-                        from: duplicate,
+                        from: source,
                         to: canonicalBeforeMerge
                     )
                     chatBatch = try await ChatDataService.prepareWorkspaceSessionRehome(
-                        from: duplicate,
+                        from: source,
                         to: canonicalBeforeMerge
                     )
                 } catch {
@@ -15529,7 +15612,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                     result.skippedReasonsByWorkspaceID[workspaceID] = blockReason
                     continue
                 }
-                let workspaceDirectory = workspaceDirectory(for: localWorkspace)
+                let workspaceDirectory = WorkspaceEphemeralStorage.directory(for: localWorkspace.id)
                 await finalizeWorkspaceDeletion(
                     localWorkspace,
                     workspaceDirectory: workspaceDirectory,
@@ -15662,7 +15745,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                 }
                 await finalizeWorkspaceDeletion(
                     workspace,
-                    workspaceDirectory: workspaceDirectory(for: workspace),
+                    workspaceDirectory: WorkspaceEphemeralStorage.directory(for: workspace.id),
                     saveLegacyIndex: false,
                     cleanupLocalArtifacts: true
                 )
@@ -15688,9 +15771,10 @@ class WorkspaceManagerViewModel: ObservableObject {
             )
             return true
         }
+        guard let directory = qualifiedSidecarDirectory(for: workspace) else { return false }
         await finalizeWorkspaceDeletion(
             workspace,
-            workspaceDirectory: workspaceDirectory(for: workspace),
+            workspaceDirectory: directory,
             saveLegacyIndex: true
         )
         return true
@@ -15746,6 +15830,12 @@ class WorkspaceManagerViewModel: ObservableObject {
         guard !finalName.isEmpty else { return }
 
         let previousName = workspaces[index].name
+        if domainWorkspaceAuthorityClient == nil, !workspaces[index].isEphemeral,
+           workspaces[index].registeredDocumentURL == nil
+        {
+            let document = workspaceFileURL(for: workspaces[index])
+            workspaces[index] = workspaces[index].withRegisteredDocumentURL(document, legacy: true)
+        }
         workspaces[index].name = finalName
         workspaces[index].dateModified = Date()
         // Fired from the canonical in-memory assignment, not from the save below: presentation
@@ -17161,7 +17251,9 @@ class WorkspaceManagerViewModel: ObservableObject {
             return .failure(WorkspacePersistenceFailure(category: .workspaceChanged))
         }
 
-        let current = workspaces[currentIndex]
+        let current = workspaceWithLegacyDocumentLocation(workspaces[currentIndex])
+        let fileURL = workspaceFileURL(for: current)
+        let baseRoot = currentBaseRoot
         let capturedStateVersion = stateVersionByWorkspaceID[workspaceID, default: 0]
         let lastSyncedRepoPaths = lastSyncedRepoPathsByWorkspaceID[workspaceID]
         #if DEBUG
@@ -17170,26 +17262,19 @@ class WorkspaceManagerViewModel: ObservableObject {
 
         do {
             let (merged, data, indexFieldsChanged, preservedDiskRepoPaths) = try await Task.detached(priority: .utility) {
+                guard !current.requiresRegisteredDocument || current.registeredDocumentURL != nil else {
+                    throw CocoaError(.fileNoSuchFile)
+                }
                 try AppProfileLocations.current.validateMetadataFile(fileURL)
                 let workspaceDir = fileURL.deletingLastPathComponent()
                 let chatsDir = workspaceDir.appendingPathComponent("Chats", isDirectory: true)
                 let fm = FileManager.default
 
-                if !fm.fileExists(atPath: workspaceDir.path) {
-                    do {
-                        try fm.createDirectory(at: workspaceDir, withIntermediateDirectories: true)
-                    } catch CocoaError.fileWriteFileExists {
-                        // Directory was created concurrently; safe to ignore
-                    }
+                let registeredDocument = current.legacyDocumentURL
+                if let registeredDocument, !Self.workspaceDocumentExists(at: registeredDocument) {
+                    throw CocoaError(.fileNoSuchFile, userInfo: [NSURLErrorKey: registeredDocument])
                 }
-
-                if !fm.fileExists(atPath: chatsDir.path) {
-                    do {
-                        try fm.createDirectory(at: chatsDir, withIntermediateDirectories: true)
-                    } catch CocoaError.fileWriteFileExists {
-                        // Directory was created concurrently; safe to ignore
-                    }
-                }
+                try Self.ensureSidecarDirectory(chatsDir, createIntermediates: registeredDocument == nil)
 
                 let diskWorkspace: WorkspaceModel? = if fm.fileExists(atPath: fileURL.path) {
                     try? Self.loadWorkspaceFromFile(at: fileURL, scheduleNormalizationWriteback: false)
@@ -17202,7 +17287,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                     diskWorkspace: diskWorkspace,
                     lastSyncedRepoPaths: lastSyncedRepoPaths
                 )
-                let merged = mergeResult.workspace
+                let merged = Self.normalizingLegacyWorkspaceStorage(mergeResult.workspace, baseRoot: baseRoot)
                 let data = try JSONEncoder().encode(merged)
                 let indexFieldsChanged =
                     (merged.name != current.name) ||
@@ -17226,7 +17311,8 @@ class WorkspaceManagerViewModel: ObservableObject {
                 return .failure(WorkspacePersistenceFailure(category: .cancelled))
             }
             guard let latestIndex = workspaceIndex(for: workspaceID),
-                  !workspaces[latestIndex].isEphemeral
+                  !workspaces[latestIndex].isEphemeral,
+                  workspaceFileURL(for: workspaces[latestIndex]) == fileURL
             else {
                 return .failure(WorkspacePersistenceFailure(category: .workspaceChanged))
             }
@@ -18189,12 +18275,17 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
 
         var workspaceToSave = workspace
+        if let current = self.workspace(withID: workspace.id), workspaceFileURL(for: current) != targetURL {
+            // The save was suspended across a move. Preserve the edited payload but use the current carrier.
+            workspaceToSave = workspace.withRegisteredDocumentURL(current.registeredDocumentURL, legacy: true)
+        }
+        let currentTargetURL = workspaceFileURL(for: workspaceToSave)
         if preserveDiskRepoPathsIfUnchangedSinceBaseline,
-           FileManager.default.fileExists(atPath: targetURL.path)
+           FileManager.default.fileExists(atPath: currentTargetURL.path)
         {
-            let diskWorkspace = try? Self.loadWorkspaceFromFile(at: targetURL, scheduleNormalizationWriteback: false)
+            let diskWorkspace = try? Self.loadWorkspaceFromFile(at: currentTargetURL, scheduleNormalizationWriteback: false)
             let mergeResult = Self.workspaceForSavePreservingDiskRepoPaths(
-                current: workspace,
+                current: workspaceToSave,
                 diskWorkspace: diskWorkspace,
                 lastSyncedRepoPaths: lastSyncedRepoPathsByWorkspaceID[workspace.id],
                 modificationDate: workspace.dateModified
@@ -18247,6 +18338,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         baseRoot: URL,
         metadata: WorkspaceSavePayloadMetadata? = nil
     ) async throws -> URL {
+        let workspace = Self.normalizingLegacyWorkspaceStorage(workspaceWithLegacyDocumentLocation(workspace), baseRoot: baseRoot)
         let finalURL = workspaceFileURL(for: workspace, baseRoot: baseRoot)
         guard !isSessionRuntimeProjection else { throw WorkspaceDirectWriteError.domainAuthorityRequired }
         guard !workspace.isEphemeral else { throw WorkspaceDirectWriteError.ephemeralWorkspace }
@@ -18262,7 +18354,7 @@ class WorkspaceManagerViewModel: ObservableObject {
 
         // Encode JSON only after the authority check so a denied writer has no side effects.
         let encoded = try JSONEncoder().encode(workspace)
-        _ = try ensureWorkspaceDirectoryExists(for: workspace, baseRoot: baseRoot)
+        try prepareLegacyWorkspaceSaveDirectory(for: workspace, at: finalURL, baseRoot: baseRoot)
 
         // Enqueue write to shared disk writer for serialization; the receipt carries a refusal to
         // discard an unreadable original without a recovery backup back to this caller (#335).
@@ -18289,8 +18381,19 @@ class WorkspaceManagerViewModel: ObservableObject {
         return finalURL
     }
 
+    private func prepareLegacyWorkspaceSaveDirectory(for workspace: WorkspaceModel, at fileURL: URL, baseRoot: URL) throws {
+        if workspace.registeredDocumentURL != nil {
+            // A registered document does not authorize creating a missing parent directory.
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: fileURL.deletingLastPathComponent().path, isDirectory: &isDirectory),
+                  isDirectory.boolValue else { throw CocoaError(.fileNoSuchFile) }
+        }
+        _ = try ensureWorkspaceDirectoryExists(for: workspace, baseRoot: baseRoot)
+    }
+
     /// Synchronous workspace write used by focused tests and direct save paths.
     func saveWorkspaceToFile(_ workspace: WorkspaceModel, source: WorkspaceSaveSource = .directUnknown) throws -> URL {
+        let workspace = Self.normalizingLegacyWorkspaceStorage(workspaceWithLegacyDocumentLocation(workspace), baseRoot: currentBaseRoot)
         let finalURL = workspaceFileURL(for: workspace)
         guard !isSessionRuntimeProjection else { throw WorkspaceDirectWriteError.domainAuthorityRequired }
         guard !workspace.isEphemeral else { throw WorkspaceDirectWriteError.ephemeralWorkspace }
@@ -18303,7 +18406,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
         // Encode JSON and prepare file path
         let encoded = try JSONEncoder().encode(workspace)
-        _ = try ensureWorkspaceDirectoryExists(for: workspace)
+        try prepareLegacyWorkspaceSaveDirectory(for: workspace, at: finalURL, baseRoot: currentBaseRoot)
         let metadata = workspaceSaveMetadata(for: workspace, source: source)
 
         // Write synchronously for direct save paths. The replacement refuses to discard an
@@ -18358,7 +18461,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                 droppedComposeTabCount: workspace.composeTabsDroppedDuringDecode
             )
         }
-        return workspace
+        return workspace.withRegisteredDocumentURL(fileURL)
     }
 
     nonisolated static func loadWorkspaceFromFileResult(
@@ -18412,7 +18515,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
 
         return WorkspaceFileLoadResult(
-            workspace: cachedResult.workspace,
+            workspace: cachedResult.workspace.withRegisteredDocumentURL(fileURL, legacy: true),
             cacheHit: cachedResult.cacheHit,
             composeTabsNormalized: cachedResult.composeTabsNormalized,
             normalizationSaveTask: normalizationSaveTask
@@ -18476,6 +18579,7 @@ class WorkspaceManagerViewModel: ObservableObject {
     }
 
     nonisolated func ensureWorkspaceDirectoryExists(for workspace: WorkspaceModel, baseRoot: URL) throws -> URL {
+        guard workspace.hasQualifiedSidecarLocation else { throw CocoaError(.fileReadNoSuchFile) }
         let dir = workspaceDirectory(for: workspace, baseRoot: baseRoot)
         try AppProfileLocations.current.validateMetadataFile(dir)
         let chats = chatsFolder(for: workspace, baseRoot: baseRoot)
@@ -18502,65 +18606,11 @@ class WorkspaceManagerViewModel: ObservableObject {
         return dir
     }
 
-    // MARK: - Reset to Default
+    // MARK: - Storage and Folder Management
 
-    func resetGlobalStorageToDefault(migrate: Bool = true) throws {
-        guard let currentGlobal = globalCustomStorageURL else {
-            print("Already using default storage.")
-            return
-        }
-
-        try AppProfileLocations.current.validateMetadataFile(currentGlobal)
-        try AppProfileLocations.current.validateMetadataFile(defaultWorkspaceRoot())
-        for ws in workspaces {
-            let oldFolder = currentGlobal.appendingPathComponent(directoryName(for: ws))
-            let newFolder = defaultWorkspaceRoot().appendingPathComponent(directoryName(for: ws))
-
-            if !FileManager.default.fileExists(atPath: newFolder.path) {
-                try FileManager.default.createDirectory(
-                    at: newFolder,
-                    withIntermediateDirectories: true,
-                    attributes: nil
-                )
-            }
-
-            if FileManager.default.fileExists(atPath: oldFolder.path) {
-                if migrate {
-                    try moveFolderContents(from: oldFolder, to: newFolder)
-                }
-                try? FileManager.default.removeItem(at: oldFolder)
-            }
-
-            if let idx = workspaces.firstIndex(where: { $0.id == ws.id }) {
-                workspaces[idx].customStoragePath = nil
-            }
-        }
-        globalCustomStorageURL = nil
-
-        // Schedule async index save
-        Task {
-            await rebuildAndSaveIndexAsync()
-        }
+    func resetGlobalStorageToDefault() async throws {
+        try await changeGlobalStoragePreference(to: nil)
     }
-
-    private func moveFolderContents(from oldFolder: URL, to newFolder: URL) throws {
-        try AppProfileLocations.current.validateMetadataFile(oldFolder)
-        try AppProfileLocations.current.validateMetadataFile(newFolder)
-        let fm = FileManager.default
-        let items = try fm.contentsOfDirectory(atPath: oldFolder.path)
-        for item in items {
-            let srcURL = oldFolder.appendingPathComponent(item)
-            let dstURL = newFolder.appendingPathComponent(item)
-            try AppProfileLocations.current.validateMetadataFile(srcURL)
-            try AppProfileLocations.current.validateMetadataFile(dstURL)
-            if fm.fileExists(atPath: dstURL.path) {
-                try fm.removeItem(at: dstURL)
-            }
-            try fm.moveItem(at: srcURL, to: dstURL)
-        }
-    }
-
-    // MARK: - Folder Management
 
     func unloadAllFolders(from workspace: WorkspaceModel) async {
         if workspace.id == activeWorkspace?.id {
@@ -18568,30 +18618,173 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
     }
 
-    func updateGlobalStoragePath(_ selectedURL: URL) throws {
+    nonisolated static func workspaceDocumentExists(at document: URL) -> Bool {
+        var isDirectory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: document.path, isDirectory: &isDirectory) && !isDirectory.boolValue
+    }
+
+    nonisolated static func writeSessionSidecar(
+        _ data: Data, to file: URL, registeredDocument: URL?, createFolder: Bool, fileManager: FileManager = .default
+    ) throws {
+        if createFolder {
+            try prepareSessionSidecarDirectory(for: file, registeredDocument: registeredDocument, fileManager: fileManager)
+        } else {
+            try validateSessionSidecar(file, registeredDocument: registeredDocument)
+        }
+        try data.write(to: file, options: .atomic)
+    }
+
+    private nonisolated static func validateSessionSidecar(_ file: URL, registeredDocument: URL?) throws {
+        try AppProfileLocations.current.validateMetadataFile(file)
+        if let registeredDocument, !workspaceDocumentExists(at: registeredDocument) {
+            throw CocoaError(.fileNoSuchFile, userInfo: [NSURLErrorKey: registeredDocument])
+        }
+    }
+
+    /// True only when this call created the sidecar directory, not when another writer won.
+    @discardableResult
+    nonisolated static func prepareSessionSidecarDirectory(
+        for file: URL, registeredDocument: URL?, fileManager: FileManager = .default
+    ) throws -> Bool {
+        try validateSessionSidecar(file, registeredDocument: registeredDocument)
+        let locations = AppProfileLocations.current
+        let folder = file.deletingLastPathComponent()
+        try locations.validateMetadataFile(folder)
+        try locations.validateMetadataFile(folder.deletingLastPathComponent())
+        return try ensureSidecarDirectory(folder, createIntermediates: registeredDocument == nil, fileManager: fileManager)
+    }
+
+    @discardableResult
+    nonisolated static func ensureSidecarDirectory(
+        _ directory: URL,
+        createIntermediates: Bool = false,
+        attributes: [FileAttributeKey: Any]? = nil,
+        fileManager: FileManager = .default
+    ) throws -> Bool {
+        var isDirectory: ObjCBool = false
+        if fileManager.fileExists(atPath: directory.path, isDirectory: &isDirectory), isDirectory.boolValue {
+            return false
+        }
+        if createIntermediates {
+            try fileManager.createDirectory(at: directory.deletingLastPathComponent(), withIntermediateDirectories: true)
+        }
+        do {
+            try fileManager.createDirectory(at: directory, withIntermediateDirectories: false, attributes: attributes)
+            return true
+        } catch let error as CocoaError where error.code == .fileWriteFileExists {
+            // Another writer may have created the sidecar directory after the first check.
+            guard fileManager.fileExists(atPath: directory.path, isDirectory: &isDirectory),
+                  isDirectory.boolValue else { throw error }
+            return false
+        }
+    }
+
+    private static func sharedCustomStorageURL() -> URL? {
+        WorkspaceStoragePreference.customStoragePath().map {
+            AppProfileLocations.current.customWorkspaceDirectory(selectedDirectory: URL(fileURLWithPath: $0, isDirectory: true))
+        }
+    }
+
+    private var usesSharedStorageRoot: Bool {
+        currentBaseRoot.standardizedFileURL.path == Self.sharedStorageRoot.standardizedFileURL.path
+    }
+
+    static var sharedStorageRoot: URL {
+        sharedCustomStorageURL() ?? defaultWorkspaceRoot()
+    }
+
+    private static var pendingWorkspaceCreationCount = 0
+
+    static func trackWorkspaceCreation<T>(_ operation: @MainActor () async throws -> T) async rethrows -> T {
+        pendingWorkspaceCreationCount += 1
+        defer { pendingWorkspaceCreationCount -= 1 }
+        return try await operation()
+    }
+
+    var supportsGlobalStorageRelocation: Bool {
+        guard !workspaces.contains(where: { !$0.isEphemeral }) else { return false }
+        guard domainWorkspaceAuthorityClient != nil else { return true }
+        guard hasAcceptedDomainCatalogForRestoration, let membership = acceptedCatalogMembership else { return false }
+        return membership.available.isEmpty && membership.unavailable.isEmpty
+    }
+
+    func updateGlobalStoragePath(_ selectedURL: URL) async throws {
+        try requireEmptyWorkspaceLibrary()
         let locations = AppProfileLocations.current
         let newURL = locations.identity.buildFlavor == .debug
             ? try locations.customWorkspaceRoot(selectedDirectory: selectedURL) : selectedURL
-        let oldBase = currentBaseRoot
-        try locations.validateMetadataFile(oldBase)
-        try locations.validateMetadataFile(newURL)
-        try domainWorkspaceAuthorityClient?.admitStorageRoot(newURL)
-        try FileManager.default.createDirectory(at: newURL, withIntermediateDirectories: true)
-        for ws in workspaces {
-            let oldFolder = oldBase.appendingPathComponent(directoryName(for: ws))
-            let newFolder = newURL.appendingPathComponent(directoryName(for: ws))
-            try locations.validateMetadataFile(oldFolder)
-            try locations.validateMetadataFile(newFolder)
-            if FileManager.default.fileExists(atPath: oldFolder.path) {
-                try FileManager.default.moveItem(at: oldFolder, to: newFolder)
-            }
+        try await changeGlobalStoragePreference(to: newURL)
+    }
+
+    private func changeGlobalStoragePreference(to customRoot: URL?) async throws {
+        try requireEmptyWorkspaceLibrary()
+        let previousRoot = currentBaseRoot.standardizedFileURL
+        let destination = (customRoot ?? defaultWorkspaceRoot()).standardizedFileURL
+        let locations = AppProfileLocations.current
+        try locations.validateMetadataFile(previousRoot)
+        try locations.validateMetadataFile(destination)
+
+        await workspaceDiskWriter.flush(url: workspaceIndexFileURL(at: previousRoot))
+        if let domainWorkspaceAuthorityClient {
+            let snapshot = await domainWorkspaceAuthorityClient.snapshot()
+            guard snapshot.isBootstrapped, snapshot.health == .writable,
+                  snapshot.workspaces.isEmpty, snapshot.unavailableWorkspaceIDs.isEmpty
+            else { throw Self.unsupportedStorageChange() }
         }
 
-        globalCustomStorageURL = newURL
+        try Task.checkCancellation()
+        try requireEmptyWorkspaceLibrary()
+        guard currentBaseRoot.standardizedFileURL.path == previousRoot.path else { throw Self.unsupportedStorageChange() }
+        // Another window may have committed a workspace without this projection seeing it.
+        // From here through updating the preference there are no MainActor suspension points.
+        try requireEmptyWorkspaceRoot(previousRoot)
+        // Pointing an empty projection at a populated destination would leave its membership unknown.
+        if destination.path != previousRoot.path {
+            try requireEmptyWorkspaceRoot(destination)
+        }
 
-        // Schedule async index save
-        Task {
-            await rebuildAndSaveIndexAsync()
+        try domainWorkspaceAuthorityClient?.admitStorageRoot(destination)
+        try ensureBaseRootExists(at: destination)
+        UserDefaults.standard.set(customRoot?.path, forKey: WorkspaceStoragePreference.key)
+        globalCustomStorageURL = customRoot
+        NotificationCenter.default.post(name: .workspaceListDidChange, object: nil, userInfo: ["managerID": instanceID])
+    }
+
+    private func requireEmptyWorkspaceLibrary() throws {
+        guard supportsGlobalStorageRelocation, Self.pendingWorkspaceCreationCount == 0, usesSharedStorageRoot else {
+            throw Self.unsupportedStorageChange()
+        }
+    }
+
+    private static func unsupportedStorageChange() -> CocoaError {
+        CocoaError(.featureUnsupported, userInfo: [
+            NSLocalizedDescriptionKey: "Moving registered workspaces to a different storage directory is not supported."
+        ])
+    }
+
+    private func requireEmptyWorkspaceRoot(_ root: URL) throws {
+        let fm = FileManager.default
+        let index = workspaceIndexFileURL(at: root)
+        try AppProfileLocations.current.validateMetadataFile(index)
+        do {
+            // Every persisted index entry is non-ephemeral, including off-root custom workspaces.
+            let entries = try JSONDecoder().decode([WorkspaceIndexEntry].self, from: Data(contentsOf: index))
+            guard entries.isEmpty else { throw Self.unsupportedStorageChange() }
+        } catch CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile {}
+
+        let children: [URL]
+        do {
+            children = try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        } catch CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile {
+            return
+        }
+        for child in children {
+            let resource = try child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            guard resource.isDirectory == true || resource.isSymbolicLink == true else { continue }
+            do {
+                _ = try fm.attributesOfItem(atPath: child.appendingPathComponent("workspace.json").path)
+                throw Self.unsupportedStorageChange()
+            } catch CocoaError.fileNoSuchFile, CocoaError.fileReadNoSuchFile {}
         }
     }
 
@@ -19388,18 +19581,26 @@ class WorkspaceManagerViewModel: ObservableObject {
     }
 
     private func findOrCreateDefaultWorkspace() -> WorkspaceModel? {
+        guard usesSharedStorageRoot else { return nil }
         if let existing = workspaces.first(where: { $0.isSystemWorkspace }) {
             return existing
         }
         var ws = WorkspaceModel(name: "Default", repoPaths: [])
         ws.isSystemWorkspace = true
+        if domainWorkspaceAuthorityClient == nil {
+            ws = ws.withRegisteredDocumentURL(workspaceFileURL(for: ws), legacy: true)
+        }
         workspaces.append(ws)
 
         if let domainWorkspaceAuthorityClient {
             let fileURL = workspaceFileURL(for: ws)
             let operationID = UUID()
+            Self.pendingWorkspaceCreationCount += 1
             let creationTask = Task { @MainActor [self] in
-                defer { pendingSystemWorkspaceCreationTasks.removeValue(forKey: ws.id) }
+                defer {
+                    Self.pendingWorkspaceCreationCount -= 1
+                    pendingSystemWorkspaceCreationTasks.removeValue(forKey: ws.id)
+                }
                 do {
                     #if DEBUG
                         await systemWorkspaceCreationWillPublishHandlerForTesting?(ws.id)
@@ -19894,8 +20095,13 @@ class WorkspaceManagerViewModel: ObservableObject {
         let localWorkspaceIndexFileURL = workspaceIndexFileURL
         let localWorkspaces = Array(workspaces)
 
-        let localWorkspaceDirs: [(wsId: UUID, workspaceDir: URL)] = localWorkspaces.map { ws in
-            (ws.id, self.workspaceDirectory(for: ws))
+        let localWorkspaceDirs: [(wsId: UUID, workspaceDir: URL)] = try localWorkspaces.map { workspace in
+            guard let directory = qualifiedSidecarDirectory(for: workspace) else {
+                throw CocoaError(.fileReadNoSuchFile, userInfo: [
+                    NSLocalizedDescriptionKey: "Workspace storage is unavailable for export."
+                ])
+            }
+            return (workspace.id, directory)
         }
 
         try await Task.detached(priority: .utility) {
@@ -20043,6 +20249,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             let finalWorkspaceFile = localWsDir.appendingPathComponent("workspace.json")
             let finalData = try Data(contentsOf: finalWorkspaceFile)
             let finalWorkspace = try JSONDecoder().decode(WorkspaceModel.self, from: finalData)
+                .withRegisteredDocumentURL(finalWorkspaceFile, legacy: domainWorkspaceAuthorityClient == nil)
 
             newlyLoadedWorkspaces.append(finalWorkspace)
         }

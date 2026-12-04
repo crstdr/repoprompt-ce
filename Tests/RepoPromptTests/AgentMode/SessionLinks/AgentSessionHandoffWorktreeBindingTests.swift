@@ -1194,8 +1194,11 @@ final class AgentSessionHandoffWorktreeBindingTests: XCTestCase {
             let workspaceIndex = try XCTUnwrap(
                 window.workspaceManager.workspaces.firstIndex(where: { $0.id == activeWorkspace.id })
             )
-            window.workspaceManager.workspaces[workspaceIndex].customStoragePath = git.sandbox.appendingPathComponent("sessions", isDirectory: true)
-            _ = sidecarStorage.track(window.workspaceManager.workspaces[workspaceIndex])
+            if ephemeral {
+                window.workspaceManager.workspaces[workspaceIndex].customStoragePath = git.sandbox.appendingPathComponent("sessions", isDirectory: true)
+            }
+            let storageWorkspace = try XCTUnwrap(window.workspaceManager.workspace(withID: activeWorkspace.id))
+            _ = sidecarStorage.track(storageWorkspace)
             let sourceBindings: [AgentSessionWorktreeBinding] = bindSource ? [AgentSessionWorktreeBinding(
                 id: "primary",
                 repositoryID: identity.repository.repositoryID,
@@ -1223,7 +1226,7 @@ final class AgentSessionHandoffWorktreeBindingTests: XCTestCase {
                 worktreeBindings: sourceBindings
             )
             _ = try await AgentSessionDataService.shared.saveAgentSession(
-                persistedSource, for: window.workspaceManager.workspaces[workspaceIndex]
+                persistedSource, for: storageWorkspace
             )
             window.workspaceManager.workspaces[workspaceIndex].composeTabs = [
                 ComposeTabState(id: sourceTabID, name: "Source", activeAgentSessionID: sourceSessionID)

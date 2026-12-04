@@ -111,6 +111,7 @@ final class WorktreeMergeReviewStateTests: XCTestCase {
             XCTFail("The final artifact fence must precede snapshot and current-pointer writes")
         } catch FenceRefusal.refused {}
         XCTAssertFalse(FileManager.default.fileExists(atPath: storage.path))
+        try FileManager.default.createDirectory(at: storage, withIntermediateDirectories: false)
         let counter = FenceCounter()
         let preview = try await VCSService.shared.previewGitWorktreeMerge(request, beforeWrite: { await counter.called() })
         let artifacts = try XCTUnwrap(preview.artifacts)

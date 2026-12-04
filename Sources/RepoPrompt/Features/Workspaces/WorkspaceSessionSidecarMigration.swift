@@ -91,6 +91,9 @@ enum WorkspaceSessionSidecarMigration {
         if let customStoragePath = workspace.customStoragePath {
             return customStoragePath.standardizedFileURL
         }
+        if let documentURL = workspace.registeredDocumentURL {
+            return documentURL.deletingLastPathComponent()
+        }
         return root.standardizedFileURL.appendingPathComponent(
             WorkspaceDirectoryName.directoryName(name: workspace.name, id: workspace.id),
             isDirectory: true
@@ -258,10 +261,7 @@ enum WorkspaceSessionSidecarMigration {
             return
         }
 
-        try FileManager.default.createDirectory(
-            at: batch.destinationFolder,
-            withIntermediateDirectories: true
-        )
+        try WorkspaceManagerViewModel.ensureSidecarDirectory(batch.destinationFolder)
         for copy in batch.copies {
             switch copy.destinationState {
             case .absent:

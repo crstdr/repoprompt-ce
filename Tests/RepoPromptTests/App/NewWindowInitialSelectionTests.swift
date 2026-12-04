@@ -1700,7 +1700,7 @@ import XCTest
                     let targets = try [Fixture.requestedID, Fixture.aardvarkID].prefix(loadCount).map {
                         try XCTUnwrap(manager.workspace(withID: $0))
                     }
-                    let paths = targets.map { manager.gitDataDirectory(for: $0).path }
+                    let paths = try targets.map { try XCTUnwrap(manager.gitDataDirectory(for: $0)).path }
                     let entered = paths.map { Signal("store published git-data root before UI handoff: \($0)") }
                     let gate = f.makeGate()
                     await store.setRootLoadWillReturnHandlerForTesting { path, _ in
@@ -4160,6 +4160,7 @@ import XCTest
                 let initial = await f.runtime.workspaceStore.snapshot()
                 let targetRecord = try XCTUnwrap(initial.workspaces.first { $0.document.workspaceID == target.id })
                 var located = try JSONDecoder().decode(WorkspaceModel.self, from: targetRecord.document.documentBytes)
+                    .withRegisteredDocumentURL(targetRecord.document.fileURL)
                 located.customStoragePath = targetRecord.document.fileURL.deletingLastPathComponent()
                 let seedClient = DomainWorkspaceAuthorityClient(store: f.runtime.workspaceStore, windowID: -11800)
                 let seedSave = try await seedClient.save(
@@ -5030,7 +5031,9 @@ import XCTest
                 // Hold only that root's UI handoff; fixture shutdown closes/cancels the windows,
                 // releases its gates, and joins the tracked loads before removing storage.
                 let gitDataGate = f.makeGate()
-                let canonicalGitDataPath = canonicalManager.workspaceDirectory(for: canonical)
+                let snapshot = await f.runtime.workspaceStore.snapshot()
+                let canonicalDocument = try XCTUnwrap(snapshot.workspaces.first { $0.document.workspaceID == canonical.id }).document
+                let canonicalGitDataPath = canonicalDocument.fileURL.deletingLastPathComponent()
                     .appendingPathComponent("_git_data", isDirectory: true).standardizedFileURL.path
                 for window in [canonicalWindow, duplicateWindow] {
                     await window.workspaceFileContextStore.setRootLoadWillReturnHandlerForTesting { path, _ in
@@ -5038,7 +5041,6 @@ import XCTest
                         await gitDataGate.wait()
                     }
                 }
-                let snapshot = await f.runtime.workspaceStore.snapshot()
                 let models = try f.decoded(snapshot)
                 for (owner, id) in [(canonicalManager, canonical.id), (manager, duplicate.id)] {
                     owner.workspaces = models
@@ -6670,6 +6672,7 @@ import XCTest
                 let initial = await f.runtime.workspaceStore.snapshot()
                 let registered = try XCTUnwrap(initial.workspaces.first { $0.document.workspaceID == Fixture.aardvarkID })
                 var located = try JSONDecoder().decode(WorkspaceModel.self, from: registered.document.documentBytes)
+                    .withRegisteredDocumentURL(registered.document.fileURL)
                 located.customStoragePath = registered.document.fileURL.deletingLastPathComponent()
                 let seedClient = DomainWorkspaceAuthorityClient(store: f.runtime.workspaceStore, windowID: -1363)
                 let locationSaved = try await seedClient.save(
