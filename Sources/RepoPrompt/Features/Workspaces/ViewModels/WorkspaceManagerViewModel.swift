@@ -5956,6 +5956,10 @@ class WorkspaceManagerViewModel: ObservableObject {
         // Mark as ephemeral if needed
         newWorkspace.isEphemeral = ephemeral
         if !ephemeral, domainWorkspaceAuthorityClient == nil {
+            guard legacyIndexWrite != nil else {
+                Self.logger.error("Reload the workspace list before creating a workspace after a storage move.")
+                return (newWorkspace, nil)
+            }
             do {
                 let document = try saveWorkspaceToFile(newWorkspace, source: .createWorkspace)
                 newWorkspace = newWorkspace.withRegisteredDocumentURL(document, legacy: true)
@@ -14462,6 +14466,8 @@ class WorkspaceManagerViewModel: ObservableObject {
 
     @MainActor
     func consolidateDuplicateWorkspaces(windowStates: WindowStatesManager? = nil) async -> WorkspaceDuplicateCleanupResult {
+        let placementEpoch = legacyIndexEpoch
+        let placementRoot = currentBaseRoot
         let windowStates = windowStates ?? WindowStatesManager.shared
         let initialWindowSnapshots = Self.duplicateWindowSnapshots(from: windowStates)
         var initialPlans = Self.duplicateWorkspaceGroupPlans(
@@ -14639,6 +14645,25 @@ class WorkspaceManagerViewModel: ObservableObject {
             }
         } else {
             let diskSnapshot = await loadWorkspaceSnapshotFromDisk()
+            guard let placementEpoch, placementEpoch == Self.publishedLegacyIndexEpoch,
+                  currentBaseRoot == placementRoot
+            else {
+                return WorkspaceDuplicateCleanupResult(
+                    groupsDetected: groupsDetected,
+                    groupsConsolidated: 0,
+                    reassignedWindowIDs: reassignedWindowIDs.sorted(),
+                    retiredWorkspaceIDs: [],
+                    skipped: initialPlans.flatMap { plan in
+                        plan.duplicates.map { duplicate in
+                            WorkspaceDuplicateCleanupSkippedItem(
+                                workspaceID: duplicate.id, workspaceName: duplicate.name,
+                                windowID: nil, reason: "workspace_storage_changed"
+                            )
+                        }
+                    },
+                    backupURL: backupURL
+                )
+            }
             if !diskSnapshot.isEmpty {
                 let localProjection = Self.preservingLocalEphemeralWorkspaces(
                     in: diskSnapshot,

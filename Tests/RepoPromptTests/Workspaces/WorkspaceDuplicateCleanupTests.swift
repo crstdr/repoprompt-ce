@@ -145,6 +145,9 @@ import XCTest
             XCTAssertEqual(stale.workspace(withID: first.id)?.registeredDocumentURL?.path, oldFirst.path)
             XCTAssertEqual(mover.globalCustomStorageURL?.path, storageRoot.path)
 
+            let refused = stale.createWorkspace(name: "Would be unindexed", repoPaths: [])
+            XCTAssertNil(stale.workspace(withID: refused.id))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: workspaceFileURL(for: refused).path))
             let unmoved = try XCTUnwrap(stale.workspace(withID: second.id))
             _ = try await stale.setWorkspaceHiddenFromSnapshot(unmoved, hidden: true)
             let restarted = makeManager(windowID: -818)
