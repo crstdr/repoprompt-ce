@@ -1224,6 +1224,21 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
     }
 
+    /// A payload-only replacement can omit placement, but cannot choose a new document URL.
+    private var legacyWorkspaceFileURLsByID: [UUID: URL] = [:]
+
+    private func refreshLegacyWorkspaceFileURLs() {
+        guard domainWorkspaceAuthorityClient == nil else { return }
+        let previousURLs = legacyWorkspaceFileURLsByID
+        let candidates = workspaces.lazy.map { workspace -> (UUID, URL?) in
+            guard !workspace.isEphemeral else { return (workspace.id, nil) }
+            let url = workspace.legacyDocumentURL
+                ?? (workspace.requiresRegisteredDocument ? previousURLs[workspace.id] : nil)
+            return (workspace.id, url)
+        }
+        legacyWorkspaceFileURLsByID = Dictionary(candidates, uniquingKeysWith: { _, _ in nil }).compactMapValues { $0 }
+    }
+
     private func rebuildSessionCarrierIndexes() {
         // Workspace IDs should be unique, but a corrupted index or
         // migration bug must not SIGTRAP every workspace assignment.
@@ -1445,6 +1460,7 @@ class WorkspaceManagerViewModel: ObservableObject {
               previous[publication.index] == publication.previous,
               workspaces[publication.index] == publication.replacement
         else {
+            refreshLegacyWorkspaceFileURLs()
             rebuildSessionCarrierIndexes()
             refreshSelectionMirrorContextRevision()
             refreshChooserRowsAfterLocalMutation(from: previous)
@@ -3730,8 +3746,18 @@ class WorkspaceManagerViewModel: ObservableObject {
     }
 
     func workspaceWithRegisteredLocation(_ workspace: WorkspaceModel) -> WorkspaceModel {
-        guard domainWorkspaceAuthorityClient != nil else { return workspace }
-        return workspace.withRegisteredDocumentURL(domainWorkspaceFileURLsByID[workspace.id])
+        if domainWorkspaceAuthorityClient != nil {
+            return workspace.withRegisteredDocumentURL(domainWorkspaceFileURLsByID[workspace.id])
+        }
+        return workspaceWithLegacyDocumentLocation(workspace)
+    }
+
+    private func workspaceWithLegacyDocumentLocation(_ workspace: WorkspaceModel) -> WorkspaceModel {
+        guard !workspace.isEphemeral, workspace.requiresRegisteredDocument,
+              workspace.registeredDocumentURL == nil,
+              let documentURL = legacyWorkspaceFileURLsByID[workspace.id]
+        else { return workspace }
+        return workspace.withRegisteredDocumentURL(documentURL, legacy: true)
     }
 
     /// Returns one canonical routing snapshot. Production callers read the runtime authority;
@@ -4849,7 +4875,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         let current = if domainWorkspaceAuthorityClient != nil {
             self.workspace(withID: workspace.id)
         } else {
-            Optional(workspace)
+            Optional(workspaceWithLegacyDocumentLocation(workspace))
         }
         guard let current, current.hasQualifiedSidecarLocation else { return nil }
         return workspaceDirectory(for: current, baseRoot: currentBaseRoot).standardizedFileURL
@@ -4870,7 +4896,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         if let authoritativeURL = domainWorkspaceFileURLsByID[workspace.id] {
             return authoritativeURL
         }
-        return workspaceFileURL(for: workspace, baseRoot: currentBaseRoot)
+        return workspaceFileURL(for: workspaceWithLegacyDocumentLocation(workspace), baseRoot: currentBaseRoot)
     }
 
     nonisolated func workspaceFileURL(for workspace: WorkspaceModel, baseRoot: URL) -> URL {
@@ -5792,8 +5818,9 @@ class WorkspaceManagerViewModel: ObservableObject {
     }
 
     private func legacyWorkspaceIndexEntries() -> [WorkspaceIndexEntry] {
-        workspaces.compactMap { workspace in
-            guard !workspace.isEphemeral else { return nil }
+        workspaces.compactMap { model in
+            guard !model.isEphemeral else { return nil }
+            let workspace = workspaceWithLegacyDocumentLocation(model)
             let directory = workspace.registeredDocumentURL?.deletingLastPathComponent().standardizedFileURL
             let relativeLookup = workspace.customStoragePath == nil && directory?.lastPathComponent != directoryName(for: workspace)
                 ? directory?.lastPathComponent : nil
@@ -17209,7 +17236,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             return .failure(WorkspacePersistenceFailure(category: .workspaceChanged))
         }
 
-        let current = workspaces[currentIndex]
+        let current = workspaceWithLegacyDocumentLocation(workspaces[currentIndex])
         let fileURL = workspaceFileURL(for: current)
         let capturedStateVersion = stateVersionByWorkspaceID[workspaceID, default: 0]
         let lastSyncedRepoPaths = lastSyncedRepoPathsByWorkspaceID[workspaceID]
@@ -17219,6 +17246,9 @@ class WorkspaceManagerViewModel: ObservableObject {
 
         do {
             let (merged, data, indexFieldsChanged, preservedDiskRepoPaths) = try await Task.detached(priority: .utility) {
+                guard !current.requiresRegisteredDocument || current.registeredDocumentURL != nil else {
+                    throw CocoaError(.fileNoSuchFile)
+                }
                 try AppProfileLocations.current.validateMetadataFile(fileURL)
                 let workspaceDir = fileURL.deletingLastPathComponent()
                 let chatsDir = workspaceDir.appendingPathComponent("Chats", isDirectory: true)
@@ -18292,6 +18322,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         baseRoot: URL,
         metadata: WorkspaceSavePayloadMetadata? = nil
     ) async throws -> URL {
+        let workspace = workspaceWithLegacyDocumentLocation(workspace)
         let finalURL = workspaceFileURL(for: workspace, baseRoot: baseRoot)
         guard !isSessionRuntimeProjection else { throw WorkspaceDirectWriteError.domainAuthorityRequired }
         guard !workspace.isEphemeral else { throw WorkspaceDirectWriteError.ephemeralWorkspace }
