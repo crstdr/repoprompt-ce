@@ -11201,42 +11201,42 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     ) throws -> MCPInstructionDispatch {
         guard let writer = mcpRuntime.controlledWriter(sessionID: sessionID), writer.ownsPersistentClaim,
               !writer.scope.isRetiring, attempt.child === writer.session,
+              let activation = writer.session.mcpControlContext?.activationID,
               writer.session.operationAdmissionFailureMessage == nil
         else {
             throw MCPError.invalidParams(ComputerUseHelperCoordinator.exactParentMessage)
         }
         let session = writer.session
-        let activation = session.mcpControlContext?.activationID
         let stopFence = AgentRunStartStopFence(session: session)
         guard attempt.enqueue(on: session, start: { [self] in
             let outcome = AgentRunStartOutcomeRecorder()
-            defer {
-                if writer.ownsPersistentClaim, session.computerUseHelperAttempt === attempt,
-                   session.mcpControlContext?.activationID == activation,
-                   !session.runState.isActive, !outcome.outcome.didStart
-                {
-                    session.mcpFollowUpRunPending = false
-                    if session.runState == .idle || session.runState == .completed {
-                        session.runState = Task.isCancelled ? .cancelled : .failed
-                    }
-                    mcpRuntime.handleObservedMCPStateChange(for: session)
-                }
+            if writer.ownsPersistentClaim, !writer.scope.isRetiring,
+               attempt.permitsExecution(on: session), stopFence.permitsStart(of: session)
+            {
+                let userItem = AgentChatItem.user(message, sequenceIndex: session.nextSequenceIndex)
+                session.appendItem(userItem)
+                _ = await startAgentRun(
+                    tabID: session.tabID, initialMessage: message,
+                    directStartOptions: .init(
+                        skipsSlashExpansion: true,
+                        ignoresPendingHandoff: true,
+                        stopFence: stopFence,
+                        initialUserItemID: userItem.id,
+                        computerUseAttempt: attempt
+                    ),
+                    startOutcome: outcome
+                )
             }
-            guard writer.ownsPersistentClaim, writer.session === session, !writer.scope.isRetiring,
-                  attempt.permitsExecution(on: session), stopFence.permitsStart(of: session) else { return }
-            let userItem = AgentChatItem.user(message, sequenceIndex: session.nextSequenceIndex)
-            session.appendItem(userItem)
-            _ = await startAgentRun(
-                tabID: session.tabID, initialMessage: message,
-                directStartOptions: .init(
-                    skipsSlashExpansion: true,
-                    ignoresPendingHandoff: true,
-                    stopFence: stopFence,
-                    initialUserItemID: userItem.id,
-                    computerUseAttempt: attempt
-                ),
-                startOutcome: outcome
-            )
+            if writer.ownsPersistentClaim, session.computerUseHelperAttempt === attempt,
+               session.mcpControlContext?.activationID == activation,
+               !session.runState.isActive, !outcome.outcome.didStart
+            {
+                session.mcpFollowUpRunPending = false
+                if session.runState == .idle || session.runState == .completed {
+                    session.runState = Task.isCancelled ? .cancelled : .failed
+                }
+                await mcpRuntime.publishComputerUseStartRefusal(for: session, activationID: activation)
+            }
         }) else { throw MCPError.invalidRequest(ComputerUseHelperCoordinator.withdrawnMessage) }
         if let target = attempt.provisionalTarget {
             mcpAcceptSessionTarget(target)

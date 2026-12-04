@@ -1281,6 +1281,20 @@ final class AgentSessionMCPRuntime {
         }
     }
 
+    /// An accepted helper enqueue may fail before a provider turn owns the current cursor.
+    /// Publish that admission result without competing with a canonical run terminal commit.
+    func publishComputerUseStartRefusal(for session: AgentTabSession, activationID: UUID) async {
+        guard session.purpose == AgentSession.computerUsePurpose, session.runState.isTerminalForCommit,
+              session.activeRunOwnership == nil, !session.terminalCommitInProgress,
+              let context = session.mcpControlContext, context.activationID == activationID,
+              controlledWriter(sessionID: context.sessionID)?.session === session,
+              let snapshot = mcpSnapshot(for: session) else { return }
+        if let epoch = context.currentEpoch, session.lastTerminalCommitRevision?.ownership.turnEpoch == epoch { return }
+        await AgentRunSessionStore.shared.noteSnapshot(
+            snapshot, cursor: .init(registration: context.registration, epoch: context.currentEpoch)
+        )
+    }
+
     func makeTerminalPublicationEnvelope(
         for session: AgentTabSession,
         ownership: AgentRunOwnership,

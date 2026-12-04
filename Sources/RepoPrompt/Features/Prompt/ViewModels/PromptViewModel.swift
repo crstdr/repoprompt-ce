@@ -3574,6 +3574,17 @@ class PromptViewModel: ObservableObject {
     ) async -> AgentAdmissionRecoveryOutcome {
         let outcome = await manager.recoverProvisionalAgentAdmission(identity)
         switch outcome {
+        case .ownershipChanged where onDiscarded != nil:
+            // Lost ownership is not proof of durable discard for a restricted helper.
+            let category: WorkspacePersistenceFailureCategory = .durabilityUncertain
+            claim.markBlockedForManualRecovery(category)
+            manager.recordAgentAdmissionRecoveryBlocked(identity, category: category, attempts: 0)
+            let blocked = AgentAdmissionRecoveryOutcome.blockedManual(category)
+            retainProvisionalAgentAdmissionRecovery(
+                identity, claim: claim, rollbackCheckpoint: rollbackCheckpoint,
+                initialOutcome: blocked, manager: manager, start: .blockedManual(category), onDiscarded: onDiscarded
+            )
+            return blocked
         case .recovered, .alreadyRecovered, .localOnly, .ownershipChanged:
             return outcome
         case .retryablePartial:
@@ -3697,6 +3708,12 @@ class PromptViewModel: ObservableObject {
                         outcome: outcome
                     )
                     return .complete(outcome)
+                case .ownershipChanged where onDiscarded != nil:
+                    let category: WorkspacePersistenceFailureCategory = .durabilityUncertain
+                    claim.markBlockedForManualRecovery(category)
+                    manager.recordAgentAdmissionRecoveryBlocked(identity, category: category, attempts: attempt + 1)
+                    await notifyAgentAdmissionRecoveryCompletedForTesting(identity, outcome: .blockedManual(category))
+                    return .blockedManual(category)
                 case .ownershipChanged:
                     claim.markComplete()
                     await rollbackProvisionalAgentSessionTab(

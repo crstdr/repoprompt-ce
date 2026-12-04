@@ -766,15 +766,18 @@ struct AgentRunMCPToolService {
 
     static func startExpirySnapshot(sessionID: UUID, agentModeVM: AgentModeViewModel) -> AgentRunMCPSnapshot {
         guard let live = agentModeVM.mcpSnapshot(sessionID: sessionID) else { return .expired(sessionID: sessionID) }
-        if let session = agentModeVM.mcpRuntime.controlledWriter(sessionID: sessionID)?.session,
-           let epoch = session.mcpControlContext?.currentEpoch
-        {
-            let ownership = session.runState.isActive
-                ? session.activeRunOwnership
-                : session.lastTerminalCommitRevision?.ownership
-            // Preparation alone leaves prior-run IDs/text visible; only this turn's attempt owns them.
-            if ownership?.turnEpoch == epoch, live.runID != nil || !live.isStartupPendingForMCPWait {
+        if let session = agentModeVM.mcpRuntime.controlledWriter(sessionID: sessionID)?.session {
+            if session.purpose == AgentSession.computerUsePurpose, !session.mcpFollowUpRunPending, live.status.isTerminal {
                 return live
+            }
+            if let epoch = session.mcpControlContext?.currentEpoch {
+                let ownership = session.runState.isActive
+                    ? session.activeRunOwnership
+                    : session.lastTerminalCommitRevision?.ownership
+                // Preparation alone leaves prior-run IDs/text visible; only this turn's attempt owns them.
+                if ownership?.turnEpoch == epoch, live.runID != nil || !live.isStartupPendingForMCPWait {
+                    return live
+                }
             }
         }
         return AgentRunMCPSnapshot(

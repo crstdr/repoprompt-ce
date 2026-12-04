@@ -99,6 +99,27 @@ final class ComputerUseHelperRoutingTests: XCTestCase {
         XCTAssertFalse(coordinator.allows(teardownGrant, parent: beforeTeardown))
     }
 
+    func testHelperRefusalBeforeProviderRunWakesTheExactCursorAndPollIsTerminal() async throws {
+        let fixture = try await AgentRunMCPControlledSessionContext.make(
+            workspaceNamePrefix: "Computer Use refusal", workspaceSwitchReason: "computerUseRefusalTests",
+            clientName: "computer-use-refusal-tests", unusedStartRunMessage: "No provider starts"
+        )
+        addTeardownBlock { @MainActor in await fixture.cleanup() }
+        let owner = fixture.window.agentModeViewModel
+        let session = fixture.session
+        session.purpose = AgentSession.computerUsePurpose
+        let context = try XCTUnwrap(session.mcpControlContext)
+        let cursor = try XCTUnwrap(owner.mcpRuntime.waitCursor(sessionID: fixture.sessionID))
+        XCTAssertNil(session.activeRunOwnership)
+        session.mcpFollowUpRunPending = false
+        session.runState = .failed
+        await owner.mcpRuntime.publishComputerUseStartRefusal(for: session, activationID: context.activationID)
+        let result = await AgentRunSessionStore.shared.waitUntilInteresting(cursor: cursor, timeoutSeconds: 1)
+        guard case let .snapshotReady(snapshot) = result else { return XCTFail("Startup refusal was not published to the waiter") }
+        XCTAssertEqual(snapshot.status, .failed)
+        XCTAssertEqual(AgentRunMCPToolService.startExpirySnapshot(sessionID: fixture.sessionID, agentModeVM: owner).status, .failed)
+    }
+
     func testRestrictedPurposeDoesNotAuthorizeEvenAdministrativeIngress() {
         let id = UUID()
         for operation in DomainAgentSessionTargetOperation.allCases {

@@ -54,7 +54,7 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
                     _ = try await service.execute(args: ["op": .string(operation), "timeout": .int(0), target.key: target.value])
                     XCTFail("A generic reference must not return a restricted session snapshot")
                 } catch let MCPError.invalidParams(message) {
-                    XCTAssertFalse(message.isEmpty)
+                    XCTAssertFalse(message?.isEmpty ?? true)
                 }
             }
         }
