@@ -20,20 +20,25 @@ final class AppDeepLinkRouter {
     static let shared = AppDeepLinkRouter()
 
     private let windowStatesManager: WindowStatesManager
+    private let workspaceStore: DomainWorkspaceStore?
     private var workspaceRoutesInFlight: Set<UUID> = []
+    private var sessionLookupsInFlight: Set<UUID> = []
     private let oversightPreview: (@MainActor ([AgentOversightDeepLinkOperation]) async -> Void)?
     private lazy var oversightConfirmation = AppOversightConfirmation(manager: windowStatesManager)
 
     private init() {
         windowStatesManager = WindowStatesManager.shared
+        workspaceStore = nil
         oversightPreview = nil
     }
 
     init(
         windowStatesManager: WindowStatesManager,
+        workspaceStore: DomainWorkspaceStore? = nil,
         oversightPreview: (@MainActor ([AgentOversightDeepLinkOperation]) async -> Void)? = nil
     ) {
         self.windowStatesManager = windowStatesManager
+        self.workspaceStore = workspaceStore
         self.oversightPreview = oversightPreview
     }
 
@@ -57,7 +62,9 @@ final class AppDeepLinkRouter {
             NSApp.activate(ignoringOtherApps: true)
         case let .route(.workspace(route)):
             await routeWorkspace(route, sourceURL: url)
-        case .invalidOversightRoute, .invalidWorkspaceRoute, .unsupported:
+        case let .route(.sessionLookup(route)):
+            await routeSessionLookup(route, sourceURL: url)
+        case .invalidSessionLookupRoute, .invalidOversightRoute, .invalidWorkspaceRoute, .unsupported:
             return
         }
     }
@@ -71,7 +78,7 @@ final class AppDeepLinkRouter {
         switch route {
         case let .agentSession(agentRoute):
             await self.route(notificationRoute: agentRoute)
-        case .workspace, .agentOversight:
+        case .workspace, .agentOversight, .sessionLookup:
             return
         case .legacyURL:
             NSApp.activate(ignoringOtherApps: true)
@@ -348,6 +355,175 @@ final class AppDeepLinkRouter {
         case .latest:
             return liveWindows.last
         }
+    }
+
+    private func routeSessionLookup(_ route: AgentSessionLookupDeepLinkRoute, sourceURL: URL) async {
+        let id = route.workspaceID
+        let sessionID = route.sessionID
+        func available() -> Bool {
+            !Task.isCancelled && !windowStatesManager.isTerminating
+        }
+        guard available() else { return }
+        let windows = windowStatesManager.allWindows.filter { !$0.isClosing }
+        guard !windows.isEmpty else {
+            windowStatesManager.pendingURLs.append(sourceURL)
+            return
+        }
+        guard sessionLookupsInFlight.insert(id).inserted else { return }
+        defer { sessionLookupsInFlight.remove(id) }
+        for window in windows where !window.workspaceManager.isInitialized {
+            guard available() else { return }
+            await window.workspaceManager.awaitInitialized()
+        }
+        await windowStatesManager.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: id)
+
+        func eligible(_ window: WindowState) -> Bool {
+            available() && !window.isClosing && !window.hasUnfinishedRestoreExecution
+                && window.workspaceManager.isInitialized && !window.workspaceManager.isSwitchingWorkspace
+                && window.workspaceManager.activeWorkspaceSwitch == nil
+                && windowStatesManager.allWindows.contains { $0 === window }
+        }
+        func showing(_ window: WindowState) -> Bool {
+            eligible(window) && window.workspaceManager.activeWorkspaceID == id
+                && window.workspaceManager.activeWorkspace?.composeTabsDecodeWasLossy == false
+        }
+        func live(_ sessionID: UUID) -> [AgentSessionLinkEndpointCandidate] {
+            windowStatesManager.allWindows.filter { !$0.isClosing && $0.workspaceManager.activeWorkspaceID == id }.flatMap {
+                $0.agentModeViewModel.agentSessionLinkCandidates(forSessionIDs: [sessionID], includeLocation: false)[sessionID] ?? []
+            }
+        }
+        func hasUniqueOpenCarrier(tabID: UUID) -> Bool {
+            var carriers = 0
+            func matches(_ tab: ComposeTabState) -> Bool {
+                tab.id == tabID || tab.activeAgentSessionID == sessionID
+            }
+            for scene in windowStatesManager.allWindows where !scene.isClosing && scene.workspaceManager.activeWorkspaceID == id {
+                guard let workspace = scene.workspaceManager.activeWorkspace, !workspace.composeTabsDecodeWasLossy else { return false }
+                carriers += workspace.composeTabs.count(where: matches)
+                carriers += workspace.stashedTabs.count { matches($0.tab) }
+                if carriers > 1 { return false }
+            }
+            return carriers == 1
+        }
+        func focus(_ window: WindowState, tabID: UUID) {
+            guard showing(window), window.promptManager.activeComposeTabID == tabID,
+                  window.agentModeViewModel.sessions[tabID]?.activeAgentSessionID == sessionID else { return }
+            if MCPBackgroundModeCoordinator.shared.backgroundedWindowID == window.windowID {
+                MCPBackgroundModeCoordinator.shared.restore()
+            } else {
+                if window.nsWindow?.isMiniaturized == true { window.nsWindow?.deminiaturize(nil) }
+                window.focusWindowIfPossible()
+            }
+            if route.interactionID != nil, showing(window), window.promptManager.activeComposeTabID == tabID,
+               window.agentModeViewModel.sessions[tabID]?.activeAgentSessionID == sessionID
+            {
+                window.agentModeViewModel.notificationAttention.revealRequests.send(tabID)
+            }
+        }
+        func navigateExact(_ window: WindowState, tabID: UUID) async {
+            guard await window.navigateAgentDeepLinkTab(
+                tabID, sessionID: sessionID, workspaceID: id, workspaceLink: true,
+                lookupIsCurrent: {
+                    showing(window) && hasUniqueOpenCarrier(tabID: tabID)
+                        && window.agentModeViewModel.preparedSessionRuntimes?.hasPreparedRuntime(sessionID) != true
+                }
+            ) == .routed else { return }
+            let final = live(sessionID)
+            guard final.count == 1, final.first?.windowID == window.windowID, final.first?.tabID == tabID,
+                  final.first?.eligibilityInput.hasLoadedPersistedState == true, final.first?.bindingTransitionInProgress == false,
+                  final.first?.isDeletionInProgress == false else { return }
+            focus(window, tabID: tabID)
+        }
+        func navigateLive() async -> Bool {
+            let matches = live(sessionID)
+            guard !matches.isEmpty else { return false }
+            guard matches.count == 1, let match = matches.first,
+                  let window = windowStatesManager.allWindows.first(where: { $0.windowID == match.windowID }) else { return true }
+            guard showing(window), !match.isDeletionInProgress, !match.bindingTransitionInProgress,
+                  hasUniqueOpenCarrier(tabID: match.tabID) else { return true }
+            if !match.eligibilityInput.hasLoadedPersistedState {
+                // A restored but unhydrated tab is already the exact carrier; do not redirect it.
+                await navigateExact(window, tabID: match.tabID)
+                return true
+            }
+            await Self.routeLoadedAgentSession(sessionID: sessionID, resolve: live, isAvailable: {
+                $0.windowID == window.windowID && $0.workspaceID == id && showing(window) && hasUniqueOpenCarrier(tabID: match.tabID)
+            }, prepareNavigation: { target in
+                if window.promptManager.activeComposeTabID != target.tabID {
+                    await window.promptManager.switchComposeTab(target.tabID)
+                }
+            }, navigate: { target in
+                focus(window, tabID: target.tabID)
+            })
+            return true
+        }
+        func canonicalWorkspace() async -> WorkspaceModel? {
+            let store = workspaceStore ?? AppDomainRuntimeComposition.shared.runtime.workspaceStore
+            guard let snapshot = await store.canonicalWorkspaceSnapshot(id), snapshot.health.acceptsMutations,
+                  let workspace = try? WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(
+                      documentBytes: snapshot.document.documentBytes, fileURL: snapshot.document.fileURL,
+                      preserveUnreadableDocument: false
+                  ), workspace.id == id, !workspace.isEphemeral, !workspace.composeTabsDecodeWasLossy,
+                  workspace.consolidatedIntoWorkspaceID == nil else { return nil }
+            return workspace
+        }
+        let canonical = route.opensWorkspace ? await canonicalWorkspace() : nil
+        guard available(), !route.opensWorkspace || canonical != nil else { return }
+        if await navigateLive() { return }
+        let savedWorkspace = if let canonical { canonical } else { await canonicalWorkspace() }
+        guard let workspace = savedWorkspace, available() else { return }
+        let saved = await AgentSavedSessionTargetLoader.load(
+            sessionID: sessionID, workspaces: [workspace],
+            readRecord: { try await AgentSessionDataService.shared.metadataRecordForSessionID($0, for: $1) },
+            currentMetadata: { _ in nil }, currentWorkspace: { _ in workspace },
+            isAvailable: available, isCurrent: { Self.matchesSavedCarrier($0, in: workspace) }
+        )
+        guard available() else { return }
+        if await navigateLive() { return }
+        guard case let .success(target) = saved,
+              let current = await canonicalWorkspace(), current == workspace,
+              Self.matchesSavedCarrier(target, in: current), available() else { return }
+        if await navigateLive() { return }
+
+        let candidates = windowStatesManager.allWindows
+        let ordered = (candidates.filter { $0.windowID == route.windowID } + candidates.filter { $0.windowID != route.windowID })
+        let window: WindowState
+        if let existing = ordered.first(where: showing) {
+            window = existing
+        } else {
+            // A catalog match is not permission to replace the workspace in an existing scene.
+            guard let opened = try? await windowStatesManager.openNewMainWindow(
+                deferringInitialAgentSystemWorkspaceRefresh: true, correlatedRequestID: UUID(),
+                admitCorrelatedDispatch: available
+            ) else { return }
+            await opened.workspaceManager.awaitInitialized()
+            await windowStatesManager.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: id, openedWindowID: opened.windowID)
+            opened.agentModeViewModel.finishInitialSystemWorkspaceSessionListRefreshDeferral()
+            guard eligible(opened), showing(opened) || (opened.workspaceManager.activeWorkspace.map {
+                $0.isSystemWorkspace && $0.repoPaths.isEmpty
+            } ?? true) else { return }
+            window = opened
+        }
+        guard eligible(window) else { return }
+        if !showing(window) {
+            guard await window.workspaceManager.requestWorkspaceSwitch(
+                to: current, saveState: true, reason: "sessionLookupDeepLink", silent: true
+            ).didSwitch else { return }
+        }
+        if await navigateLive() { return }
+        guard showing(window), let active = window.workspaceManager.activeWorkspace,
+              Self.matchesSavedCarrier(target, in: active) else { return }
+        await navigateExact(window, tabID: target.tab.id)
+    }
+
+    private static func matchesSavedCarrier(_ target: AgentSavedSessionTargetLoader.Target, in workspace: WorkspaceModel) -> Bool {
+        guard !workspace.composeTabsDecodeWasLossy else { return false }
+        let tabs = workspace.composeTabs.filter { $0.id == target.tab.id }
+        let stashes = workspace.stashedTabs.filter { $0.tab.id == target.tab.id }
+        return tabs.count + stashes.count == 1 && stashes.first?.id == target.stashedTabID
+            && (tabs.first ?? stashes.first?.tab)?.activeAgentSessionID == target.tab.activeAgentSessionID
+            && !workspace.composeTabs.contains { $0.id != target.tab.id && $0.activeAgentSessionID == target.entry.id }
+            && !workspace.stashedTabs.contains { $0.tab.id != target.tab.id && $0.tab.activeAgentSessionID == target.entry.id }
     }
 
     private func routeWorkspace(_ route: WorkspaceDeepLinkRoute, sourceURL: URL) async {

@@ -696,7 +696,9 @@ class WindowState: ObservableObject {
             keyManager: KeyManager,
             codexModelPollingService: CodexModelPollingService,
             loadStoredAPISettingsDataOnInit: Bool,
-            automaticProviderModelDiscoveryEnabled: Bool = true
+            automaticProviderModelDiscoveryEnabled: Bool = true,
+            openRequestID: UUID? = nil,
+            windowStatesManager: WindowStatesManager? = nil
         ) {
             self.init(
                 contextBuilderProviderFactory: Optional(contextBuilderProviderFactory),
@@ -704,7 +706,9 @@ class WindowState: ObservableObject {
                 codexModelPollingService: codexModelPollingService,
                 automaticProviderModelDiscoveryEnabled: automaticProviderModelDiscoveryEnabled,
                 domainRuntimeOverride: domainRuntime,
-                keyManager: keyManager
+                keyManager: keyManager,
+                openRequestID: openRequestID,
+                windowStatesManager: windowStatesManager
             )
         }
 
@@ -851,7 +855,8 @@ class WindowState: ObservableObject {
         sessionRuntimeWorkspace: WorkspaceModel? = nil,
         borrowedAPISettingsViewModel: APISettingsViewModel? = nil,
         managedSettingsLease: APISettingsRuntimeLease? = nil,
-        openRequestID: UUID? = nil
+        openRequestID: UUID? = nil,
+        windowStatesManager: WindowStatesManager? = nil
     ) {
         self.openRequestID = openRequestID
         self.managedSettingsLease = managedSettingsLease
@@ -859,7 +864,7 @@ class WindowState: ObservableObject {
         compositionDomainRuntime = domainRuntimeOverride
         // Assign a unique window ID
         windowID = WindowState.allocateWindowID()
-        let manager = WindowStatesManager.shared
+        let manager = windowStatesManager ?? WindowStatesManager.shared
 
         let claimedInitialRefreshDeferral = sessionRuntimeWorkspace == nil
             ? manager.claimInitialRefreshDeferralForNewWindow(requestID: openRequestID) : nil
@@ -868,7 +873,7 @@ class WindowState: ObservableObject {
         claimedInitialRefreshDeferralWaiterID = claimedInitialRefreshDeferral?.waiterID
 
         // ️⃣ Connect to the global WindowStatesManager singleton
-        windowStatesManager = manager
+        self.windowStatesManager = manager
 
         let compositionSpan = StartupPhaseLog.begin(.windowComposition, window: windowID)
         let composition = WindowStateCompositionFactory.make(
@@ -2453,7 +2458,11 @@ class WindowState: ObservableObject {
         return .routed
     }
 
-    func navigateAgentDeepLinkTab(_ tabID: UUID, sessionID: UUID?, workspaceID: UUID, workspaceLink: Bool = false) async -> AgentSessionRouteResult {
+    func navigateAgentDeepLinkTab(
+        _ tabID: UUID, sessionID: UUID?, workspaceID: UUID, workspaceLink: Bool = false,
+        lookupIsCurrent: (@MainActor () -> Bool)? = nil
+    ) async -> AgentSessionRouteResult {
+        guard lookupIsCurrent?() != false else { return .workspaceUnavailable }
         guard let activeWorkspace = workspaceManager.activeWorkspace,
               activeWorkspace.id == workspaceID
         else {
@@ -2480,7 +2489,8 @@ class WindowState: ObservableObject {
                 sessionID: sessionID,
                 workspace: activeWorkspace,
                 workspaceLink: workspaceLink,
-                visitIntent: visitIntent
+                visitIntent: visitIntent,
+                bindingCommitIsCurrent: lookupIsCurrent
             )
             guard activationResult == .ready else {
                 return agentSessionRouteResult(for: activationResult)
@@ -2491,6 +2501,15 @@ class WindowState: ObservableObject {
             return .workspaceUnavailable
         }
         guard visitIsCurrent() else { return .blockedByActiveDifferentSession }
+        let lookupRuntime = lookupIsCurrent == nil ? nil : agentModeViewModel.sessions[tabID]
+        let lookupBinding = lookupRuntime?.currentRestorationBindingToken
+        if let lookupIsCurrent {
+            guard lookupIsCurrent(), let lookupRuntime, lookupRuntime.activeAgentSessionID == sessionID,
+                  let current = workspaceManager.activeWorkspace,
+                  current.composeTabs.contains(where: { $0.id == tabID }) == tabIsActive,
+                  current.stashedTabs.first(where: { $0.tab.id == tabID })?.id == activeWorkspace.stashedTabs.first(where: { $0.tab.id == tabID })?.id
+            else { return .sessionUnavailable }
+        }
         if tabIsStashed {
             guard await promptManager.restoreStashedComposeTab(containingTabID: tabID) != nil else {
                 return .tabUnavailable
@@ -2506,6 +2525,10 @@ class WindowState: ObservableObject {
               finalWorkspace.id == workspaceID
         else {
             return .workspaceUnavailable
+        }
+        if let lookupIsCurrent {
+            guard lookupIsCurrent(), let lookupRuntime, lookupRuntime === agentModeViewModel.sessions[tabID],
+                  lookupRuntime.currentRestorationBindingToken == lookupBinding else { return .sessionUnavailable }
         }
         if workspaceLink { return .routed }
         guard visitIsCurrent() else { return .blockedByActiveDifferentSession }

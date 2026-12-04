@@ -6047,7 +6047,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         expectedTransition: PersistentBindingTransitionToken? = nil,
         requiresHydration: Bool = false,
         workspaceLink: Bool = false,
-        visitIntent: UUID? = nil
+        visitIntent: UUID? = nil,
+        bindingCommitIsCurrent: (@MainActor () -> Bool)? = nil
     ) async throws -> AgentPersistentSessionBindingIdentity {
         let owners = preparedSessionRuntimes
         let intent = visitIntent
@@ -6219,6 +6220,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
         func validateRebindCommit() throws {
             guard !Task.isCancelled, !hasPreparedForWindowClose, preparationIsCurrent(),
+                  bindingCommitIsCurrent?() != false,
                   workspaceManager?.activeWorkspaceID == sourceWorkspaceID,
                   !workspaceLink || workspaceManager?.isSwitchingWorkspace == false,
                   persistentBindingTransitionIsCurrent(targetToken),
@@ -7340,7 +7342,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         sessionID: UUID?,
         workspace: WorkspaceModel,
         workspaceLink: Bool = false,
-        visitIntent: UUID? = nil
+        visitIntent: UUID? = nil,
+        bindingCommitIsCurrent: (@MainActor () -> Bool)? = nil
     ) async -> AgentRouteSessionActivationResult {
         let owners = preparedSessionRuntimes
         let qualifiesForVisit = !workspaceLink && workspaceManager?.isSessionRuntimeProjection != true
@@ -7521,7 +7524,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 expectedTransition: transitionToken,
                 requiresHydration: true,
                 workspaceLink: workspaceLink,
-                visitIntent: intent
+                visitIntent: intent,
+                bindingCommitIsCurrent: bindingCommitIsCurrent
             )
         } catch PersistentBindingMutationError.blockedByOwnership {
             return .blockedByActiveDifferentSession
@@ -7533,6 +7537,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         if workspaceLink, preparedSessionRuntimes?.hasPreparedRuntime(sessionID) == true {
             return .blockedByActiveDifferentSession
         }
+        // Rebinding can be a no-op for an already-bound but unhydrated tab. End the
+        // preparation transition before publishing hydration readiness in either case.
+        session.finishPersistentBindingTransition(generation: transitionGeneration)
         prepareSessionForRouteActivation(session)
         guard let binding = session.persistentSessionBindingIdentity else {
             return .sessionNotFound
