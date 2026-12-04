@@ -141,8 +141,7 @@ package actor GitDiffDataMaintenance {
             // Only write if _git_data exists (don't create empty folder just for version tracking)
             writeMaintenanceState(
                 MaintenanceState(version: Self.currentDataVersion, lastCleanupAt: state.lastCleanupAt),
-                workspaceDirectory: workspaceDirectory,
-                onlyIfExists: true
+                workspaceDirectory: workspaceDirectory
             )
         }
 
@@ -158,8 +157,7 @@ package actor GitDiffDataMaintenance {
         // Update last cleanup time (only if _git_data exists)
         writeMaintenanceState(
             MaintenanceState(version: Self.currentDataVersion, lastCleanupAt: Date()),
-            workspaceDirectory: workspaceDirectory,
-            onlyIfExists: true
+            workspaceDirectory: workspaceDirectory
         )
 
         return MaintenanceResult(
@@ -541,23 +539,13 @@ package actor GitDiffDataMaintenance {
         return (try? decoder.decode(MaintenanceState.self, from: data)) ?? .empty
     }
 
-    /// Write maintenance state, optionally only if _git_data already exists.
-    /// - Parameters:
-    ///   - state: The state to write
-    ///   - workspaceDirectory: The workspace directory
-    ///   - onlyIfExists: If true, only writes if _git_data directory already exists (avoids creating empty folders)
-    private func writeMaintenanceState(_ state: MaintenanceState, workspaceDirectory: URL, onlyIfExists: Bool = false) {
+    /// Maintenance records must not create or recreate artifact storage.
+    private func writeMaintenanceState(_ state: MaintenanceState, workspaceDirectory: URL) {
         let gitDataDir = store.gitDataRoot(workspaceDirectory: workspaceDirectory)
-
-        // If onlyIfExists is true, skip writing if _git_data doesn't exist
-        if onlyIfExists, !FileManager.default.fileExists(atPath: gitDataDir.path) {
-            return
-        }
-
+        guard FileManager.default.fileExists(atPath: gitDataDir.path) else { return }
         let url = maintenanceStateURL(workspaceDirectory: workspaceDirectory)
 
         do {
-            try FileManager.default.createDirectory(at: gitDataDir, withIntermediateDirectories: true)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             encoder.dateEncodingStrategy = .iso8601

@@ -355,6 +355,46 @@ import XCTest
             XCTAssertLessThanOrEqual(snapshot.retainedUTF8Bytes, maximumBytes)
         }
 
+        func testSnapshotPublicationDoesNotRecreateWorkspaceDeletedAfterAdmission() async throws {
+            let fixture = try ReviewGitRepositoryFixture(name: #function)
+            defer { fixture.cleanup() }
+            let repo = try fixture.makeRepository(named: "repo", files: ["README.md": "Original\n"])
+            try fixture.write("Changed\n", to: "README.md", at: repo)
+            let vcs = VCSService()
+            let publisher = GitDiffSnapshotPublisher(
+                engine: GitDiffEngine(vcsService: vcs, gitService: GitService()),
+                backendResolver: vcs
+            )
+            let workspace = fixture.sandbox.appendingPathComponent("Workspace", isDirectory: true)
+            let fileManager = FileManager.default
+            try fileManager.createDirectory(at: workspace, withIntermediateDirectories: false)
+            let gate = TestReleaseFence(name: "snapshot write admitted")
+            let publish = Task {
+                try await publisher.publish(
+                    workspaceDirectory: workspace, repo: GitRepoDescriptor(rootURL: repo), mode: .deep,
+                    compareSpec: .uncommitted(base: "HEAD"), compareDisplay: "uncommitted", compareInput: nil,
+                    scope: .all, selectedAbsolutePaths: [], contextLines: 3, detectRenames: false,
+                    snapshotIDOverride: "2026-12-04/0001",
+                    beforeWrite: {
+                        guard FileManager.default.fileExists(atPath: workspace.path) else { throw CocoaError(.fileNoSuchFile) }
+                        await gate.enterAndWait()
+                    }
+                )
+            }
+            defer { gate.release() }
+            guard await gate.waitUntilEntered() else { return }
+            try fileManager.removeItem(at: workspace)
+            gate.release()
+            do {
+                _ = try await publish.value
+                XCTFail("Publication should refuse a deleted workspace")
+            } catch let error as GitDiffSnapshotPublisher.PartialPublication {
+                XCTAssertFalse(error.snapshotWriteCompleted)
+                XCTAssertFalse(error.currentPointerWriteCompleted)
+            }
+            XCTAssertFalse(fileManager.fileExists(atPath: workspace.path))
+        }
+
         func testLeadingSpaceRelativeGlobKeepsGitMatchedSnapshotFiles() async throws {
             let fixture = try ReviewGitRepositoryFixture(name: #function)
             let repo = try fixture.makeRepository(

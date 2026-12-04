@@ -473,16 +473,33 @@ package struct GitDiffSnapshotStore {
         tabID: UUID? = nil
     ) throws -> GitDiffSnapshotManifest {
         let fileManager = FileManager.default
+        var isDirectory: ObjCBool = false
+        guard fileManager.fileExists(atPath: workspaceDirectory.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+            throw CocoaError(.fileNoSuchFile, userInfo: [NSURLErrorKey: workspaceDirectory])
+        }
+        let snapshotComponents = snapshotID.split(separator: "/")
+        guard !repoKey.isEmpty, repoKey != ".", repoKey != "..", !repoKey.contains("/"), !repoKey.contains("\0"),
+              !snapshotID.contains("\0"), Self.normalizeSnapshotID(snapshotID) == snapshotID,
+              let snapshotName = snapshotComponents.last
+        else { throw CocoaError(.fileWriteInvalidFileName) }
+
         let root = snapshotsRoot(workspaceDirectory: workspaceDirectory, repoKey: repoKey)
-        try fileManager.createDirectory(at: root, withIntermediateDirectories: true, attributes: nil)
-        let snapshotDir = snapshotDir(workspaceDirectory: workspaceDirectory, repoKey: repoKey, snapshotID: snapshotID)
+        try ensureArtifactDirectory(gitDataRoot(workspaceDirectory: workspaceDirectory))
+        try ensureArtifactDirectory(reposRoot(workspaceDirectory: workspaceDirectory))
+        try ensureArtifactDirectory(root)
+        var snapshotParent = root
+        for component in snapshotComponents.dropLast() {
+            snapshotParent.appendPathComponent(String(component), isDirectory: true)
+            try ensureArtifactDirectory(snapshotParent)
+        }
+        let snapshotDir = snapshotParent.appendingPathComponent(String(snapshotName), isDirectory: true)
         if fileManager.fileExists(atPath: snapshotDir.path) {
             try fileManager.removeItem(at: snapshotDir)
         }
-        try fileManager.createDirectory(at: snapshotDir, withIntermediateDirectories: true, attributes: nil)
+        try ensureArtifactDirectory(snapshotDir)
         let snapshotDirRel = snapshotRelativePath(repoKey: repoKey, snapshotID: snapshotID)
         let indexDir = snapshotDir.appendingPathComponent("index", isDirectory: true)
-        try fileManager.createDirectory(at: indexDir, withIntermediateDirectories: true, attributes: nil)
+        try ensureArtifactDirectory(indexDir)
 
         let generatedAt = Date()
         var writtenPatches: [String: PatchInfo] = [:]
@@ -492,7 +509,8 @@ package struct GitDiffSnapshotStore {
             if let perFile = inputs.perFile, !perFile.isEmpty {
                 let diffDir = snapshotDir.appendingPathComponent("diff", isDirectory: true)
                 let perFileDir = diffDir.appendingPathComponent("per-file", isDirectory: true)
-                try fileManager.createDirectory(at: perFileDir, withIntermediateDirectories: true, attributes: nil)
+                try ensureArtifactDirectory(diffDir)
+                try ensureArtifactDirectory(perFileDir)
 
                 for (gitPath, diffText) in perFile.sorted(by: { $0.key.localizedCaseInsensitiveCompare($1.key) == .orderedAscending }) {
                     let data = Data(diffText.utf8)
@@ -508,7 +526,7 @@ package struct GitDiffSnapshotStore {
 
             if let diffText = inputs.diffText, !diffText.isEmpty {
                 let diffDir = snapshotDir.appendingPathComponent("diff", isDirectory: true)
-                try fileManager.createDirectory(at: diffDir, withIntermediateDirectories: true, attributes: nil)
+                try ensureArtifactDirectory(diffDir)
                 let allPatchURL = diffDir.appendingPathComponent("all.patch")
                 let data = Data(diffText.utf8)
                 try data.write(to: allPatchURL, options: .atomic)
@@ -592,7 +610,7 @@ package struct GitDiffSnapshotStore {
 
         if mode == .deep {
             let deepDir = snapshotDir.appendingPathComponent("deep", isDirectory: true)
-            try fileManager.createDirectory(at: deepDir, withIntermediateDirectories: true, attributes: nil)
+            try ensureArtifactDirectory(deepDir)
             let deep = parseDeepArtifacts(perFilePatches: writtenPatches)
             let hunksURL = deepDir.appendingPathComponent("hunks.jsonl")
             let linesURL = deepDir.appendingPathComponent("changed_lines.tsv")
@@ -652,6 +670,21 @@ package struct GitDiffSnapshotStore {
         try mapText.write(to: mapURL, atomically: true, encoding: .utf8)
 
         return manifest
+    }
+
+    /// Never recreate ancestors: a workspace can disappear after publication was admitted.
+    private func ensureArtifactDirectory(_ directory: URL) throws {
+        let fileManager = FileManager.default
+        var isDirectory: ObjCBool = false
+        if fileManager.fileExists(atPath: directory.path, isDirectory: &isDirectory), isDirectory.boolValue {
+            return
+        }
+        do {
+            try fileManager.createDirectory(at: directory, withIntermediateDirectories: false)
+        } catch let error as CocoaError where error.code == .fileWriteFileExists {
+            guard fileManager.fileExists(atPath: directory.path, isDirectory: &isDirectory),
+                  isDirectory.boolValue else { throw error }
+        }
     }
 
     package func readManifest(workspaceDirectory: URL, snapshotID: String) throws -> GitDiffSnapshotManifest? {
