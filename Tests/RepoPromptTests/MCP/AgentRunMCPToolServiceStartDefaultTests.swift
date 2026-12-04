@@ -112,8 +112,14 @@ final class ComputerUseHelperRoutingTests: XCTestCase {
         let cursor = try XCTUnwrap(owner.mcpRuntime.waitCursor(sessionID: fixture.sessionID))
         XCTAssertNil(session.activeRunOwnership)
         session.mcpFollowUpRunPending = false
-        session.runState = .failed
-        await owner.mcpRuntime.publishComputerUseStartRefusal(for: session, activationID: context.activationID)
+        session.runState = .completed
+        XCTAssertTrue(AgentRunMCPToolService.startExpirySnapshot(
+            sessionID: fixture.sessionID, agentModeVM: owner
+        ).isStartupPendingForMCPWait, "An old completion is not the accepted helper's result")
+        session.mcpFollowUpRunPending = true
+        await owner.mcpRuntime.settleComputerUseStart(
+            for: session, activationID: context.activationID, didStart: false, cancelled: false
+        )
         let result = await AgentRunSessionStore.shared.waitUntilInteresting(cursor: cursor, timeoutSeconds: 1)
         guard case let .snapshotReady(snapshot) = result else { return XCTFail("Startup refusal was not published to the waiter") }
         XCTAssertEqual(snapshot.status, .failed)

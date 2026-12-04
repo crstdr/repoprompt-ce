@@ -233,7 +233,7 @@ final class AgentSessionRunStartRuntime {
             return .failed(message: message)
         }
         if let message = environment.availabilityFailure(session.selectedAgent) {
-            if session.mcpFollowUpRunPending, session.scheduledACPFollowUp == nil {
+            if directStartOptions.computerUseAttempt == nil, session.mcpFollowUpRunPending, session.scheduledACPFollowUp == nil {
                 session.mcpFollowUpRunPending = false
                 owner.mcp.handleObservedMCPStateChange(for: session)
             }
@@ -246,7 +246,8 @@ final class AgentSessionRunStartRuntime {
             let ownsCleanup = writer.map {
                 $0.isCurrent || (owner.sessions[tabID] !== session && session.currentRestorationBindingToken == $0.restoration)
             } ?? isCurrent()
-            if ownsCleanup, session.mcpFollowUpRunPending, session.scheduledACPFollowUp == nil {
+            // A helper's accepted producer settles its startup mask with the exact control cursor.
+            if directStartOptions.computerUseAttempt == nil, ownsCleanup, session.mcpFollowUpRunPending, session.scheduledACPFollowUp == nil {
                 session.mcpFollowUpRunPending = false
                 owner.mcp.handleObservedMCPStateChange(for: session)
             }

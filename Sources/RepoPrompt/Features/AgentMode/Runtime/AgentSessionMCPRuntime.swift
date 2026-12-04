@@ -1281,15 +1281,22 @@ final class AgentSessionMCPRuntime {
         }
     }
 
-    /// An accepted helper enqueue may fail before a provider turn owns the current cursor.
-    /// Publish that admission result without competing with a canonical run terminal commit.
-    func publishComputerUseStartRefusal(for session: AgentTabSession, activationID: UUID) async {
-        guard session.purpose == AgentSession.computerUsePurpose, session.runState.isTerminalForCommit,
-              session.activeRunOwnership == nil, !session.terminalCommitInProgress,
+    /// The accepted helper settles its own startup mask. A late native RPC result never
+    /// replaces the canonical completion of a turn already owned by the event stream.
+    func settleComputerUseStart(for session: AgentTabSession, activationID: UUID, didStart: Bool, cancelled: Bool) async {
+        guard session.purpose == AgentSession.computerUsePurpose,
               let context = session.mcpControlContext, context.activationID == activationID,
-              controlledWriter(sessionID: context.sessionID)?.session === session,
-              let snapshot = mcpSnapshot(for: session) else { return }
-        if let epoch = context.currentEpoch, session.lastTerminalCommitRevision?.ownership.turnEpoch == epoch { return }
+              controlledWriter(sessionID: context.sessionID)?.session === session else { return }
+        let hasCanonicalTerminal = context.currentEpoch.map { session.lastTerminalCommitRevision?.ownership.turnEpoch == $0 } == true
+        let refusedBeforeRun = !didStart && !session.runState.isActive && session.activeRunOwnership == nil
+            && !session.terminalCommitInProgress && !hasCanonicalTerminal
+        session.mcpFollowUpRunPending = false
+        guard refusedBeforeRun else {
+            if session.runState.isActive { handleObservedMCPStateChange(for: session) }
+            return
+        }
+        session.runState = cancelled ? .cancelled : .failed
+        guard let snapshot = mcpSnapshot(for: session) else { return }
         await AgentRunSessionStore.shared.noteSnapshot(
             snapshot, cursor: .init(registration: context.registration, epoch: context.currentEpoch)
         )

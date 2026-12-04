@@ -767,7 +767,10 @@ struct AgentRunMCPToolService {
     static func startExpirySnapshot(sessionID: UUID, agentModeVM: AgentModeViewModel) -> AgentRunMCPSnapshot {
         guard let live = agentModeVM.mcpSnapshot(sessionID: sessionID) else { return .expired(sessionID: sessionID) }
         if let session = agentModeVM.mcpRuntime.controlledWriter(sessionID: sessionID)?.session {
-            if session.purpose == AgentSession.computerUsePurpose, !session.mcpFollowUpRunPending, live.status.isTerminal {
+            if session.purpose == AgentSession.computerUsePurpose,
+               !session.mcpFollowUpRunPending, session.activeRunOwnership == nil, !session.terminalCommitInProgress,
+               live.status == .failed || live.status == .cancelled
+            {
                 return live
             }
             if let epoch = session.mcpControlContext?.currentEpoch {

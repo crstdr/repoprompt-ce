@@ -11227,15 +11227,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                     startOutcome: outcome
                 )
             }
-            if writer.ownsPersistentClaim, session.computerUseHelperAttempt === attempt,
-               session.mcpControlContext?.activationID == activation,
-               !session.runState.isActive, !outcome.outcome.didStart
-            {
-                session.mcpFollowUpRunPending = false
-                if session.runState == .idle || session.runState == .completed {
-                    session.runState = Task.isCancelled ? .cancelled : .failed
-                }
-                await mcpRuntime.publishComputerUseStartRefusal(for: session, activationID: activation)
+            if writer.ownsPersistentClaim, session.computerUseHelperAttempt === attempt {
+                await mcpRuntime.settleComputerUseStart(
+                    for: session, activationID: activation, didStart: outcome.outcome.didStart, cancelled: Task.isCancelled
+                )
             }
         }) else { throw MCPError.invalidRequest(ComputerUseHelperCoordinator.withdrawnMessage) }
         if let target = attempt.provisionalTarget {
