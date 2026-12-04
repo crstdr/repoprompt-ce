@@ -261,10 +261,7 @@ enum WorkspaceSessionSidecarMigration {
             return
         }
 
-        try FileManager.default.createDirectory(
-            at: batch.destinationFolder,
-            withIntermediateDirectories: true
-        )
+        try WorkspaceManagerViewModel.ensureSidecarDirectory(batch.destinationFolder)
         for copy in batch.copies {
             switch copy.destinationState {
             case .absent:

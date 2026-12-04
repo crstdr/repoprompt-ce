@@ -121,6 +121,34 @@ import XCTest
             XCTAssertFalse(FileManager.default.fileExists(atPath: renamedDirectory.path))
         }
 
+        func testGitDataRootLoadDoesNotRecreateWorkspaceDeletedAfterAdmission() async throws {
+            let original = WorkspaceModel(name: "Delete before Git data load", repoPaths: [])
+            try writeWorkspace(original)
+            try writeLegacyIndex([original])
+            let manager = makeManager(windowID: -786)
+            await manager.awaitInitialized()
+            let workspace = try XCTUnwrap(manager.workspace(withID: original.id))
+            let document = try XCTUnwrap(workspace.registeredDocumentURL)
+            let directory = document.deletingLastPathComponent()
+            let gitData = directory.appendingPathComponent("_git_data", isDirectory: true)
+            let files = manager.fileManager
+            var removedWorkspace = false
+            files.testBeforeSupplementalRootDirectoryCreation = { url in
+                XCTAssertEqual(url.standardizedFileURL.path, gitData.standardizedFileURL.path)
+                try FileManager.default.removeItem(at: directory)
+                removedWorkspace = true
+            }
+            defer { files.testBeforeSupplementalRootDirectoryCreation = nil }
+
+            do {
+                _ = try await files.ensureGitDataRootLoaded(workspace: workspace, workspaceManager: manager)
+                XCTFail("The deleted workspace must not expose a supplemental root")
+            } catch {
+                XCTAssertTrue(removedWorkspace, "The load must reach the directory creation boundary")
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path), "The deleted workspace must stay absent")
+        }
+
         func testEmptyLegacyLibraryCanChangeAndResetGlobalStorage() async throws {
             let manager = makeManager(windowID: -786)
             await manager.awaitInitialized()

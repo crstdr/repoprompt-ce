@@ -3420,13 +3420,20 @@ class WorkspaceFilesViewModel: ObservableObject {
         await workspaceFileContextStore.unloadRoots(ids: roots.map(\.id))
     }
 
+    #if DEBUG
+        var testBeforeSupplementalRootDirectoryCreation: ((URL) throws -> Void)?
+    #endif
+
     @MainActor
     func loadSupplementalRoot(
         at url: URL,
         for workspace: WorkspaceModel,
         refreshRootFolderStateAfterLoad: Bool = true
     ) async throws {
-        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: nil)
+        #if DEBUG
+            try testBeforeSupplementalRootDirectoryCreation?(url)
+        #endif
+        try WorkspaceManagerViewModel.ensureSidecarDirectory(url)
         try await loadFolder(
             at: url,
             for: workspace,

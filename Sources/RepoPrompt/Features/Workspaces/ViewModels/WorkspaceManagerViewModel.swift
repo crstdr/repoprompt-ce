@@ -18607,8 +18607,11 @@ class WorkspaceManagerViewModel: ObservableObject {
     }
 
     @discardableResult
-    private nonisolated static func ensureSidecarDirectory(
-        _ directory: URL, createIntermediates: Bool, fileManager: FileManager = .default
+    nonisolated static func ensureSidecarDirectory(
+        _ directory: URL,
+        createIntermediates: Bool = false,
+        attributes: [FileAttributeKey: Any]? = nil,
+        fileManager: FileManager = .default
     ) throws -> Bool {
         var isDirectory: ObjCBool = false
         if fileManager.fileExists(atPath: directory.path, isDirectory: &isDirectory), isDirectory.boolValue {
@@ -18618,10 +18621,10 @@ class WorkspaceManagerViewModel: ObservableObject {
             try fileManager.createDirectory(at: directory.deletingLastPathComponent(), withIntermediateDirectories: true)
         }
         do {
-            try fileManager.createDirectory(at: directory, withIntermediateDirectories: false)
+            try fileManager.createDirectory(at: directory, withIntermediateDirectories: false, attributes: attributes)
             return true
         } catch let error as CocoaError where error.code == .fileWriteFileExists {
-            // A session writer and workspace save may both try to create Chats for the first time.
+            // Another writer may have created the sidecar directory after the first check.
             guard fileManager.fileExists(atPath: directory.path, isDirectory: &isDirectory),
                   isDirectory.boolValue else { throw error }
             return false
