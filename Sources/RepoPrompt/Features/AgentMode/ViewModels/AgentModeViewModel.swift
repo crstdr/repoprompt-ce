@@ -16461,8 +16461,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                         message: "Codex did not send because the tab session changed before provider dispatch."
                     )
                 }
-                // Pending-start Stop already restored the input and withdrew its row.
-                guard composerStart?.isWithdrawn != true else { return }
                 if sendOutcome?.didSend != true {
                     if codexAttemptID != nil {
                         self.removeUnconfirmedOptimisticCodexUserItem(
@@ -16484,6 +16482,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 if let rejectedManualSubmissionMessage,
                    codexAttemptID == nil
                 {
+                    // Only the manual start receipt owns Stop recovery; MCP still settles its ack above/below.
+                    guard composerStart?.isWithdrawn != true else { return }
                     // The dispatch ticket remains held through this synchronous
                     // rollback/restore, so the next queued send cannot observe
                     // partially restored state.

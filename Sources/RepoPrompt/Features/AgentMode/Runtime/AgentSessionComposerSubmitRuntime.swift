@@ -191,13 +191,15 @@ final class AgentSessionComposerSubmitRuntime {
               scope.sessions[session.tabID] === session,
               session.composerStartCancellation === cancellation else { return false }
         if let source = cancellation.source, scope.sessions[source.tabID] === source {
-            guard source.composerStartCancellation === cancellation,
-                  source.activeComposerSubmitAttempt?.id == cancellation.attemptID else { return false }
+            guard source.composerStartCancellation === cancellation, !source.bindingTransitionInProgress,
+                  source.activeComposerSubmitAttempt?.id == cancellation.attemptID,
+                  cancellation.destination == nil || source.bindingTransitionGeneration == cancellation.sourceBindingGeneration
+            else { return false }
             if let identity = cancellation.sourceWriterIdentity {
                 guard let id = source.activeAgentSessionID,
                       case let .unique(writer) = scope.resolveWriter(sessionID: id),
                       writer.session === source, writer.identity == identity, writer.isCurrent else { return false }
-            } else if source.bindingTransitionInProgress { return false }
+            }
         } else {
             // After L2, the admitted destination owns its exact start even if the old compose
             // source closes first. This receipt never authorizes commands on a replacement source.
@@ -223,13 +225,14 @@ final class AgentSessionComposerSubmitRuntime {
     }
 
     fileprivate func withdrawOptimisticInput(_ cancellation: AgentComposerStartCancellation) {
-        guard let scope, let session = cancellation.runTarget,
-              scope.sessions[session.tabID] === session,
-              let itemID = cancellation.optimisticUserItemID,
-              let item = session.items.first(where: { $0.id == itemID }) else { return }
-        let targetBinding = session.currentRestorationBindingToken
-        if !item.attachments.isEmpty || !item.taggedFileAttachments.isEmpty || cancellation.optimisticWorkflow != nil {
-            let source = cancellation.source.flatMap { scope.sessions[$0.tabID] === $0 ? $0 : nil }
+        guard let scope, let session = cancellation.runTarget, !session.bindingTransitionInProgress,
+              isCurrent(cancellation, on: session) else { return }
+        let targetGeneration = session.bindingTransitionGeneration
+        let source = cancellation.source.flatMap { scope.sessions[$0.tabID] === $0 ? $0 : nil }
+        let itemID = cancellation.optimisticUserItemID
+        if let item = session.items.first(where: { $0.id == itemID }),
+           !item.attachments.isEmpty || !item.taggedFileAttachments.isEmpty || (source != nil && cancellation.optimisticWorkflow != nil)
+        {
             // An aliased first send normally returns input to its compose source. If that
             // source closed, keep the files on the exact destination rather than lose them.
             let recipient = source ?? session
@@ -241,7 +244,10 @@ final class AgentSessionComposerSubmitRuntime {
                 message: "Send cancelled. Your draft was restored."
             )
         }
-        guard scope.sessions[session.tabID] === session, session.currentRestorationBindingToken == targetBinding else { return }
+        if isCurrent(cancellation, on: session), session.bindingTransitionGeneration == targetGeneration {
+            restoreDraft(cancellation)
+        }
+        guard let itemID, scope.sessions[session.tabID] === session, session.bindingTransitionGeneration == targetGeneration else { return }
         if let index = session.items.firstIndex(where: { $0.id == itemID }) { _ = session.removeItem(at: index) }
         session.pendingTurnRuntimeAnchors.removeAll { $0.userItemID == itemID }
         session.isDirty = true
@@ -303,6 +309,7 @@ final class AgentComposerStartCancellation {
     private(set) var optimisticUserItemID: UUID?
     private(set) var optimisticWorkflow: AgentWorkflowDefinition?
     let sourceWorkflowGeneration: UInt64
+    let sourceBindingGeneration: UInt64
     private var executorEntered: Bool
     private var executionClaimed = false
     private var releaseRequested = false
@@ -320,6 +327,7 @@ final class AgentComposerStartCancellation {
         sourceObjectIdentity = ObjectIdentifier(source)
         sourceWriterIdentity = attempt.target.expectedWriterIdentity
         sourceWorkflowGeneration = source.userWorkflowSelectionMutationGeneration
+        sourceBindingGeneration = source.bindingTransitionGeneration
         self.source = source
         self.runtime = runtime
         self.allowsPendingStartWithdrawal = allowsPendingStartWithdrawal
@@ -418,7 +426,7 @@ final class AgentComposerStartCancellation {
 
     func canWithdraw(on session: AgentTabSession) -> Bool {
         guard allowsPendingStartWithdrawal, !isWithdrawn, !didLaunch, !isFinalized, let target = runTarget,
-              !target.runState.isActive, target.activeRunOwnership == nil,
+              !target.runState.isActive, target.activeRunOwnership == nil, !target.bindingTransitionInProgress,
               !session.isChangingExecutionLocation, !session.selfCompactState.blocksManagedStop,
               !session.isPreparingInitialWorktree || preparationOwners.contains(ObjectIdentifier(session)),
               runtime?.isCurrent(self, on: session) == true else { return false }
@@ -433,7 +441,6 @@ final class AgentComposerStartCancellation {
         source?.stopState.invalidateScheduledStarts()
         if let destination, destination !== source { destination.stopState.invalidateScheduledStarts() }
         runtime?.withdrawOptimisticInput(self)
-        runtime?.restoreDraft(self)
         runtime?.unpublish(self)
         // A queued executor which never entered has no effects to join. It will fail its first
         // guard if it arrives late. An entered executor must release its own suspended effects.
