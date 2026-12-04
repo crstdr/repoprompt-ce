@@ -33,8 +33,8 @@ struct AgentComposerActions {
     let cancelRun: (_ target: AgentRunCancelTarget) async -> Void
     let cancelBackground: (_ target: OracleBackgroundCancelTarget) async -> Void
     let cancelRouting: (_ tabID: UUID) async -> Void
-    let attachFiles: (_ tabID: UUID, _ urls: [URL]) async -> Void
-    let reportAttachmentFailures: (_ tabID: UUID, _ failures: [AgentAttachmentFailure]) -> Void
+    let prepareFileAttachment: (_ tabID: UUID) -> (([URL]) async -> Void)?
+    var acknowledgeAttachmentNotice: (AgentImageAttachmentNoticeProps) -> Void = { _ in }
     let removePendingAttachment: (_ tabID: UUID, _ attachmentID: UUID) -> Void
     let commitTaggedFile: (_ tabID: UUID, _ suggestion: MentionSuggestion, _ displayName: String) -> Void
     let removeTaggedFile: (_ tabID: UUID, _ attachmentID: UUID) -> Void
@@ -416,6 +416,7 @@ struct AgentComposerView: View, Equatable {
     @State private var showClaudeToolsPopover: Bool = false
     @State private var steeringUnsupportedMessage: String? = nil
     @State private var steeringUnsupportedDismissTask: Task<Void, Never>?
+    @State private var presentedAttachmentNotice: (tabID: UUID, revision: UInt64)?
     @State private var modelMenuSnapshotByAgent: [AgentProviderKind: [AgentModelOption]]? = nil
     @State private var modelMenuSnapshotReleaseTask: Task<Void, Never>? = nil
 
@@ -482,8 +483,7 @@ struct AgentComposerView: View, Equatable {
     }
 
     private var canAttachFiles: Bool {
-        // Grok Build advertises no ACP image capability; its provider rejects attachments.
-        !props.isAgentBusy && currentTabID.map(canMutateAttachments) == true && props.selectedAgent != .grokBuild
+        currentTabID.map(canMutateAttachments) == true && AgentModeViewModel.providerSupportsImageAttachments(props.selectedAgent)
     }
 
     private var renderedSubmitTarget: AgentComposerSubmitTarget? {
@@ -705,6 +705,14 @@ struct AgentComposerView: View, Equatable {
             modelMenuSnapshotByAgent = nil
         }
         .onChange(of: currentTabID) { oldTabID, newTabID in
+            if let presentedAttachmentNotice, presentedAttachmentNotice.tabID != newTabID {
+                if presentedAttachmentNotice.revision == submissionLatch.noticeRevision {
+                    steeringUnsupportedDismissTask?.cancel()
+                    steeringUnsupportedDismissTask = nil
+                    steeringUnsupportedMessage = nil
+                }
+                self.presentedAttachmentNotice = nil
+            }
             composerFocusRestoreRequest = nil
             // Switch drafts when tab changes
             if let oldTabID {
@@ -814,9 +822,11 @@ struct AgentComposerView: View, Equatable {
                 showSteeringUnsupportedNotice(event.message)
             }
         }
-        .onChange(of: props.imageAttachmentNotice) { _, notice in
+        .onChange(of: props.imageAttachmentNotice, initial: true) { _, notice in
             guard let notice, notice.tabID == currentTabID else { return }
             showSteeringUnsupportedNotice(notice.message)
+            presentedAttachmentNotice = (notice.tabID, submissionLatch.noticeRevision)
+            actions.acknowledgeAttachmentNotice(notice)
         }
     }
 
@@ -832,6 +842,8 @@ struct AgentComposerView: View, Equatable {
                 Text(message)
                     .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
                     .lineLimit(2)
+                    .hoverTooltip(message)
+                    .accessibilityLabel(message)
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -2093,7 +2105,7 @@ struct AgentComposerView: View, Equatable {
     }
 
     private func pickFiles() {
-        guard canAttachFiles, let tabID = currentTabID else { return }
+        guard canAttachFiles, let tabID = currentTabID, let attach = actions.prepareFileAttachment(tabID) else { return }
         Task { @MainActor in
             let targetWindow = !subject.isCurrent ? NSApp.keyWindow : WindowStatesManager.shared.allWindows.first { $0.windowID == windowID }?.nsWindow
             let urls = await OpenPanelService.shared.pickFiles(
@@ -2101,8 +2113,7 @@ struct AgentComposerView: View, Equatable {
                 message: "Attach one or more files for the next turn.",
                 attachedTo: targetWindow
             )
-            guard canMutateAttachments(tabID: tabID) else { return }
-            await actions.attachFiles(tabID, urls)
+            await attach(urls)
         }
     }
 
@@ -2141,21 +2152,21 @@ struct AgentComposerView: View, Equatable {
         guard attachmentIntake.shouldConsumePasteAsAttachment(from: pasteboard) else {
             return false
         }
+        guard let attach = actions.prepareFileAttachment(tabID) else { return false }
         let prepared = attachmentIntake.preparedAttachments(from: pasteboard)
         guard !prepared.isEmpty else {
             return false
         }
-        attachPreparedAttachments(prepared, tabID: tabID)
+        attachPreparedAttachments(prepared, attach: attach)
         return true
     }
 
-    private func attachPreparedAttachments(_ prepared: [AgentAttachmentIntake.Prepared], tabID: UUID) {
+    private func attachPreparedAttachments(_ prepared: [AgentAttachmentIntake.Prepared], attach: @escaping ([URL]) async -> Void) {
         let urls = prepared.map(\.url)
         let intake = attachmentIntake
         Task { @MainActor in
             defer { intake.cleanupTemporaryFiles(prepared) }
-            guard canMutateAttachments(tabID: tabID) else { return }
-            await actions.attachFiles(tabID, urls)
+            await attach(urls)
         }
     }
 

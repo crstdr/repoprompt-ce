@@ -440,6 +440,34 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         XCTAssertNil(session.agentTask)
     }
 
+    func testCodexRunnerRejectsFilesBeforeReplacingTheNewlyActiveTurnReservation() async throws {
+        let fixture = try makeFixture()
+        let session = fixture.session
+        let command = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: fixture.sessionID))
+        let original = AgentFileAttachment(source: .localFile(path: "/tmp/active-image.png"))
+        let later = AgentFileAttachment(source: .localFile(path: "/tmp/waiting-image.png"))
+        let owner = session.beginRunAttempt(source: "test.codex.earlierProducer")
+        session.runState = .running
+        let reservation = try XCTUnwrap(fixture.viewModel.attachmentRuntime.reserveAttachmentsForTurn([original], session: session))
+        let harness = AgentSessionLinkRunnerHarness(headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() })
+        let runner = CodexIntegratedAgentModeRunner(
+            mcpServerEnabler: { XCTFail("Refusal must happen before provider preparation")
+                return false
+            }, codexCoordinator: fixture.coordinator, hooks: harness.hooks
+        )
+        let result = await runner.startRun(
+            tabID: session.tabID, session: session, origin: command,
+            initialMessageForRun: "look at this too", attachments: [later], fallbackContext: nil
+        )
+        guard case let .preDispatchRejected(message) = result,
+              case let .reserved(heldID, heldFiles) = session.attachmentTurnState
+        else { return XCTFail("The delayed file send must be refused without taking the current reservation") }
+        XCTAssertEqual(message, AgentSessionAttachmentRuntime.activeSendRefusalMessage)
+        XCTAssertEqual(heldID, reservation)
+        XCTAssertEqual(heldFiles, [original])
+        XCTAssertEqual(session.activeRunOwnership, owner)
+    }
+
     func testCodexEarlyWaitsCannotPublishThroughAReplacementWriterOrAttempt() async throws {
         for boundary in ["observer", "drain"] {
             for drift in ["none", "reacquire", "retire", "successor", "cancelReacquired", "stop"] {
@@ -790,10 +818,6 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
 
             let existing = AgentChatItem.user("confirmed", sequenceIndex: fixture.session.nextSequenceIndex)
             fixture.session.appendItem(existing)
-            let image = AgentFileAttachment(
-                source: .localFile(path: "/tmp/superseded-catalog-image.png"),
-                title: "superseded-catalog-image.png"
-            )
             let taggedFile = AgentTaggedFileAttachment(
                 relativePath: "Sources/Feature/Superseded.swift",
                 displayName: "Superseded.swift"
@@ -805,7 +829,6 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
             )
             let expanded = await fixture.viewModel.augmentUserMessageForProviderSend("fixture precondition", taggedFileAttachments: [taggedFile], session: fixture.session)
             XCTAssertTrue(expanded.contains(content), "The route test must really admit the explicitly attached file: \(expanded)")
-            fixture.session.pendingFileAttachments = [image]
             fixture.session.pendingTaggedFileAttachments = [taggedFile]
             fixture.session.selectedWorkflow = workflow
             let rawDraft = "  restore exact superseded input  "
@@ -841,7 +864,6 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
             }
             XCTAssertEqual(fixture.session.items.filter { $0.kind == .user }.map(\.id), [existing.id])
             XCTAssertEqual(fixture.viewModel.draftRuntime.text(for: fixture.tabID), rawDraft)
-            XCTAssertEqual(fixture.session.pendingFileAttachments, [image])
             XCTAssertEqual(fixture.session.pendingTaggedFileAttachments, [taggedFile])
             XCTAssertEqual(fixture.session.selectedWorkflow, workflow)
             XCTAssertEqual(fixture.viewModel.selectedWorkflow, workflow)

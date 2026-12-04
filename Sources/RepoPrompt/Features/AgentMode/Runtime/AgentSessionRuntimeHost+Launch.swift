@@ -58,7 +58,8 @@ extension AgentSessionRuntimeHost {
         } catch {
             let message = "The originating session or its canonical launch resources are no longer available."
             outcome?.recordStartFailure(message: message)
-            return .failed(message: message)
+            // Resource capture failed before startup entered; no provider can have consumed the files.
+            return attachments.isEmpty ? .failed(message: message) : .preDispatchRejected(message: message)
         }
     }
 
