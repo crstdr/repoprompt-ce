@@ -160,15 +160,20 @@ final class AgentSessionRunStartRuntime {
                 preparedClaudeEvents.listener.terminalPublished(for: preparedClaudeEvents.subscription)
             }
         }
-        func recordClaudeStartRefusal() {
+        func refuseClaudeStart() -> CodexAgentModeCoordinator.NativeSendOutcome? {
+            if let refusal = activeFileRefusal() { return refusal }
             let message = ClaudeAgentModeCoordinator.inputNotSentMessage
             startOutcome?.recordStartFailure(message: message)
+            // Adoption can own preparation before publishing an active run. File-bearing input
+            // still needs composer recovery when no provider took it.
+            if !attachments.isEmpty { return .preDispatchRejected(message: message) }
             if directStartOptions.localComposerCandidate != nil {
                 session.appendItem(.error(message, sequenceIndex: session.nextSequenceIndex))
                 session.isDirty = true
                 owner.persistence.scheduleSave(for: session)
                 owner.presentation.requestUIRefresh(for: session, urgent: true)
             }
+            return nil
         }
         if session.selectedAgent.usesClaudeNativeRuntime, session.claudeController != nil {
             // Reserve before host preparation suspends. If adoption already won preparation,
@@ -185,9 +190,7 @@ final class AgentSessionRunStartRuntime {
             // The resource authority hop can admit a new provider adoption. Do not reserve
             // events or steer through that operation's preparation ownership.
             guard claudeCoordinator.pendingProviderAdoption(for: session) == nil else {
-                if let refusal = activeFileRefusal() { return refusal }
-                recordClaudeStartRefusal()
-                return nil
+                return refuseClaudeStart()
             }
             if session.runState.isActive {
                 guard let writer, case .success = writer.admitCommand(), let execution = owner.execution,
@@ -198,9 +201,7 @@ final class AgentSessionRunStartRuntime {
                       !directStartOptions.skipsUserAugmentation, !directStartOptions.ignoresPendingHandoff,
                       codexFallbackContext == nil
                 else {
-                    if let refusal = activeFileRefusal() { return refusal }
-                    recordClaudeStartRefusal()
-                    return nil
+                    return refuseClaudeStart()
                 }
                 // Only this handoff gives the files to the existing Claude steering owner.
                 // The fresh-start path below must not claim them while another turn is active.
@@ -221,8 +222,7 @@ final class AgentSessionRunStartRuntime {
                     skipsSlashExpansion: directStartOptions.skipsSlashExpansion,
                     providerTaggedFiles: taggedFileAttachments
                 ) else {
-                    recordClaudeStartRefusal()
-                    return nil
+                    return refuseClaudeStart()
                 }
                 candidateTransferred = true
                 startOutcome?.recordAccepted()
@@ -234,8 +234,7 @@ final class AgentSessionRunStartRuntime {
             if let refusal = activeFileRefusal() { return refusal }
             if session.claudeController != nil {
                 guard let reservation = claudeCoordinator.reserveEventsForHostPreparation(for: session) else {
-                    recordClaudeStartRefusal()
-                    return nil
+                    return refuseClaudeStart()
                 }
                 preparedClaudeEvents = reservation
             }
@@ -426,11 +425,10 @@ final class AgentSessionRunStartRuntime {
         for source in inputSources {
             guard await source.validate(), runInputIsCurrent() else { return nil }
         }
-        guard preparedClaudeEvents?.listener.isCurrent() != false else {
-            recordClaudeStartRefusal()
-            return nil
-        }
         if let refusal = activeFileRefusal() { return refusal }
+        guard preparedClaudeEvents?.listener.isCurrent() != false else {
+            return refuseClaudeStart()
+        }
         AgentSessionProviderInputRuntime.recordTaggedFileFailures(taggedFileFailures, session: session, scope: owner)
         candidateTransferred = true
         claudeEventsTransferred = true
