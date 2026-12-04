@@ -297,7 +297,7 @@ struct MCPOracleToolService {
         }
 
         if let backgroundCaller, let invocationID = invocationContext.metadata.invocationID {
-            return try await startBackgroundOracle(args: chatArgs, tabContext: tabContext, caller: backgroundCaller, invocationID: invocationID)
+            return try await startBackgroundOracle(args: chatArgs, tabContext: tabContext, caller: backgroundCaller, invocationID: invocationID, publicationHandoff: invocationContext.publicationHandoff)
         }
 
         await sendStageProgress(connectionID, askOracleToolName, "starting", "Starting Oracle...")

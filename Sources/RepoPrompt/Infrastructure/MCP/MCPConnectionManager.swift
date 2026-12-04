@@ -15702,6 +15702,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                                 }
                                 defer { toolCardOwnershipLease?.release() }
 
+                                let publicationHandoff = toolName == MCPWindowToolName.askOracle ? MCPToolPublicationHandoff() : nil
                                 let networkInvocationContext = await ToolInvocationContext(
                                     origin: .network,
                                     invocationID: invocationID,
@@ -15721,7 +15722,8 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                                     dispatchAuthorization: nil,
                                     claudeToolUseID: candidateClaudeToolUseID,
                                     codexCallID: candidateCodexCallID,
-                                    codexThreadID: candidateCodexThreadID
+                                    codexThreadID: candidateCodexThreadID,
+                                    publicationHandoff: publicationHandoff
                                 )
                                 compactObservation?.noteTargetStart()
                                 if let runID = observerRunIDForCallbacksFinal {
@@ -16219,7 +16221,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                                                         try await Self.currentExplicitWindowRoutingHintTaskLocal.withValue(explicitWindowRoutingHint) {
                                                             try await executionSupervisor.dispatch(resolvedOperation, invocationContext: dispatchInvocationContext)
                                                         }
-                                                    }, windowScoped: true, release: { releaseResourceAdmissionLeases(outcome: "provider_success") })
+                                                    }, windowScoped: true, publicationHandoff: publicationHandoff, release: { releaseResourceAdmissionLeases(outcome: "provider_success") })
                                                 }
                                             }
                                         } catch is PromptExportPublicationAuthorityLost {

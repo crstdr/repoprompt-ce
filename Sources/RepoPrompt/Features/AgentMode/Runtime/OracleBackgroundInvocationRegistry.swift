@@ -2,6 +2,7 @@ import Combine
 import Foundation
 import os
 import RepoPromptDomainRuntime
+import RepoPromptMCPServer
 
 /// A request can abort only an uncommitted handoff. Session Stop can cancel either side.
 /// Continuations and worker cancellation always run outside the lock.
@@ -127,11 +128,57 @@ final class OracleBackgroundInvocationRegistry {
         }
     }
 
+    struct SingleHandle: Hashable {
+        let chatID: UUID
+        let turnID: UUID
+    }
+
     struct Reference: Equatable {
-        let groupID: OracleGroupID
-        let turnID: OracleTurnID
-        let members: [OracleGroupMember]
+        enum Target: Equatable {
+            case grouped(OracleGroupID, OracleTurnID, [OracleGroupMember])
+            case single(SingleHandle, mode: String)
+        }
+
+        let target: Target
         let provenance: OracleBackgroundExecution
+
+        init(groupID: OracleGroupID, turnID: OracleTurnID, members: [OracleGroupMember], provenance: OracleBackgroundExecution) {
+            target = .grouped(groupID, turnID, members)
+            self.provenance = provenance
+        }
+
+        init(single: SingleHandle, mode: String, provenance: OracleBackgroundExecution) {
+            target = .single(single, mode: mode)
+            self.provenance = provenance
+        }
+
+        var groupID: OracleGroupID? {
+            if case let .grouped(id, _, _) = target { return id }
+            return nil
+        }
+
+        var turnID: OracleTurnID {
+            switch target {
+            case let .grouped(_, id, _): id
+            case let .single(handle, _): OracleTurnID(rawValue: handle.turnID)
+            }
+        }
+
+        var members: [OracleGroupMember] {
+            if case let .grouped(_, _, members) = target { return members }
+            return []
+        }
+    }
+
+    enum SingleOutcome {
+        case completed(String, saved: Bool)
+        case cancelled
+        case failed
+    }
+
+    enum QuerySlot: Hashable {
+        case single
+        case lane(Int)
     }
 
     struct QueryIdentity: Equatable {
@@ -146,6 +193,7 @@ final class OracleBackgroundInvocationRegistry {
         let laneOutcomes: [Int: OracleLaneResultStatus]
         let queries: [Int: QueryIdentity]
         let groupStatus: OracleGroupStatus?
+        let singleOutcome: SingleOutcome?
     }
 
     struct OwnerSnapshot {
@@ -181,6 +229,26 @@ final class OracleBackgroundInvocationRegistry {
             try await handoff.waitForCommit()
         }
 
+        func reserveSingle(_ handle: SingleHandle, mode: String, drainSaves: @escaping @MainActor () async -> Void = {}) throws {
+            guard let registry, let entry = registry.entry(for: self) else { throw RegistryError.invalidExecution }
+            try registry.reserveSingle(self, handle: handle, mode: mode)
+            entry.drainSaves = drainSaves
+        }
+
+        func preparedSingle() async throws {
+            guard let registry, let entry = registry.entry(for: self), let reference = entry.reference,
+                  case .single = reference.target else { throw RegistryError.invalidExecution }
+            registry.offerReceipt(entry, reference: reference)
+            try await handoff.waitForCommit()
+        }
+
+        func recordSingleOutcome(_ outcome: SingleOutcome) {
+            guard let registry, let entry = registry.entry(for: self),
+                  let reference = entry.reference, case .single = reference.target else { return }
+            if case .completed? = entry.singleOutcome { return }
+            entry.singleOutcome = outcome
+        }
+
         /// Called from the existing onQueryCreated hook. The capability must target this exact
         /// session/query, including revalidation inside any suspension-prone provider cleanup.
         func registerQuery(
@@ -190,11 +258,21 @@ final class OracleBackgroundInvocationRegistry {
             cancel: @escaping @MainActor (QueryIdentity) async -> Void
         ) throws {
             guard let registry else { throw RegistryError.invalidExecution }
-            try registry.registerQuery(self, laneIndex: laneIndex, identity: identity, isCurrent: isCurrent, cancel: cancel)
+            try registry.registerQuery(self, slot: .lane(laneIndex), identity: identity, isCurrent: isCurrent, cancel: cancel)
         }
 
-        func retainQueryWork(laneIndex: Int, task: Task<Void, Never>, cancelOnStop: Bool = false) {
-            guard let query = registry?.entry(for: self)?.queries[laneIndex] else { return }
+        func registerSingleQuery(
+            identity: QueryIdentity,
+            isCurrent: @escaping @MainActor (QueryIdentity) -> Bool,
+            cancel: @escaping @MainActor (QueryIdentity) async -> Void
+        ) throws {
+            guard let registry else { throw RegistryError.invalidExecution }
+            try registry.registerQuery(self, slot: .single, identity: identity, isCurrent: isCurrent, cancel: cancel)
+        }
+
+        func retainQueryWork(laneIndex: Int?, task: Task<Void, Never>, cancelOnStop: Bool = false) {
+            let slot = laneIndex.map(QuerySlot.lane) ?? .single
+            guard let query = registry?.entry(for: self)?.queries[slot] else { return }
             query.work.append(task)
             if cancelOnStop {
                 query.producer = task
@@ -208,12 +286,16 @@ final class OracleBackgroundInvocationRegistry {
         }
 
         func cancelQuery(laneIndex: Int) {
-            guard let registry, let query = registry.entry(for: self)?.queries[laneIndex] else { return }
+            guard let registry, let query = registry.entry(for: self)?.queries[.lane(laneIndex)] else { return }
             registry.scheduleCleanup(query)
         }
 
         func joinQueryCleanup(laneIndex: Int) async {
-            guard let query = registry?.entry(for: self)?.queries[laneIndex] else { return }
+            await joinQueryCleanup(slot: .lane(laneIndex))
+        }
+
+        fileprivate func joinQueryCleanup(slot: QuerySlot) async {
+            guard let query = registry?.entry(for: self)?.queries[slot] else { return }
             await query.cleanup?.value
             var index = 0
             while index < query.work.count {
@@ -249,7 +331,7 @@ final class OracleBackgroundInvocationRegistry {
             guard let registry, let entry = registry.entry(for: self), !entry.finishing,
                   entry.reference?.members.indices.contains(laneIndex) == true,
                   entry.outcomes[laneIndex] == nil, sequence > entry.sequences[laneIndex, default: 0],
-                  outcome != .completed || entry.queries[laneIndex] != nil
+                  outcome != .completed || entry.queries[.lane(laneIndex)] != nil
             else { return }
             entry.sequences[laneIndex] = sequence
             entry.outcomes[laneIndex] = outcome
@@ -280,12 +362,14 @@ final class OracleBackgroundInvocationRegistry {
         var reference: Reference?
         var task: Task<Void, Never>?
         var ready: CheckedContinuation<Reference, Error>?
-        var queries: [Int: Query] = [:]
+        var queries: [QuerySlot: Query] = [:]
         var sequences: [Int: UInt64] = [:]
         var outcomes: [Int: OracleLaneResultStatus] = [:]
         var finishing = false
         var published = false
         var groupStatus: OracleGroupStatus?
+        var singleOutcome: SingleOutcome?
+        var drainSaves: (@MainActor () async -> Void)?
         init(job: Job, createdAt: Date) {
             self.job = job
             self.createdAt = createdAt
@@ -299,15 +383,23 @@ final class OracleBackgroundInvocationRegistry {
         var drained = false
         var drain: Task<Void, Never>?
         var generation: UInt64 = 0
-        var historyTruncated = false
         /// Lookup index only; entries remain the authority through the full cleanup drain.
         var liveInvocationIDs: Set<UUID> = []
+    }
+
+    private struct SessionDiscovery {
+        var invocationIDs: Set<UUID> = []
+        var truncated = false
     }
 
     private(set) var isShuttingDown = false
     private var shutdownDrain: Task<Void, Never>?
     private var entries: [UUID: Entry] = [:]
     private var owners: [Owner: OwnerState] = [:]
+    private var discovery: [SessionKey: SessionDiscovery] = [:]
+    private var activeSingles: [UUID: UUID] = [:]
+    private var singleInvocations: [SingleHandle: UUID] = [:]
+    private var singleHandlesByChat: [UUID: Set<SingleHandle>] = [:]
     private let now: () -> Date
 
     init(now: @escaping () -> Date = Date.init) {
@@ -318,15 +410,56 @@ final class OracleBackgroundInvocationRegistry {
         entries.values.contains { $0.job.owner == owner && $0.phase.isLive }
     }
 
+    func singleReservation(chatID: UUID) -> Owner? {
+        activeSingles[chatID].flatMap { entries[$0]?.job.owner }
+    }
+
+    func singleSnapshot(_ handle: SingleHandle, owner: Owner) -> Snapshot? {
+        guard let id = singleInvocations[handle], let entry = entries[id], entry.job.handoff.isCommitted,
+              entry.job.owner.sessionKey == owner.sessionKey,
+              !entry.phase.isLive || entry.job.owner == owner else { return nil }
+        return invocationSnapshots([entry]).first
+    }
+
+    func liveSingle(chatID: UUID, owner: Owner) -> Reference? {
+        guard let id = activeSingles[chatID], let entry = entries[id], entry.job.owner == owner,
+              entry.job.handoff.isCommitted else { return nil }
+        return entry.reference
+    }
+
+    func removeSettledSingles(chatID: UUID) {
+        guard activeSingles[chatID] == nil else { return }
+        for handle in singleHandlesByChat[chatID] ?? [] {
+            if let id = singleInvocations[handle], let entry = entries[id] {
+                discard(entry)
+                changed(entry.job.owner)
+            }
+        }
+    }
+
+    /// UI Stop selects and cancels one reservation in the same actor turn as the click.
+    func cancelSingle(chatID: UUID) -> Bool {
+        guard let id = activeSingles[chatID], let entry = entries[id] else { return false }
+        cancel(entry)
+        return true
+    }
+
+    func drainSingle(chatID: UUID) async {
+        guard let id = activeSingles[chatID], let entry = entries[id] else { return }
+        cancel(entry)
+        await entry.task?.value
+    }
+
     func hasLiveGroup(_ groupID: OracleGroupID) -> Bool {
         entries.values.contains { $0.reference?.groupID == groupID && $0.phase.isLive }
     }
 
     func removeSettledGroup(_ groupID: OracleGroupID) {
         guard !hasLiveGroup(groupID) else { return }
-        let affected = entries.values.filter { $0.reference?.groupID == groupID }.map(\.job.owner)
-        entries = entries.filter { $0.value.reference?.groupID != groupID }
-        affected.forEach { changed($0) }
+        for entry in entries.values.filter({ $0.reference?.groupID == groupID }) {
+            discard(entry)
+            changed(entry.job.owner)
+        }
     }
 
     func removeSettledWorkspace(_ workspaceID: UUID) {
@@ -349,10 +482,11 @@ final class OracleBackgroundInvocationRegistry {
         owner: Owner,
         runID: UUID,
         invocationID: UUID,
-        admissionIsCurrent: @escaping @MainActor () -> Bool,
+        admissionIsCurrent: @escaping @MainActor @Sendable () -> Bool,
+        publicationHandoff: MCPToolPublicationHandoff? = nil,
         operation: @escaping @MainActor @Sendable (Job) async throws -> Void
     ) async throws -> Reference {
-        func mayStart() -> Bool {
+        @MainActor @Sendable func mayStart() -> Bool {
             let deletion = AgentSessionDeletionRegistry.shared
             return !isShuttingDown && admissionIsCurrent()
                 && !deletion.isDeletionInProgress(sessionID: owner.binding.sessionID)
@@ -369,6 +503,7 @@ final class OracleBackgroundInvocationRegistry {
         let job = Job(registry: self, owner: owner, epoch: state.epoch, runID: runID, invocationID: invocationID)
         let entry = Entry(job: job, createdAt: now())
         entries[invocationID] = entry
+        discovery[owner.sessionKey, default: SessionDiscovery()].invocationIDs.insert(invocationID)
         state.liveInvocationIDs.insert(invocationID)
         // No inherited MCP task-local authority or request cancellation lifetime.
         let worker = Task.detached { @MainActor in
@@ -386,12 +521,17 @@ final class OracleBackgroundInvocationRegistry {
         return try await withTaskCancellationHandler {
             do {
                 let reference = try await withCheckedThrowingContinuation { entry.ready = $0 }
-                guard !Task.isCancelled, mayStart(), owners[owner] === state, !state.closed else {
-                    throw CancellationError()
+                let commit: @MainActor @Sendable () throws -> Void = {
+                    guard !Task.isCancelled, mayStart(), self.owners[owner] === state, !state.closed,
+                          job.handoff.commit() else { throw CancellationError() }
+                    entry.phase = .running
+                    self.changed(owner)
                 }
-                guard job.handoff.commit() else { throw CancellationError() }
-                entry.phase = .running
-                changed(owner)
+                if case .single = reference.target, let publicationHandoff {
+                    try publicationHandoff.install(commit: { try await commit() }, abort: { handoff.abortPending() })
+                } else {
+                    try commit()
+                }
                 return reference
             } catch {
                 job.handoff.abortPending()
@@ -443,8 +583,11 @@ final class OracleBackgroundInvocationRegistry {
     func removeIdleDeletedSession(_ sessionID: UUID) {
         guard AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: sessionID),
               isIdleForDeletion(sessionID) else { return }
-        entries = entries.filter { $0.value.job.owner.binding.sessionID != sessionID }
+        for entry in entries.values.filter({ $0.job.owner.binding.sessionID == sessionID }) {
+            discard(entry)
+        }
         owners = owners.filter { $0.key.binding.sessionID != sessionID }
+        discovery = discovery.filter { $0.key.sessionID != sessionID }
     }
 
     func closeAll(workspaceID: UUID? = nil, tabID: UUID? = nil, sessionID: UUID? = nil) -> Task<Void, Never> {
@@ -497,13 +640,19 @@ final class OracleBackgroundInvocationRegistry {
         guard let prior = owners[owner], prior.closed, prior.drained else { throw RegistryError.busy }
         let next = OwnerState()
         next.generation = prior.generation &+ 1
-        next.historyTruncated = prior.historyTruncated
         owners[owner] = next
     }
 
     @discardableResult
     func cancel(owner: Owner, reference: Reference) throws -> Bool {
-        guard let entry = entries.values.first(where: { $0.reference == reference && $0.job.owner.sessionKey == owner.sessionKey }) else { throw RegistryError.notFound }
+        let candidate: Entry? = if case let .single(handle, _) = reference.target {
+            singleInvocations[handle].flatMap { entries[$0] }
+        } else {
+            entries.values.first { $0.reference == reference && $0.job.owner.sessionKey == owner.sessionKey }
+        }
+        guard let entry = candidate, entry.reference == reference, entry.job.owner.sessionKey == owner.sessionKey else {
+            throw RegistryError.notFound
+        }
         guard entry.phase.isLive else { return false }
         guard entry.job.owner == owner else { throw RegistryError.notFound }
         cancel(entry)
@@ -538,7 +687,10 @@ final class OracleBackgroundInvocationRegistry {
             lhs.createdAt == rhs.createdAt ? older(lhs, rhs) : lhs.createdAt > rhs.createdAt
         }.compactMap { entry in
             entry.reference.map {
-                Snapshot(reference: $0, phase: entry.phase, createdAt: entry.createdAt, laneOutcomes: entry.outcomes, queries: entry.queries.mapValues(\.identity), groupStatus: entry.groupStatus)
+                Snapshot(reference: $0, phase: entry.phase, createdAt: entry.createdAt, laneOutcomes: entry.outcomes, queries: Dictionary(uniqueKeysWithValues: entry.queries.compactMap { slot, query in
+                    guard case let .lane(index) = slot else { return nil }
+                    return (index, query.identity)
+                }), groupStatus: entry.groupStatus, singleOutcome: entry.singleOutcome)
             }
         }
     }
@@ -546,13 +698,13 @@ final class OracleBackgroundInvocationRegistry {
     /// Settled discovery follows persisted session identity, like canonical provenance. Live
     /// resources remain fenced to the exact binding incarnation until its drain completes.
     func snapshot(for owner: Owner, includeFinished: Bool = true) -> OwnerSnapshot {
-        let selected = entries.values.filter {
-            $0.job.owner.sessionKey == owner.sessionKey && (!$0.phase.isLive || $0.job.owner == owner)
-                && $0.job.handoff.isCommitted && (includeFinished || $0.phase.isLive)
+        let history = discovery[owner.sessionKey]
+        let selected = (history?.invocationIDs ?? []).compactMap { entries[$0] }.filter {
+            (!$0.phase.isLive || $0.job.owner == owner) && $0.job.handoff.isCommitted && (includeFinished || $0.phase.isLive)
         }
         return OwnerSnapshot(
             epoch: owners[owner]?.epoch, generation: owners[owner]?.generation ?? 0,
-            historyTruncated: owners.contains { $0.key.sessionKey == owner.sessionKey && $0.value.historyTruncated },
+            historyTruncated: history?.truncated == true,
             invocations: invocationSnapshots(selected)
         )
     }
@@ -562,8 +714,11 @@ final class OracleBackgroundInvocationRegistry {
         guard owners[owner]?.drained == true,
               !entries.values.contains(where: { $0.job.owner.sessionKey == owner.sessionKey && $0.phase.isLive })
         else { throw RegistryError.busy }
-        entries = entries.filter { $0.value.job.owner.sessionKey != owner.sessionKey }
+        for entry in entries.values.filter({ $0.job.owner.sessionKey == owner.sessionKey }) {
+            discard(entry)
+        }
         owners = owners.filter { $0.key.sessionKey != owner.sessionKey }
+        discovery.removeValue(forKey: owner.sessionKey)
     }
 
     private func ownerState(_ owner: Owner) -> OwnerState {
@@ -589,23 +744,43 @@ final class OracleBackgroundInvocationRegistry {
               try document.owner == (OracleConversationOwner.appTab(workspaceID: job.owner.workspaceID, tabID: job.owner.binding.tabID))
         else { throw RegistryError.invalidExecution }
         let reference = Reference(groupID: document.group.id, turnID: turn.id, members: document.members, provenance: job.provenance)
+        offerReceipt(entry, reference: reference)
+    }
+
+    private func reserveSingle(_ job: Job, handle: SingleHandle, mode: String) throws {
+        guard let entry = entry(for: job), entry.phase == .preparing, entry.reference == nil,
+              !job.isCancellationRequested else { throw RegistryError.staleOwner }
+        guard activeSingles[handle.chatID] == nil, singleInvocations[handle] == nil else { throw RegistryError.busy }
+        let invocation = job.provenance.invocationID
+        activeSingles[handle.chatID] = invocation
+        singleInvocations[handle] = invocation
+        singleHandlesByChat[handle.chatID, default: []].insert(handle)
+        entry.reference = Reference(single: handle, mode: mode, provenance: job.provenance)
+    }
+
+    private func offerReceipt(_ entry: Entry, reference: Reference) {
         entry.reference = reference
-        entry.phase = job.isCancellationRequested ? .cancelling : .awaitingHandoff
+        entry.phase = entry.job.isCancellationRequested ? .cancelling : .awaitingHandoff
         entry.ready?.resume(returning: reference)
         entry.ready = nil
     }
 
-    private func registerQuery(_ job: Job, laneIndex: Int, identity: QueryIdentity, isCurrent: @escaping @MainActor (QueryIdentity) -> Bool, cancel: @escaping @MainActor (QueryIdentity) async -> Void) throws {
+    private func registerQuery(_ job: Job, slot: QuerySlot, identity: QueryIdentity, isCurrent: @escaping @MainActor (QueryIdentity) -> Bool, cancel: @escaping @MainActor (QueryIdentity) async -> Void) throws {
         guard let entry = entry(for: job), !entry.finishing, job.handoff.isCommitted,
-              let members = entry.reference?.members, members.indices.contains(laneIndex),
-              members[laneIndex].memberID.rawValue == identity.sessionID
-        else { throw RegistryError.invalidExecution }
-        if let query = entry.queries[laneIndex] {
+              let reference = entry.reference else { throw RegistryError.invalidExecution }
+        switch (reference.target, slot) {
+        case let (.grouped(_, _, members), .lane(index)) where members.indices.contains(index) && members[index].memberID.rawValue == identity.sessionID:
+            break
+        case let (.single(handle, _), .single) where handle.chatID == identity.sessionID && handle.turnID == identity.queryID:
+            break
+        default: throw RegistryError.invalidExecution
+        }
+        if let query = entry.queries[slot] {
             guard query.identity == identity else { throw RegistryError.invalidExecution }
             return
         }
         let query = Query(identity: identity, isCurrent: isCurrent, cancel: cancel)
-        entry.queries[laneIndex] = query
+        entry.queries[slot] = query
         if job.isCancellationRequested { scheduleCleanup(query) }
     }
 
@@ -636,29 +811,47 @@ final class OracleBackgroundInvocationRegistry {
                 scheduleCleanup(query)
             }
         }
-        for index in entry.queries.keys.sorted() {
-            await job.joinQueryCleanup(laneIndex: index)
+        for slot in entry.queries.keys {
+            await job.joinQueryCleanup(slot: slot)
         }
+        if job.handoff.isCommitted { await entry.drainSaves?() }
+        entry.drainSaves = nil
         entry.queries.removeAll()
         entry.task = nil
         job.handoff.releaseWorker()
         entry.ready?.resume(throwing: error ?? RegistryError.invalidExecution)
         entry.ready = nil
         owners[job.owner]?.liveInvocationIDs.remove(job.provenance.invocationID)
+        if let reference = entry.reference, case let .single(handle, _) = reference.target {
+            activeSingles.removeValue(forKey: handle.chatID)
+        }
         if job.handoff.isCommitted {
-            entry.phase = entry.published ? .settled : .orphaned
+            entry.phase = entry.published || entry.singleOutcome != nil ? .settled : .orphaned
             changed(job.owner)
         } else {
-            entries.removeValue(forKey: job.provenance.invocationID)
+            discard(entry)
         }
         prune()
         availabilityChanges.send(job.owner)
     }
 
+    private func discard(_ entry: Entry) {
+        if let reference = entry.reference, case let .single(handle, _) = reference.target {
+            singleInvocations.removeValue(forKey: handle)
+            singleHandlesByChat[handle.chatID]?.remove(handle)
+            if singleHandlesByChat[handle.chatID]?.isEmpty == true { singleHandlesByChat.removeValue(forKey: handle.chatID) }
+        }
+        let key = entry.job.owner.sessionKey
+        let id = entry.job.provenance.invocationID
+        entries.removeValue(forKey: id)
+        discovery[key]?.invocationIDs.remove(id)
+        if let history = discovery[key], history.invocationIDs.isEmpty, !history.truncated { discovery.removeValue(forKey: key) }
+    }
+
     private func older(_ lhs: Entry, _ rhs: Entry) -> Bool {
         if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
-        let left = lhs.reference.map { $0.groupID.rawValue.uuidString + $0.turnID.rawValue.uuidString } ?? lhs.job.provenance.invocationID.uuidString
-        let right = rhs.reference.map { $0.groupID.rawValue.uuidString + $0.turnID.rawValue.uuidString } ?? rhs.job.provenance.invocationID.uuidString
+        let left = lhs.reference.map { ($0.groupID?.rawValue.uuidString ?? "") + $0.turnID.rawValue.uuidString } ?? lhs.job.provenance.invocationID.uuidString
+        let right = rhs.reference.map { ($0.groupID?.rawValue.uuidString ?? "") + $0.turnID.rawValue.uuidString } ?? rhs.job.provenance.invocationID.uuidString
         return left < right
     }
 
@@ -668,8 +861,8 @@ final class OracleBackgroundInvocationRegistry {
         for entry in entries.values.filter({ !$0.phase.isLive }).sorted(by: older).reversed() {
             let key = entry.job.owner.sessionKey
             if retained[key, default: 0] >= Self.inactiveSessionLimit || total >= Self.inactiveProcessLimit {
-                entries.removeValue(forKey: entry.job.provenance.invocationID)
-                owners[entry.job.owner]?.historyTruncated = true
+                discovery[entry.job.owner.sessionKey, default: SessionDiscovery()].truncated = true
+                discard(entry)
                 changed(entry.job.owner)
             } else {
                 retained[key, default: 0] += 1

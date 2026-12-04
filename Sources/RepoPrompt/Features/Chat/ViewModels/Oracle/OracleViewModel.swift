@@ -1082,6 +1082,29 @@ class OracleViewModel: ObservableObject {
 
     private let finalisationHub = MessageFinalisationHub()
     var oracleHistoryDeletingGroups: Set<OracleGroupID> = []
+    var oracleChatDeletionIDs: Set<UUID> = []
+    private var oracleSendPreparations: [UUID: Int] = [:]
+    private var autosaveTailByChat: [UUID: (id: UUID, task: Task<Void, Never>)] = [:]
+
+    func drainStandaloneAutosaves(chatID: UUID) async {
+        while let tail = autosaveTailByChat[chatID] {
+            await tail.task.value
+        }
+    }
+
+    func beginOracleSendPreparation(_ id: UUID) {
+        oracleSendPreparations[id, default: 0] += 1
+    }
+
+    func endOracleSendPreparation(_ id: UUID) {
+        if let count = oracleSendPreparations[id], count > 1 { oracleSendPreparations[id] = count - 1 }
+        else { oracleSendPreparations.removeValue(forKey: id) }
+    }
+
+    func hasOracleSendPreparation(_ id: UUID) -> Bool {
+        oracleSendPreparations[id] != nil
+    }
+
     var oracleHistoryClearingWorkspaces: Set<UUID> = []
 
     func oracleBackgroundHistoryAdmissionIsOpen(workspaceID: UUID?, groupID: OracleGroupID?) -> Bool {
@@ -1819,6 +1842,9 @@ class OracleViewModel: ObservableObject {
     /// 3) If this was the current session, switch to another or create a new one.
     @MainActor
     func deleteSession(_ session: ChatSession) async {
+        guard oracleChatDeletionIDs.insert(session.id).inserted else { return }
+        defer { oracleChatDeletionIDs.remove(session.id) }
+        await OracleBackgroundInvocationRegistry.shared.drainSingle(chatID: session.id)
         let invalidateDeletedSnapshot = captureChatSessionCatalogDeletionFence(for: session.workspaceID, sessionID: session.id)
         do {
             if try await deleteOracleGroupIfNeeded(containing: session) { return }
@@ -1837,7 +1863,7 @@ class OracleViewModel: ObservableObject {
         }
         if invalidateDeletedSnapshot.isCurrent() { clearMCPSessionUIState(for: session.id) }
         // 1) Attempt to delete file from disk (if it exists).
-        if let fileURL = session.fileURL {
+        if let fileURL = sessions.first(where: { $0.id == session.id })?.fileURL ?? session.fileURL {
             do {
                 // Ensure we do it on background or in an actor
                 try await chatData.deleteChatSessionFile(fileURL)
@@ -1846,6 +1872,7 @@ class OracleViewModel: ObservableObject {
             }
         }
 
+        OracleBackgroundInvocationRegistry.shared.removeSettledSingles(chatID: session.id)
         // 2) Remove from in-memory list with animation on the main actor
         #if DEBUG
             await workspaceChatSessionDeletionBeforeCommitForTesting?(session.id)
@@ -2369,7 +2396,9 @@ class OracleViewModel: ObservableObject {
                 $0.effectiveMessageCount == 0 &&
                 $0.composeTabID == resolvedTabID &&
                 $0.agentModeSessionID == agentModeSessionID &&
-                $0.agentModeRunID == agentModeRunID
+                $0.agentModeRunID == agentModeRunID &&
+                OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: $0.id) == nil &&
+                !oracleChatDeletionIDs.contains($0.id)
         }) {
             let existingID = sessions[existingIndex].id
             if setActiveForTab, let resolvedTabID {
@@ -2988,10 +3017,16 @@ class OracleViewModel: ObservableObject {
     ) {
         guard let workspaceID = session.workspaceID else { return }
         let taskID = UUID()
+        let previous = autosaveTailByChat[session.id]?.task
         let task = Task { @MainActor [weak self] in
+            await previous?.value
             await operation()
+            if self?.autosaveTailByChat[session.id]?.id == taskID {
+                self?.autosaveTailByChat.removeValue(forKey: session.id)
+            }
             self?.finishTrackedAutosave(workspaceID: workspaceID, taskID: taskID)
         }
+        autosaveTailByChat[session.id] = (taskID, task)
         autosaveTasksByWorkspaceID[workspaceID, default: [:]][taskID] = task
     }
 
@@ -3230,7 +3265,8 @@ class OracleViewModel: ObservableObject {
     @MainActor
     func editAndResendMessage(messageId: UUID, newContent: String) async {
         guard !newContent.isEmpty else { return }
-        guard let session = currentSession else { return }
+        guard let session = currentSession,
+              OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: session.id) == nil else { return }
         let liveMessages = messageStore[session.id] ?? messages
 
         // Find the message to edit
@@ -3326,7 +3362,8 @@ class OracleViewModel: ObservableObject {
         onQueryCreated: ((UUID) -> Void)? = nil,
         onProgress: ((_ text: String, _ reasoning: String?) -> Void)? = nil,
         backgroundJob: OracleBackgroundInvocationRegistry.Job? = nil,
-        backgroundLaneIndex: Int = 0
+        backgroundLaneIndex: Int? = 0,
+        standaloneTurnID: UUID? = nil
     ) async -> UUID? {
         guard !newUserMessage.isEmpty, contextBuilderScope?.isLive != false else { return nil }
         _ = true
@@ -3341,6 +3378,11 @@ class OracleViewModel: ObservableObject {
             guard let currentSessionID else { return nil }
             targetSessionID = currentSessionID
         }
+
+        guard !oracleChatDeletionIDs.contains(targetSessionID),
+              standaloneTurnID != nil || OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: targetSessionID) == nil else { return nil }
+        if standaloneTurnID == nil { beginOracleSendPreparation(targetSessionID) }
+        defer { if standaloneTurnID == nil { endOracleSendPreparation(targetSessionID) } }
 
         if overrideModel == nil {
             clearMCPSessionUIState(for: targetSessionID)
@@ -3419,6 +3461,7 @@ class OracleViewModel: ObservableObject {
         if !promptViewModel.isModelAvailable(model), contextBuilderScope?.isLive != false {
             // Show error in chat instead of silently falling back
             let errorMessage = AIChatMessage(
+                id: standaloneTurnID ?? UUID(),
                 content: "Error: The model '\(model.displayName)' is not available. Please check that the \(model.providerType.displayName) API key is configured in Settings.",
                 isUser: false,
                 isFinalized: true
@@ -3447,7 +3490,7 @@ class OracleViewModel: ObservableObject {
         }
 
         // Create a placeholder AI response
-        let aiResponseId = UUID()
+        let aiResponseId = standaloneTurnID ?? UUID()
         guard contextBuilderScope?.bind(queryID: aiResponseId) != false else {
             // Refused before any query exists: undo this call's own user turn (no suspension since the
             // append), so the lane chat never keeps an unanswered turn that a continuation would replay.
@@ -3670,7 +3713,8 @@ class OracleViewModel: ObservableObject {
                                 partialBuffer: partialBuffer,
                                 outcome: .providerCompleted,
                                 contextBuilderScope: contextBuilderScope,
-                                backgroundQuery: backgroundQuery
+                                backgroundQuery: backgroundQuery,
+                                standaloneJob: standaloneTurnID == nil ? nil : backgroundJob
                             )
                             if contextBuilderScope == nil {
                                 await self.cleanupOracleProviderConversation(cleanupHandle, model: model)
@@ -3717,7 +3761,8 @@ class OracleViewModel: ObservableObject {
                             partialBuffer: partialBuffer,
                             outcome: outcome,
                             contextBuilderScope: contextBuilderScope,
-                            backgroundQuery: backgroundQuery
+                            backgroundQuery: backgroundQuery,
+                            standaloneJob: standaloneTurnID == nil ? nil : backgroundJob
                         )
                         if contextBuilderScope == nil {
                             await self.cleanupOracleProviderConversation(cleanupHandle, model: model)
@@ -3851,7 +3896,8 @@ class OracleViewModel: ObservableObject {
         partialBuffer: String,
         outcome: OracleMessageFinalizationOutcome,
         contextBuilderScope: ContextBuilderOracleLaneScope? = nil,
-        backgroundQuery: OracleBackgroundInvocationRegistry.QueryIdentity? = nil
+        backgroundQuery: OracleBackgroundInvocationRegistry.QueryIdentity? = nil,
+        standaloneJob: OracleBackgroundInvocationRegistry.Job? = nil
     ) async {
         guard canCommitContextBuilderLane(contextBuilderScope, backgroundQuery: backgroundQuery) else { return }
         // Single-flight finalisation: provider stop, watchdogs, and cancellation can
@@ -3933,11 +3979,21 @@ class OracleViewModel: ObservableObject {
             || finalizedResponse?.completionTokens != storedResponse?.completionTokens
             || finalizedResponse?.cost != storedResponse?.cost
         let shouldForceAutosave = activeRetryTask != nil || usageChanged
-        autosaveChatHistory(for: sessionID, force: shouldForceAutosave)
+        let acceptedOutcome: OracleMessageFinalizationOutcome = if standaloneJob?.isCancellationRequested == true { .cancelled } else { outcome }
+        if let standaloneJob, case .providerCompleted = acceptedOutcome,
+           let text = finalizedResponse?.content, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            let saved = await withCheckedContinuation { continuation in
+                autosaveChatHistory(for: sessionID, force: true) { continuation.resume(returning: $0) }
+            }
+            standaloneJob.recordSingleOutcome(.completed(text, saved: saved))
+        } else {
+            autosaveChatHistory(for: sessionID, force: shouldForceAutosave)
+        }
 
         // 5️⃣ Notify observers and any waiters that this message is finalised
         emitMessageLifecycleActivity(.finalizationCompleted, for: aiResponseId)
-        await concludeFinalisation(aiResponseId, outcome: outcome)
+        await concludeFinalisation(aiResponseId, outcome: acceptedOutcome)
     }
 
     private func concludeFinalisation(
@@ -4121,7 +4177,8 @@ class OracleViewModel: ObservableObject {
 
     @MainActor
     func resendLastMessage() {
-        guard let sessionID = currentSessionID, !isSessionStreaming(sessionID) else { return }
+        guard let sessionID = currentSessionID, !isSessionStreaming(sessionID),
+              OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: sessionID) == nil else { return }
         guard let lastUserMessageIndex = messages.lastIndex(where: { $0.isUser }) else { return }
 
         let lastUserContent = messages[lastUserMessageIndex].content
@@ -4139,6 +4196,7 @@ class OracleViewModel: ObservableObject {
 
     @MainActor
     func clearChat() async {
+        if let id = currentSessionID, OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: id) != nil { return }
         if messages.isEmpty { return }
         if let session = currentSession, session.oracleGroupID != nil {
             await deleteSession(session)
@@ -4158,9 +4216,10 @@ class OracleViewModel: ObservableObject {
     }
 
     func cancelReponseForUI() {
+        guard let sessionID = currentSessionID else { return }
+        if OracleBackgroundInvocationRegistry.shared.cancelSingle(chatID: sessionID) { return }
         Task { [weak self] in
-            guard let self, let sessionID = currentSessionID else { return }
-            await cancelAIResponse(in: sessionID, skipPartialParseAndSave: false)
+            await self?.cancelAIResponse(in: sessionID, skipPartialParseAndSave: false)
         }
     }
 
@@ -4440,7 +4499,8 @@ class OracleViewModel: ObservableObject {
     // MARK: - Rename Session
 
     @MainActor
-    func renameSession(id: UUID, newName: String) {
+    func renameSession(id: UUID, newName: String, reservedSend: Bool = false) {
+        guard reservedSend || OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: id) == nil else { return }
         guard !newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             print("Cannot rename session to an empty name.")
             return
