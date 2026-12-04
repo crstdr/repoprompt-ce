@@ -125,6 +125,81 @@ final class CodexAppServerTransportOwnerTests: XCTestCase {
         XCTAssertEqual(events.withLock { $0.count(where: { $0 == "new.clear" }) }, 1)
     }
 
+    func testDedicatedRetirementFencesSuspendedSpawnAndFutureStartup() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let entered = AsyncStream<Void>.makeStream()
+        let release = AsyncStream<Void>.makeStream()
+        let client = CodexAppServerClient(
+            launchHost: FixtureCodexLaunchHost(root: root, executable: URL(fileURLWithPath: "/usr/bin/false")),
+            processSpawnPreparation: {
+                entered.continuation.yield(())
+                for await _ in release.stream {
+                    break
+                }
+            },
+            singleProcessGeneration: true,
+            expectedAgentPIDRegistrar: .init(register: { _, _, _ in XCTFail("unexpected spawn") }, clear: { _, _, _ in })
+        )
+        let start = Task {
+            try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
+                try await client.startIfNeeded()
+            }
+        }
+        for await _ in entered.stream {
+            break
+        }
+        let retired = await client.retireDedicatedProcess()
+        release.continuation.finish()
+        entered.continuation.finish()
+        XCTAssertTrue(retired, "Retirement fenced physical spawn before it produced a generation")
+        do {
+            try await start.value
+            XCTFail("Suspended start must not launch after retirement")
+        } catch is CancellationError {
+        } catch CodexAppServerClient.ClientError.processNotRunning {}
+        do {
+            try await client.startIfNeeded()
+            XCTFail("Retirement must fence a new start too")
+        } catch is CancellationError {}
+        let generation = await client.debugTransportGeneration()
+        XCTAssertEqual(generation, 0)
+    }
+
+    func testDedicatedRetirementConfirmsObservedExitAfterTransportWasStopped() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executable = root.appendingPathComponent("fixture.py")
+        try """
+        #!/usr/bin/python3
+        import json, sys
+        for line in sys.stdin:
+            msg = json.loads(line)
+            if 'id' in msg:
+                print(json.dumps({'id':msg['id'], 'result':{}}), flush=True)
+        """.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        let client = CodexAppServerClient(
+            launchHost: FixtureCodexLaunchHost(root: root, executable: executable),
+            singleProcessGeneration: true,
+            expectedAgentPIDRegistrar: .init(register: { _, _, _ in }, clear: { _, _, _ in })
+        )
+        try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
+            try await client.startIfNeeded()
+            await client.stop()
+            do {
+                try await client.startIfNeeded()
+                XCTFail("A dedicated client must not replace its process")
+            } catch CodexAppServerClient.ClientError.processNotRunning {}
+        }
+        let retired = await client.retireDedicatedProcess()
+        let generation = await client.debugTransportGeneration()
+        XCTAssertTrue(retired, "The exact exit observation must outlive transport invalidation")
+        XCTAssertEqual(generation, 1)
+    }
+
     func testPhysicalLaunchKeepsCapturedRuntimeAndTwoConfigurationEvaluationPoints() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

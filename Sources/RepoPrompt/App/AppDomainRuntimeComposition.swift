@@ -4,6 +4,7 @@ import RepoPromptShared
     import os
 #endif
 import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
 
 private enum AppDomainRuntimeMetrics {
     static let editFlowSink = DomainRuntimeMetricsSink { metric in
@@ -32,6 +33,7 @@ private enum AppDomainRuntimeMetrics {
 /// Read providers and protected mutations remain app-owned until later milestones.
 final class AppDomainRuntimeComposition: Sendable {
     static let shared = AppDomainRuntimeComposition()
+    @MainActor static let computerUseHelper = ComputerUseHelperCoordinator(settings: .shared)
 
     private static let legacyRuntimeDefaultKeys = [
         "workspace.approvalSettings",

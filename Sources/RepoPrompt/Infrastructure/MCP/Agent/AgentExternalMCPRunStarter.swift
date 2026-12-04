@@ -55,7 +55,8 @@ enum AgentExternalMCPRunStarter {
         oracleReviewSource: AgentRunOracleReviewSource? = nil,
         preserveRoutedInitialEffort: Bool = false,
         dispatchInstruction: DispatchInstruction? = nil,
-        startExpiry: AgentRunStartExpiry? = nil
+        startExpiry: AgentRunStartExpiry? = nil,
+        computerUseAttempt: ComputerUseHelperAttempt? = nil
     ) async throws -> StartOutcome {
         try await startWithBindingDisposition(
             target: target,
@@ -72,7 +73,8 @@ enum AgentExternalMCPRunStarter {
             oracleReviewSource: oracleReviewSource,
             preserveRoutedInitialEffort: preserveRoutedInitialEffort,
             dispatchInstruction: dispatchInstruction,
-            startExpiry: startExpiry
+            startExpiry: startExpiry,
+            computerUseAttempt: computerUseAttempt
         )
     }
 
@@ -127,7 +129,8 @@ enum AgentExternalMCPRunStarter {
         oracleReviewSource: AgentRunOracleReviewSource?,
         preserveRoutedInitialEffort: Bool,
         dispatchInstruction: DispatchInstruction?,
-        startExpiry: AgentRunStartExpiry?
+        startExpiry: AgentRunStartExpiry?,
+        computerUseAttempt: ComputerUseHelperAttempt? = nil
     ) async throws -> StartOutcome {
         let resolvedModel: String?
         let resolvedEffort: String?
@@ -165,7 +168,8 @@ enum AgentExternalMCPRunStarter {
                 originatingConnectionID: metadata.connectionID,
                 taskLabelKind: taskLabelKind,
                 startPending: true,
-                creationHandle: target.creationHandle
+                creationHandle: target.creationHandle,
+                computerUseAttempt: computerUseAttempt
             )
         } catch {
             // Activation owns rollback of its registration. Do not tear down a different
@@ -212,7 +216,8 @@ enum AgentExternalMCPRunStarter {
                 modelRaw: resolvedModel,
                 reasoningEffortRaw: resolvedEffort,
                 requireInactiveRunState: true,
-                creationHandle: target.creationHandle
+                creationHandle: target.creationHandle,
+                computerUseAttempt: computerUseAttempt
             )
             switch bindingDisposition {
             case .preserveCallerBinding:
@@ -239,7 +244,7 @@ enum AgentExternalMCPRunStarter {
             if let startExpiry, startExpiry.expiredBeforeActivation {
                 throw startExpiry.timeoutError
             }
-            guard await agentModeVM.commitConfiguredSessionCreation(target: target) else {
+            guard await agentModeVM.commitConfiguredSessionCreation(target: target, retainProvisionalClaim: computerUseAttempt != nil) else {
                 throw MCPError.internalError("Failed to persist the configured agent session before starting it.")
             }
             try Task.checkCancellation()

@@ -462,6 +462,9 @@ package actor CodexAppServerClient {
     /// to the correct transport instance — prevents a stale task from killing a
     /// newly started process.
     private var transportGeneration: UInt64 = 0
+    // A dedicated attempt keeps its sole reaper even after transport invalidation.
+    private var dedicatedProcessObserver: ChildProcessExitObserver?
+    private var dedicatedProcessRetired = false
     /// Actor-confined authority for startup work. Explicit or emergency shutdown
     /// revokes every invocation that began before the shutdown request.
     private var startupAuthorityEpoch: UInt64 = 0
@@ -485,6 +488,7 @@ package actor CodexAppServerClient {
     package let optOutNotificationMethods: [String]
     private let launchHost: any CodexAppServerLaunchHost
     private let provisionsRepoPromptMCPOnStart: Bool
+    private let singleProcessGeneration: Bool
     private let processExitObserverFactory: @Sendable (pid_t) -> ChildProcessExitObserver
     private let expectedAgentPIDRegistrar: ExpectedAgentPIDRegistrar
     private let faultInjection: FaultInjection
@@ -506,6 +510,7 @@ package actor CodexAppServerClient {
         },
         processSpawnPreparation: @escaping @Sendable () async throws -> Void = {},
         provisionsRepoPromptMCPOnStart: Bool = true,
+        singleProcessGeneration: Bool = false,
         optOutNotificationMethods: [String] = [],
         processExitObserverFactory: @escaping @Sendable (pid_t) -> ChildProcessExitObserver = {
             ChildProcessExitObserver.observe(pid: $0)
@@ -518,6 +523,7 @@ package actor CodexAppServerClient {
         self.processSpawnPreparation = processSpawnPreparation
         self.launchHost = launchHost
         self.provisionsRepoPromptMCPOnStart = provisionsRepoPromptMCPOnStart
+        self.singleProcessGeneration = singleProcessGeneration
         self.optOutNotificationMethods = optOutNotificationMethods
         self.processExitObserverFactory = processExitObserverFactory
         self.expectedAgentPIDRegistrar = expectedAgentPIDRegistrar
@@ -731,6 +737,7 @@ package actor CodexAppServerClient {
 
     package func startIfNeeded(initializationTimeout: TimeInterval?) async throws {
         let authority = startupAuthorityEpoch
+        try ensureStartupAuthority(authority)
         if let termination = transportTerminationTask,
            termination.generation == transportGeneration
         {
@@ -787,6 +794,18 @@ package actor CodexAppServerClient {
             return
         }
         await terminateTransport(flushStdout: true, reason: .explicitStop)
+    }
+
+    /// Permanently closes a dedicated client's launch path before checking its exact app-server exit.
+    /// A bounded stop or an invalidated transport alone is not evidence of exit. This does not
+    /// attest exit of subprocesses launched by Codex in a separate process group.
+    package func retireDedicatedProcess() async -> Bool {
+        guard singleProcessGeneration else { return false }
+        dedicatedProcessRetired = true
+        await stop()
+        guard let observer = dedicatedProcessObserver else { return true }
+        if case .exited? = await observer.wait() { return true }
+        return false
     }
 
     // MARK: - Authoritative transport termination
@@ -1596,7 +1615,7 @@ package actor CodexAppServerClient {
     }
 
     private func ensureStartupAuthority(_ authority: UInt64) throws {
-        guard authority == startupAuthorityEpoch else {
+        guard !dedicatedProcessRetired, authority == startupAuthorityEpoch else {
             throw CancellationError()
         }
     }
@@ -1663,6 +1682,9 @@ package actor CodexAppServerClient {
         try await processSpawnPreparation()
         try Task.checkCancellation()
         try ensureStartupAuthority(startupAuthority)
+        if singleProcessGeneration, dedicatedProcessObserver != nil {
+            throw ClientError.processNotRunning
+        }
         if config.processFeaturePolicy.computerUseEnabled {
             // No suspension between the fresh physical read/overrides and spawn.
             processOverrides += try launchHost.computerUseProcessArguments(runtime: runtime)
@@ -1692,6 +1714,7 @@ package actor CodexAppServerClient {
         transportGeneration &+= 1
         let generation = transportGeneration
         let exitObserver = processExitObserverFactory(spawned.pid)
+        if singleProcessGeneration { dedicatedProcessObserver = exitObserver }
         let capture = CodexProcessStderrCapture(byteLimit: Self.stderrTailLimit)
 
         stdoutFramer = LineFramer(limits: Self.stdoutFrameLimits)

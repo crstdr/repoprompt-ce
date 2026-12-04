@@ -31,6 +31,7 @@ extension AgentSessionInteractionRuntime {
         request: AgentSessionLinkInteractionResponseRequest,
         authorize: @escaping @MainActor @Sendable () async -> Bool
     ) async -> AgentSessionLinkInteractionResponseOutcome {
+        guard session.purpose == nil else { return .invalid(ComputerUseHelperCoordinator.privatePromptMessage) }
         guard let owner = scope, owns(session), endpointIsCurrent(),
               let command = try? owner.admit(session: session) else { return .unavailable }
         defer { withExtendedLifetime(owner) {} }
@@ -38,7 +39,7 @@ extension AgentSessionInteractionRuntime {
         let transition = session.bindingTransitionGeneration
         let isCurrent: @MainActor () -> Bool = { [weak self, weak session] in
             guard let self, let session else { return false }
-            return command.isCurrent && owns(session) && session.persistentSessionBindingIdentity == binding
+            return session.purpose == nil && command.isCurrent && owns(session) && session.persistentSessionBindingIdentity == binding
                 && session.bindingTransitionGeneration == transition && endpointIsCurrent()
         }
         guard let interaction = scope?.mcp.mcpPendingInteraction(for: session) else { return .noPendingInteraction }

@@ -2582,6 +2582,34 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
         XCTAssertEqual(viewModel.sessions[tabID]?.pendingFileAttachments.count, 1)
     }
 
+    func testComputerUseHelperCommandsRefuseStagedFilesWithoutConsumingDraft() {
+        let viewModel = makeViewModel()
+        let tabID = UUID()
+        viewModel.test_setCurrentTabIDOverride(tabID)
+        let session = viewModel.session(for: tabID)
+        session.selectedAgent = .claudeCode
+        XCTAssertTrue(session.canOfferComputerUseHelper)
+        let image = AgentFileAttachment(source: .url("https://example.invalid/draft.png"))
+        let file = AgentTaggedFileAttachment(relativePath: "notes.txt", displayName: "notes.txt")
+
+        for command in ["/computer-use", "/computer-use off"] {
+            for hasImage in [true, false] {
+                let images = hasImage ? [image] : []
+                let taggedFiles = hasImage ? [] : [file]
+                session.pendingFileAttachments = images
+                session.pendingTaggedFileAttachments = taggedFiles
+                XCTAssertEqual(
+                    viewModel.submitUserTurn(text: command, tabID: tabID),
+                    .blocked(message: "/computer-use does not accept attachments or tagged files.")
+                )
+                XCTAssertEqual(session.pendingFileAttachments, images)
+                XCTAssertEqual(session.pendingTaggedFileAttachments, taggedFiles)
+                XCTAssertNil(session.computerUseParentRequestID)
+                XCTAssertTrue(session.items.isEmpty)
+            }
+        }
+    }
+
     func testNoncomposerFollowUpDoesNotConsumeOrTransmitTheHumanDraftFiles() async throws {
         let viewModel = makeViewModel()
         let tabID = UUID()

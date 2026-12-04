@@ -676,6 +676,7 @@ package actor DirectHeadlessMCPService {
             try DirectHeadlessOracleAdapter.validateContextBuilderArguments(arguments)
             return arguments
         case "agent_run":
+            try MCPAgentRunComputerUse.requireHeadlessCompatibility(arguments, operation: arguments["op"]?.stringValue ?? "")
             supportedOperations = ["start", "poll", "wait", "cancel"]
         case "agent_explore":
             supportedOperations = ["start", "poll", "wait", "cancel"]

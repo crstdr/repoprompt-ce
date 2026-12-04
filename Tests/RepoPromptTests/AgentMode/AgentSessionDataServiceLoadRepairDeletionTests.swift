@@ -624,6 +624,79 @@ final class AgentSessionMetadataIndexCoalescingTests: XCTestCase {
         XCTAssertEqual(try fixture.index(in: folder).entries.map(\.id), [second.id])
     }
 
+    func testHelperPurposeSurvivesLegacyPayloadSaveAndIndexRebuild() async throws {
+        let fixture = Fixture()
+        defer { fixture.cleanUp() }
+        let original = fixture.session(name: "Legacy helper")
+        let parentID = UUID()
+        var raw = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(original)) as? [String: Any])
+        raw["purpose"] = "computerUse"
+        raw["parentSessionID"] = parentID.uuidString
+
+        let decoded = try JSONDecoder().decode(AgentSession.self, from: JSONSerialization.data(withJSONObject: raw))
+        let url = try await fixture.service.saveAgentSession(decoded, for: fixture.workspace)
+        let saved = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        XCTAssertEqual(saved["purpose"] as? String, "computerUse")
+        XCTAssertEqual(saved["parentSessionID"] as? String, parentID.uuidString)
+
+        let indexURL = url.deletingLastPathComponent().appendingPathComponent("AgentSessionIndex.json")
+        try FileManager.default.removeItem(at: indexURL)
+        let restarted = AgentSessionDataService()
+        let records = try await restarted.indexedAgentSessionMetadataRecords(for: fixture.workspace)
+        let rebuilt = try XCTUnwrap(records.first)
+        let row = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(rebuilt)) as? [String: Any])
+        XCTAssertEqual(row["purpose"] as? String, "computerUse")
+        XCTAssertEqual(rebuilt.parentSessionID, parentID)
+    }
+
+    func testFirstWorkspaceSaveKeepsPreviouslyPreparedHelperLookupAvailable() async throws {
+        let fixture = Fixture()
+        defer { fixture.cleanUp() }
+        let parent = fixture.session(name: "New parent")
+        let prepared = await fixture.service.prepareRestrictedChildLookup(for: fixture.workspace)
+        XCTAssertTrue(prepared)
+        let beforeSave = await fixture.service.cachedRestrictedChild(of: parent.id, for: fixture.workspace)
+        XCTAssertEqual(beforeSave, .absent)
+        _ = try await fixture.service.saveAgentSession(parent, for: fixture.workspace)
+        let afterSave = await fixture.service.cachedRestrictedChild(of: parent.id, for: fixture.workspace)
+        XCTAssertEqual(afterSave, .absent)
+    }
+
+    func testRestrictedChildIndexRequiresReconciliationAndTracksMembershipDeltas() async throws {
+        let fixture = Fixture()
+        defer { fixture.cleanUp() }
+        let parentID = UUID()
+        var ordinary = fixture.session(name: "Ordinary child")
+        ordinary.parentSessionID = parentID
+        _ = try await fixture.service.saveAgentSession(ordinary, for: fixture.workspace)
+        var helper = fixture.session(name: "Helper")
+        helper.parentSessionID = parentID
+        helper.purpose = AgentSession.computerUsePurpose
+        _ = try await fixture.service.saveAgentSession(helper, for: fixture.workspace)
+
+        let restarted = AgentSessionDataService()
+        let cold = await restarted.cachedRestrictedChild(of: parentID, for: fixture.workspace)
+        XCTAssertEqual(cold, .unavailable)
+        let ready = await restarted.prepareRestrictedChildLookup(for: fixture.workspace)
+        XCTAssertTrue(ready)
+        let reconciled = await restarted.cachedRestrictedChild(of: parentID, for: fixture.workspace)
+        XCTAssertEqual(reconciled, .unique(helper.id))
+
+        var futureHelper = fixture.session(name: "Future purpose")
+        futureHelper.parentSessionID = parentID
+        futureHelper.purpose = "futureRestrictedPurpose"
+        _ = try await restarted.saveAgentSession(futureHelper, for: fixture.workspace)
+        let duplicate = await restarted.cachedRestrictedChild(of: parentID, for: fixture.workspace)
+        XCTAssertEqual(duplicate, .ambiguous)
+
+        try await restarted.deleteAgentSession(id: helper.id, for: fixture.workspace)
+        let remaining = await restarted.cachedRestrictedChild(of: parentID, for: fixture.workspace)
+        XCTAssertEqual(remaining, .unique(futureHelper.id))
+        try await restarted.deleteAgentSession(id: futureHelper.id, for: fixture.workspace)
+        let noHelper = await restarted.cachedRestrictedChild(of: parentID, for: fixture.workspace)
+        XCTAssertEqual(noHelper, .absent)
+    }
+
     func testReconcileRepairsUnflushedUpdatesFromAuthoritativeSessionFiles() async throws {
         let fixture = Fixture()
         defer { fixture.cleanUp() }

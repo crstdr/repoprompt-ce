@@ -188,6 +188,7 @@ actor AgentSessionDataService {
         let contextWindowCapacity: LenientContextWindowCapacity?
         let claudeWakeCompactionSpentConversation: String?
         let parentSessionID: UUID?
+        let purpose: String?
         let createdByOverseerSessionID: UUID?
         let ownedSubagentOf: UUID?
         let organizationalParentID: UUID?
@@ -636,6 +637,7 @@ actor AgentSessionDataService {
     private func invalidateMetadataIndexCache(forFolderKey key: URL) {
         metadataIndexUpdateTasksByFolder.removeValue(forKey: key)?.task.cancel()
         metadataIndexCacheByFolder.removeValue(forKey: key)
+        metadataIndexReconciledThisProcess.remove(key)
     }
 
     private func readMetadataIndexIfAvailable(folder: URL, preferCache: Bool = true) async -> AgentSessionMetadataIndex? {
@@ -746,7 +748,7 @@ actor AgentSessionDataService {
         metadataIndexUpdateTasksByFolder.removeValue(forKey: key)?.task.cancel()
         var normalized = index
         normalized.schemaVersion = AgentSessionMetadataIndex.currentSchemaVersion
-        normalized.entries = normalized.entries.sortedForAgentSessionMetadataIndex()
+        normalized.sortEntriesForPersistence()
         let data = try encoder.encode(normalized)
         let fileURL = metadataIndexFileURL(forAgentSessionsFolder: folder)
         try AppProfileLocations.current.validateMetadataFile(fileURL)
@@ -783,10 +785,7 @@ actor AgentSessionDataService {
             guard acceptMetadataReceipt(receipt, fileURL: fileURL) else { return }
             let existing = index.entries.first { $0.id == record.id && $0.filename == record.filename }
             if existing?.matchesIndexedSessionMetadata(record) == true { return }
-            index.entries.removeAll { existing in
-                existing.id == record.id || existing.filename == record.filename
-            }
-            index.entries.append(record)
+            index.upsert(record)
             index.generatedAt = Date()
             metadataIndexCacheByFolder[key] = index
             if existing != nil, metadataIndexUpdateDelay != nil {
@@ -814,10 +813,7 @@ actor AgentSessionDataService {
         if existing?.matchesIndexedSessionMetadata(record) == true {
             return
         }
-        index.entries.removeAll { existing in
-            existing.id == record.id || existing.filename == record.filename
-        }
-        index.entries.append(record)
+        index.upsert(record)
         index.generatedAt = Date()
         metadataIndexCacheByFolder[canonicalMetadataFolderKey(folder)] = index
         if existing != nil, metadataIndexUpdateDelay != nil {
@@ -861,7 +857,7 @@ actor AgentSessionDataService {
             debugEntriesBefore = originalCount
             debugEntriesAfter = originalCount
         #endif
-        index.entries.removeAll(where: shouldRemove)
+        index.removeEntries(where: shouldRemove)
         #if DEBUG
             debugEntriesAfter = index.entries.count
             debugChanged = index.entries.count != originalCount
@@ -1195,6 +1191,34 @@ actor AgentSessionDataService {
         let header = try await loadAgentSessionStub(from: candidate.fileURL, recoverMissingMetadata: false, persistRecoveredMetadata: false)
         guard header.id == sessionID, header.workspaceID == workspace.id, header.ownedSubagentOf == ownerID else { return nil }
         return header
+    }
+
+    /// Local consent may request the existing maintenance path. Model reads never schedule it.
+    func prepareRestrictedChildLookup(for workspace: WorkspaceModel) async -> Bool {
+        do {
+            guard let folder = try existingAgentSessionsFolder(for: workspace) else { return true }
+            let key = canonicalMetadataFolderKey(folder)
+            scheduleMetadataIndexReconciliationIfNeeded(folder: folder, reason: "computerUseConsent", workspaceID: workspace.id)
+            await metadataIndexReconciliationTasksByFolder[key]?.task.value
+            return metadataIndexReconciledThisProcess.contains(key) && metadataIndexCacheByFolder[key] != nil
+        } catch {
+            return false
+        }
+    }
+
+    /// Check for existing restricted children without rebuilding an index or reading transcripts.
+    func cachedRestrictedChild(of parentID: UUID, for workspace: WorkspaceModel) -> AgentSessionMetadataIndex.RestrictedChildLookup {
+        let folder = resolvedWorkspaceFolderURL(for: workspace).appendingPathComponent("AgentSessions")
+        let key = canonicalMetadataFolderKey(folder)
+        if metadataIndexReconciledThisProcess.contains(key), let index = metadataIndexCacheByFolder[key] {
+            return index.restrictedChild(of: parentID)
+        }
+        do {
+            try AppProfileLocations.current.validateMetadataFile(folder)
+            return try folder.checkResourceIsReachable() ? .unavailable : .absent
+        } catch {
+            return Self.isMissingDirectoryError(error) ? .absent : .unavailable
+        }
     }
 
     func metadataRecordForSessionID(_ id: UUID, for workspace: WorkspaceModel) async throws -> AgentSessionMetadataRecord? {
@@ -1584,6 +1608,7 @@ actor AgentSessionDataService {
                 contextWindowCapacity: header.contextWindowCapacity?.value,
                 claudeWakeCompactionSpentConversation: header.claudeWakeCompactionSpentConversation,
                 parentSessionID: header.parentSessionID,
+                purpose: header.purpose,
                 createdByOverseerSessionID: header.createdByOverseerSessionID,
                 ownedSubagentOf: header.ownedSubagentOf,
                 organizationalParentID: header.organizationalParentID,
@@ -1668,6 +1693,7 @@ actor AgentSessionDataService {
                             lastRunState: session.lastRunState,
                             acpModelParameterSelections: session.acpModelParameterSelections,
                             parentSessionID: session.parentSessionID,
+                            purpose: session.purpose,
                             createdByOverseerSessionID: session.createdByOverseerSessionID,
                             isMCPOriginated: session.isMCPOriginated,
                             worktreeBindingSummaries: session.worktreeBindings.worktreeBindingSummaries,
@@ -2164,6 +2190,9 @@ actor AgentSessionDataService {
 
         if !FileManager.default.fileExists(atPath: agentSessionsFolder.path) {
             try FileManager.default.createDirectory(at: agentSessionsFolder, withIntermediateDirectories: true)
+            let key = canonicalMetadataFolderKey(agentSessionsFolder)
+            metadataIndexCacheByFolder[key] = AgentSessionMetadataIndex()
+            metadataIndexReconciledThisProcess.insert(key)
         }
         return agentSessionsFolder
     }

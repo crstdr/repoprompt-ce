@@ -152,8 +152,8 @@ struct AgentStatusPillsRow: View {
                     }
                 )
                 .disabled(computerUse.isBusy)
-                .hoverTooltip(subject.isCurrent ? "Computer Use \(computerUse.isOn ? "on" : "off") for this chat" : "Open this session in its workspace to change Computer Use", .top)
-                .accessibilityLabel("Computer Use \(computerUse.isOn ? "on" : "off") for this chat")
+                .hoverTooltip(subject.isCurrent ? computerUse.actionLabel : "Open this session in its workspace to change Computer Use", .top)
+                .accessibilityLabel(computerUse.actionLabel)
                 .accessibilityValue(computerUse.isOn ? "On" : "Off")
                 .accessibilityAddTraits(computerUse.isOn ? .isSelected : [])
             }

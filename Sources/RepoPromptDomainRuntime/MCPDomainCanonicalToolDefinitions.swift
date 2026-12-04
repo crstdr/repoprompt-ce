@@ -1562,6 +1562,18 @@ package enum MCPDomainCanonicalToolDefinitions {
         )
     }
 
+    private static func agentRunComputerUseSchema(_ input: Value) -> Value {
+        guard case var .object(schema) = input,
+              case var .object(properties)? = schema["properties"]
+        else { preconditionFailure("Missing canonical agent_run properties") }
+        properties[MCPAgentRunComputerUse.parameter] = .object([
+            "type": .string("boolean"),
+            "description": .string(MCPAgentRunComputerUse.description)
+        ])
+        schema["properties"] = .object(properties)
+        return .object(schema)
+    }
+
     private static func canonicalizeGlobalSemantics(
         _ definition: MCPDomainToolDefinition
     ) -> MCPDomainToolDefinition {
@@ -1598,7 +1610,7 @@ package enum MCPDomainCanonicalToolDefinitions {
                 MCPDomainToolDefinition(
                     name: definition.name,
                     description: description,
-                    inputSchema: definition.inputSchema,
+                    inputSchema: agentRunComputerUseSchema(definition.inputSchema),
                     annotations: definition.annotations,
                     isEnabledByDefault: definition.isEnabledByDefault
                 )

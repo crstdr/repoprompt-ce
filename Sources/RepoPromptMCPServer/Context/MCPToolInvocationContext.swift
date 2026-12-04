@@ -15,6 +15,8 @@ package struct MCPWindowToolDispatchIdentity: Sendable {
     package let serverViewModelIdentity: ObjectIdentifier
     package let catalogRegistrationHandle: MCPDomainToolRegistrationHandle
     package var modelRouteToken: AgentSessionLinkRunCatalogRouteToken?
+    /// A cached route sample for the Computer Use path, never generic dispatch authority.
+    package var computerUseRouteToken: AgentSessionLinkRunCatalogRouteToken?
 
     package init(
         windowID: Int,

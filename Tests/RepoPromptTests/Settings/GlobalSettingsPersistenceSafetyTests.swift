@@ -46,6 +46,43 @@ final class GlobalSettingsPersistenceSafetyTests: XCTestCase {
         XCTAssertTrue(reloaded.codexComputerUseEnabled())
     }
 
+    func testHelperPolicyChangesRevokeGrantsAndNeverRestoreThemOnRollback() throws {
+        let root = try makeTemporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suite = "ComputerUseHelperPolicy.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = GlobalSettingsStore(defaults: defaults, fileStore: GlobalSettingsFileStore(fileURL: root.appendingPathComponent("settings.json")))
+        XCTAssertFalse(settings.computerUseHelperPolicy.enabled)
+        settings.updateAgentModeScalar(commit: false) {
+            $0.computerUseSubagentEnabled = true
+            $0.computerUseModel = "saved-selection"
+        }
+        let owner = ComputerUseHelperCoordinator(settings: settings)
+        let tab = NSObject()
+        let identity = ComputerUseHelperCoordinator.Parent(workspaceID: UUID(), sessionID: UUID(), tab: ObjectIdentifier(tab), writerIncarnation: 1, providerBinding: UUID())
+        let original = owner.issueGrant(for: identity)
+        XCTAssertNotNil(owner.takeNotice(for: original, parent: identity))
+        XCTAssertNil(owner.takeNotice(for: original, parent: identity))
+        let reservation = try XCTUnwrap(owner.reserve(original, parent: identity, requiresDiscard: false))
+        var revoked = 0
+        XCTAssertTrue(owner.registerRevocation(for: reservation) { revoked += 1 })
+        settings.setComputerUseMasterEnabled(false, commit: false)
+        XCTAssertFalse(settings.computerUseHelperPolicy.enabled)
+        XCTAssertEqual(settings.computerUseHelperPolicy.model, "saved-selection")
+        settings.setComputerUseMasterEnabled(true, commit: false)
+        XCTAssertTrue(settings.computerUseHelperPolicy.enabled)
+        XCTAssertEqual(revoked, 1)
+        XCTAssertFalse(owner.allows(original, parent: identity))
+        let fresh = owner.issueGrant(for: identity)
+        settings.updateAgentModeScalar(commit: false) { $0.computerUseModel = "changed-selection" }
+        XCTAssertFalse(owner.allows(fresh, parent: identity))
+        let newest = owner.issueGrant(for: identity)
+        settings.updateAgentModeScalar(commit: false) { $0.computerUseSubagentEnabled = false }
+        XCTAssertFalse(settings.computerUseHelperPolicy.enabled)
+        XCTAssertFalse(owner.allows(newest, parent: identity))
+    }
+
     func testComputerUseMasterVetoOutranksLegacyEnvironmentAndDebugOverrides() {
         let environment = ["RP_CODEX_COMPUTER_USE": "true"]
         XCTAssertTrue(CodexComputerUseWorkflow.isEnabled(persistedValue: false, environment: environment))

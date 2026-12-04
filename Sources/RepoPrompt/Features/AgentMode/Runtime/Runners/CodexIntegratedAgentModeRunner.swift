@@ -26,7 +26,8 @@ final class CodexIntegratedAgentModeRunner {
         fallbackContext: AgentTabSession.CodexFallbackSubmissionContext?,
         autoEffortSelection: AutoEffortTurnSelection? = nil,
         selfCompactDispatchID: AgentSelfCompactionDispatchID? = nil,
-        stopFence: AgentRunStartStopFence? = nil
+        stopFence: AgentRunStartStopFence? = nil,
+        computerUseAttempt: ComputerUseHelperAttempt? = nil
     ) async -> CodexAgentModeCoordinator.NativeSendOutcome {
         guard case .restored = origin.requirement, origin.writer.session === session, origin.isCurrent,
               providerLaunchInput?.isCurrent(for: session) != false,
@@ -80,7 +81,11 @@ final class CodexIntegratedAgentModeRunner {
                 && session.activeRunOwnership == ownership && !Task.isCancelled
                 && (stopFence?.permitsStart(of: session) ?? true)
             var mcpServerReady = false
-            if mayPrepare { mcpServerReady = await mcpServerEnabler() }
+            if let computerUseAttempt {
+                mcpServerReady = computerUseAttempt.permitsExecution(on: session)
+            } else if mayPrepare {
+                mcpServerReady = await mcpServerEnabler()
+            }
             #if DEBUG || EDIT_FLOW_PERF
                 EditFlowPerf.end(EditFlowPerf.Stage.MCPWindowToolCatalog.codexTurnMCPServerEnable, codexTurnMCPServerEnableState)
             #endif
@@ -117,7 +122,8 @@ final class CodexIntegratedAgentModeRunner {
                     terminalizeRejectedSend: createdOwnership,
                     autoEffortSelection: autoEffortSelection,
                     selfCompactDispatchID: selfCompactDispatchID,
-                    providerLaunchInput: providerLaunchInput
+                    providerLaunchInput: providerLaunchInput,
+                    computerUseAttempt: computerUseAttempt
                 )
                 // Explicit cancellation can terminalize the original run before its
                 // suspended send observes CancellationError. Preserve the caller-level

@@ -92,12 +92,57 @@ enum CodexOverrides {
         return overrides
     }
 
+    /// Construct a helper overlay from the effective server inventory, not from preferences
+    /// or an ordinary thread's overrides. Codex recursively merges the underlying config.
+    static func computerUseHelperConfig(
+        companionPath: String,
+        effectiveServerNames: [String]
+    ) -> [String: Any] {
+        var config = appServerConfigMap(
+            toolPolicy: .init(
+                toolOutputTokenLimit: MCPIntegrationHelper.desiredCodexToolOutputTokenLimit,
+                shellToolEnabled: false,
+                webSearchRequestEnabled: false,
+                multiAgentEnabled: false,
+                modelReasoningSummary: nil
+            ),
+            featurePolicy: .resolved(
+                goalsEnabled: false,
+                memoriesEnabled: false,
+                computerUseEnabled: true,
+                capabilities: .computerUse
+            )
+        )
+        config["features.multi_agent_v2.enabled"] = false
+        config["features.code_mode.enabled"] = false
+        config["features.hooks"] = false
+        config["sandbox_mode"] = "read-only"
+        config["approval_policy"] = "on-request"
+        config["approvals_reviewer"] = "user"
+        let entries = effectiveServerNames.map { name in
+            CodexExecServerEntry(
+                rawName: name,
+                normalizedName: name,
+                cliPathComponent: MCPIntegrationHelper.codexCLIPathComponent(forNormalizedServerName: name)
+            )
+        }
+        // Codex splits dotted override paths literally. Nested table keys preserve
+        // server names containing dots, quotes, or other non-bare characters.
+        var servers: [String: [String: Any]] = [:]
+        for (name, _, enabled) in mcpServerOverrideEntries(entries: entries, policy: .disableAll(exceptBroken: [])) {
+            servers[name] = ["enabled": enabled]
+        }
+        servers[MCPIntegrationHelper.computerUseMCPServerName] = ["command": companionPath, "args": ["mcp"], "enabled": true]
+        config["mcp_servers"] = servers
+        return config
+    }
+
     static func cliMCPServerArgs(
         entries: [MCPIntegrationHelper.CodexServerEntry],
         policy: MCPPolicy
     ) -> [String] {
         var args: [String] = []
-        for (cliComponent, enabled) in mcpServerOverrideEntries(entries: entries, policy: policy) {
+        for (_, cliComponent, enabled) in mcpServerOverrideEntries(entries: entries, policy: policy) {
             args.append(contentsOf: ["-c", "mcp_servers.\(cliComponent).enabled=\(enabled)"])
         }
         return args
@@ -108,7 +153,7 @@ enum CodexOverrides {
         policy: MCPPolicy
     ) -> [String: Any] {
         var overrides: [String: Any] = [:]
-        for (cliComponent, enabled) in mcpServerOverrideEntries(entries: entries, policy: policy) {
+        for (_, cliComponent, enabled) in mcpServerOverrideEntries(entries: entries, policy: policy) {
             overrides["mcp_servers.\(cliComponent).enabled"] = enabled
         }
         return overrides
@@ -166,8 +211,8 @@ enum CodexOverrides {
     private static func mcpServerOverrideEntries(
         entries: [MCPIntegrationHelper.CodexServerEntry],
         policy: MCPPolicy
-    ) -> [(String, Bool)] {
-        var overrides: [(String, Bool)] = []
+    ) -> [(name: String, cliComponent: String, enabled: Bool)] {
+        var overrides: [(String, String, Bool)] = []
 
         switch policy {
         case let .disableAll(exceptBroken):
@@ -178,7 +223,7 @@ enum CodexOverrides {
                 if exceptBroken.contains(entry.normalizedName) {
                     continue
                 }
-                overrides.append((entry.cliPathComponent, false))
+                overrides.append((entry.rawName, entry.cliPathComponent, false))
             }
         case let .enableOnlyRepoPrompt(repoPromptName, exceptBroken):
             var didEnableRepoPrompt = false
@@ -187,18 +232,18 @@ enum CodexOverrides {
                     continue
                 }
                 if entry.normalizedName == repoPromptName {
-                    overrides.append((entry.cliPathComponent, true))
+                    overrides.append((entry.rawName, entry.cliPathComponent, true))
                     didEnableRepoPrompt = true
                 } else {
                     if exceptBroken.contains(entry.normalizedName) {
                         continue
                     }
-                    overrides.append((entry.cliPathComponent, false))
+                    overrides.append((entry.rawName, entry.cliPathComponent, false))
                 }
             }
             if !didEnableRepoPrompt {
                 let cliComponent = MCPIntegrationHelper.codexCLIPathComponent(forNormalizedServerName: repoPromptName)
-                overrides.append((cliComponent, true))
+                overrides.append((repoPromptName, cliComponent, true))
             }
         case let .enableSelected(enabledNames, repoPromptName, exceptBroken):
             let normalizedEnabled = Set(enabledNames)
@@ -218,19 +263,19 @@ enum CodexOverrides {
                     if isRepoPrompt {
                         didEnableRepoPrompt = true
                     }
-                    overrides.append((entry.cliPathComponent, true))
+                    overrides.append((entry.rawName, entry.cliPathComponent, true))
                     continue
                 }
 
                 if normalizedBroken.contains(normalizedName) {
                     continue
                 }
-                overrides.append((entry.cliPathComponent, false))
+                overrides.append((entry.rawName, entry.cliPathComponent, false))
             }
 
             if !didEnableRepoPrompt {
                 let cliComponent = MCPIntegrationHelper.codexCLIPathComponent(forNormalizedServerName: repoPromptName)
-                overrides.append((cliComponent, true))
+                overrides.append((repoPromptName, cliComponent, true))
             }
         }
 
