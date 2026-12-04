@@ -1633,13 +1633,20 @@ import XCTest
                 return workingAttemptCount > 1
             }
 
+            var provisionalRecoveryID: UUID?
+            var discardedRecoveryIDs: [UUID] = []
             let admissionTask = Task { @MainActor in
                 defer { admissionCompleted = true }
                 return try await fixture.prompt.createDurableBackgroundAgentSessionTab(
                     name: "Persisted admission awaiting recovery",
                     sessionID: sessionID,
                     expectedWorkspaceID: fixture.workspaceA.id,
-                    lifecycleAuthority: AgentSessionLifecycleAuthority()
+                    lifecycleAuthority: AgentSessionLifecycleAuthority(),
+                    onCreated: { _, recoveryID in
+                        provisionalRecoveryID = recoveryID
+                        return true
+                    },
+                    onDiscarded: { discardedRecoveryIDs.append($0) }
                 )
             }
             await persistenceFence.waitUntilEntered()
@@ -1652,6 +1659,8 @@ import XCTest
                 _ = try? await admissionTask.value
                 return XCTFail("Expected the persistence receipt to capture an admission identity")
             }
+            XCTAssertEqual(provisionalRecoveryID, identity.recoveryID)
+            XCTAssertTrue(discardedRecoveryIDs.isEmpty)
             XCTAssertEqual(workingAttemptCount, 1)
             do {
                 let result = try await admissionTask.value
@@ -1739,6 +1748,7 @@ import XCTest
                 XCTFail("Expected exact-fence recovery to settle, got \(String(describing: recoveryOutcome))")
             }
             XCTAssertEqual(workingAttemptCount, 2)
+            XCTAssertEqual(discardedRecoveryIDs, [identity.recoveryID])
             XCTAssertEqual(
                 WorkspaceAgentAdmissionCoordinator.shared.snapshot().retainedRecoveryCount,
                 coordinatorBaseline.retainedRecoveryCount

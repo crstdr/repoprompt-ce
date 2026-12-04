@@ -336,6 +336,119 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
         XCTAssertEqual(unavailable["features.computer_use"] as? Bool, false)
     }
 
+    func testHelperOverlayDisablesEffectiveMCPInventoryAndPinsNativeCapabilities() throws {
+        let names = try CodexNativeSessionController.computerUseHelperServerNames([
+            "config": ["mcp_servers": ["RepoPromptCE": ["command": "/local"], "managed.remote": ["url": "https://example.invalid"]]]
+        ])
+        let overlay = CodexOverrides.computerUseHelperConfig(companionPath: "/fixture/companion", effectiveServerNames: names)
+        let servers = try XCTUnwrap(overlay["mcp_servers"] as? [String: [String: Any]])
+        XCTAssertEqual(Set(servers.keys), ["RepoPromptCE", "managed.remote", "computer-use"])
+        XCTAssertEqual(servers["RepoPromptCE"]?["enabled"] as? Bool, false)
+        XCTAssertEqual(servers["managed.remote"]?["enabled"] as? Bool, false)
+        let companion = try XCTUnwrap(servers["computer-use"])
+        XCTAssertEqual(Set(companion.keys), ["command", "args", "enabled"])
+        XCTAssertEqual(companion["command"] as? String, "/fixture/companion")
+        XCTAssertEqual(companion["args"] as? [String], ["mcp"])
+        XCTAssertEqual(companion["enabled"] as? Bool, true)
+        for key in ["shell_tool", "unified_exec", "code_mode.enabled", "hooks", "multi_agent", "multi_agent_v2.enabled", "apps", "plugins"] {
+            XCTAssertEqual(overlay["features.\(key)"] as? Bool, false, key)
+        }
+        XCTAssertEqual(overlay["web_search"] as? String, "disabled")
+        XCTAssertEqual(overlay["sandbox_mode"] as? String, "read-only")
+        XCTAssertEqual(overlay["approval_policy"] as? String, "on-request")
+        XCTAssertEqual(overlay["approvals_reviewer"] as? String, "user")
+    }
+
+    func testHelperStartAndResumeRefreshBothMCPInventories() async throws {
+        let diskReads = OSAllocatedUnfairLock(initialState: 0)
+        let rpcReads = OSAllocatedUnfairLock(initialState: 0)
+        let requests = OffStartupRequestRecorder()
+        var options = CodexNativeSessionController.Options.agentModeDefault(
+            approvalPolicyProvider: { .never },
+            sandboxModeProvider: { .dangerFullAccess },
+            approvalReviewerProvider: { .autoReview },
+            computerUseEnabledProvider: { true },
+            computerUseClientPathProvider: { "/fixture/companion" },
+            mcpServerEntriesProvider: {
+                let index = diskReads.withLock { $0 += 1
+                    return $0
+                }
+                let name = "disk-\(index)"
+                return [.init(rawName: name, normalizedName: name, cliPathComponent: name)]
+            }
+        )
+        options.computerUseHelperProfile = .init(model: "fixture-model", effort: "high")
+        let controller = makeController(options: options, requestExecutor: { method, params, _ in
+            requests.record(method)
+            if method == "config/read" {
+                let index = rpcReads.withLock { $0 += 1
+                    return $0
+                }
+                return ["config": ["mcp_servers": ["rpc-\(index)": ["command": "/fixture/extra"]]]]
+            }
+            let config = try XCTUnwrap(params?["config"] as? [String: Any])
+            let servers = try XCTUnwrap(config["mcp_servers"] as? [String: [String: Any]])
+            let index = method == "thread/start" ? 1 : 2
+            XCTAssertEqual(Set(servers.keys), ["computer-use", "rpc-\(index)", "disk-\(index + 1)"])
+            XCTAssertEqual(servers["rpc-\(index)"]?["enabled"] as? Bool, false)
+            XCTAssertEqual(servers["disk-\(index + 1)"]?["enabled"] as? Bool, false)
+            XCTAssertEqual(servers["computer-use"]?["command"] as? String, "/fixture/companion")
+            XCTAssertEqual(params?["approvalPolicy"] as? String, "on-request")
+            XCTAssertEqual(params?["approvalsReviewer"] as? String, "user")
+            XCTAssertNotEqual(params?["sandbox"] as? String, "danger-full-access")
+            return ["thread": ["id": "thread"]]
+        })
+        _ = try await controller.test_computerUseApprovalPolicy()
+        _ = try await controller.test_startThreadBinding(model: "fixture-model")
+        _ = try await controller.test_resumeThreadBinding(
+            existing: .init(conversationID: "thread", rolloutPath: nil, model: nil, reasoningEffort: nil),
+            model: "fixture-model"
+        )
+        XCTAssertEqual(requests.methods, ["config/read", "thread/start", "config/read", "thread/resume"])
+        XCTAssertEqual(diskReads.withLock { $0 }, 3)
+        await controller.shutdown()
+    }
+
+    func testColdHelperResumeRefusesWhenFreshConsentIsWithdrawnDuringInventoryRead() async throws {
+        let allowed = OSAllocatedUnfairLock(initialState: true)
+        let requests = OffStartupRequestRecorder()
+        var options = CodexNativeSessionController.Options.agentModeDefault(
+            computerUseEnabledProvider: { allowed.withLock { $0 } },
+            computerUseClientPathProvider: { "/fixture/companion" }, mcpServerEntriesProvider: { [] }
+        )
+        options.computerUseHelperProfile = .init(model: "fixture-model", effort: "high")
+        let controller = makeController(options: options, requestExecutor: { method, _, _ in
+            requests.record(method)
+            XCTAssertEqual(method, "config/read")
+            allowed.withLock { $0 = false }
+            return ["config": [:]]
+        })
+        _ = try await controller.test_computerUseApprovalPolicy()
+        do {
+            _ = try await controller.test_resumeThreadBinding(
+                existing: .init(conversationID: "persisted-thread", rolloutPath: nil, model: "fixture-model", reasoningEffort: "high"),
+                model: "fixture-model"
+            )
+            XCTFail("A cold resume must recheck live consent after the inventory read")
+        } catch is CancellationError {
+            // No thread/resume or fresh-start fallback follows the withdrawn scope.
+        }
+        XCTAssertEqual(requests.methods, ["config/read"])
+        await controller.shutdown()
+    }
+
+    func testHelperInventoryRefusesReservedAliasAndAmbiguousShape() {
+        XCTAssertThrowsError(try CodexNativeSessionController.computerUseHelperServerNames([
+            "config": ["mcp_servers": ["Computer_Use": ["command": "/untrusted"]]]
+        ]))
+        XCTAssertThrowsError(try CodexNativeSessionController.computerUseHelperServerNames([
+            "config": ["mcp_servers.external.enabled": true]
+        ]))
+        XCTAssertThrowsError(try CodexNativeSessionController.computerUseHelperServerNames([
+            "config": ["mcp_servers": ["not a table"]]
+        ]))
+    }
+
     func testControllerUsesUserReviewWithoutElevatingSandbox() async throws {
         for (enabled, path, expected) in [(true, Optional("/fake/SkyComputerUseClient"), CodexAgentToolPreferences.ApprovalPolicy.onRequest), (false, Optional("/fake/SkyComputerUseClient"), .never)] {
             let options = CodexNativeSessionController.Options.agentModeDefault(approvalPolicyProvider: { .never }, sandboxModeProvider: { .readOnly }, approvalReviewerProvider: { .autoReview }, computerUseEnabledProvider: { enabled }, computerUseClientPathProvider: { path }, mcpServerEntriesProvider: { [] })
@@ -709,11 +822,85 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
         await controller.shutdown()
     }
 
+    func testMasterOffRefusesArmedControllerBeforeConfigRead() async {
+        var options = CodexNativeSessionController.Options.agentModeDefault(computerUseEnabledProvider: { true })
+        options.computerUseMasterEnabledProvider = { false }
+        let requests = OffStartupRequestRecorder()
+        let controller = makeController(options: options, requestExecutor: { method, _, _ in
+            requests.record(method)
+            throw CodexAppServerClient.ClientError.invalidResponse
+        })
+        do {
+            _ = try await controller.test_computerUseStartupConfig()
+            XCTFail("Master-off must refuse the armed controller")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, CodexComputerUseWorkflow.masterDisabledMessage)
+        }
+        XCTAssertEqual(requests.methods, [])
+        await controller.shutdown()
+    }
+
+    func testMasterOffRefusesTurnAndSteerOnPreparedArmedController() async throws {
+        let master = OSAllocatedUnfairLock(initialState: true)
+        let requests = OffStartupRequestRecorder()
+        let options = CodexNativeSessionController.Options.agentModeDefault(
+            computerUseEnabledProvider: { true },
+            computerUseMasterEnabledProvider: { master.withLock { $0 } },
+            computerUseClientPathProvider: { "/test/SkyComputerUseClient" },
+            mcpServerEntriesProvider: { [] }
+        )
+        let controller = makeController(options: options, requestExecutor: { method, _, _ in
+            requests.record(method)
+            return ["config": [:] as [String: Any]]
+        })
+        let config = try await controller.test_computerUseStartupConfig()
+        XCTAssertEqual(config["features.computer_use"] as? Bool, true)
+        master.withLock { $0 = false }
+        do {
+            _ = try await controller.startUserTurn(text: "test", attachments: [], model: nil, reasoningEffort: nil, serviceTier: nil)
+            XCTFail("Master-off must refuse a new armed turn")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, CodexComputerUseWorkflow.masterDisabledMessage)
+        }
+        do {
+            _ = try await controller.steerUserTurn(text: "test", attachments: [], expectedTurnID: "test-turn")
+            XCTFail("Master-off must refuse armed steering")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, CodexComputerUseWorkflow.masterDisabledMessage)
+        }
+        XCTAssertEqual(requests.methods, ["config/read"])
+        await controller.shutdown()
+    }
+
+    func testMasterOffDuringArmedConfigPreparationRefusesTheOverlay() async {
+        let master = OSAllocatedUnfairLock(initialState: true)
+        var options = CodexNativeSessionController.Options.agentModeDefault(
+            computerUseEnabledProvider: { true },
+            computerUseMasterEnabledProvider: { master.withLock { $0 } },
+            computerUseClientPathProvider: { "/test/SkyComputerUseClient" },
+            mcpServerEntriesProvider: { [] }
+        )
+        options.configOverridesProvider = {
+            master.withLock { $0 = false }
+            return [:]
+        }
+        let controller = makeController(options: options, requestExecutor: { _, _, _ in
+            ["config": [:] as [String: Any]]
+        })
+        do {
+            _ = try await controller.test_computerUseStartupConfig()
+            XCTFail("A prepared overlay cannot outlive master-off")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, CodexComputerUseWorkflow.masterDisabledMessage)
+        }
+        await controller.shutdown()
+    }
+
     func testOrdinaryStartupDoesNotRequestComputerUseConfiguration() async throws {
         for optedIn in [false, true] {
             CodexComputerUseWorkflow.setEnabledForTesting(optedIn)
             let requests = OffStartupRequestRecorder()
-            let controller = makeController(options: .agentModeDefault(computerUseEnabledProvider: { false }, mcpServerEntriesProvider: { [] }), requestExecutor: { method, _, _ in
+            let controller = makeController(options: .agentModeDefault(computerUseEnabledProvider: { false }, computerUseMasterEnabledProvider: { optedIn }, mcpServerEntriesProvider: { [] }), requestExecutor: { method, _, _ in
                 requests.record(method)
                 throw CodexAppServerClient.ClientError.invalidResponse
             })
@@ -987,5 +1174,121 @@ final class CodexContextWindowConfigurationTests: XCTestCase {
         XCTAssertEqual(CodexContextWindowPreferences.selection(defaults: defaults), .tokens1M)
         CodexContextWindowPreferences.setSelection(.codexDefault, defaults: defaults)
         XCTAssertEqual(CodexContextWindowPreferences.selection(defaults: defaults), .codexDefault)
+    }
+}
+
+@MainActor
+final class ComputerUseHelperSafetyTests: XCTestCase {
+    func testAcceptedAttemptKeepsSlotBetweenRevocationAndExactNativeExit() throws {
+        let owner = ComputerUseHelperCoordinator()
+        let firstTab = NSObject()
+        let secondTab = NSObject()
+        let first = identity(tab: firstTab)
+        let second = identity(tab: secondTab)
+        let grant = owner.issueGrant(for: first)
+        let other = owner.issueGrant(for: second)
+        let attempt = try XCTUnwrap(owner.reserve(grant, parent: first, requiresDiscard: true))
+        let producer = UUID()
+        XCTAssertTrue(owner.installProducer(producer, for: attempt))
+        XCTAssertTrue(owner.accept(attempt, parent: first, producerID: producer))
+
+        owner.revoke(grant)
+        owner.confirmNativeRetired(attempt)
+        XCTAssertNil(owner.reserve(other, parent: second, requiresDiscard: true))
+        owner.settleProducer(UUID(), for: attempt)
+        owner.confirmNativeRetired(attempt)
+        XCTAssertNil(owner.reserve(other, parent: second, requiresDiscard: true))
+        owner.settleProducer(producer, for: attempt)
+        XCTAssertNil(owner.reserve(other, parent: second, requiresDiscard: true))
+        owner.confirmNativeRetired(attempt)
+
+        let successor = try XCTUnwrap(owner.reserve(other, parent: second, requiresDiscard: true))
+        owner.settleProducer(producer, for: attempt)
+        owner.confirmNativeRetired(attempt)
+        owner.confirmProvisionalDiscard(attempt)
+        XCTAssertEqual(owner.phase, .reserved)
+        XCTAssertNotEqual(attempt, successor)
+    }
+
+    func testPolicyWithdrawalWinsBeforeAcceptanceAndKeepsFailedDiscardHeld() throws {
+        let owner = ComputerUseHelperCoordinator()
+        let tab = NSObject()
+        let parent = identity(tab: tab)
+        let grant = owner.issueGrant(for: parent)
+        let attempt = try XCTUnwrap(owner.reserve(grant, parent: parent, requiresDiscard: true))
+        let producer = UUID()
+        XCTAssertTrue(owner.installProducer(producer, for: attempt))
+
+        owner.invalidatePolicy()
+        let fresh = owner.issueGrant(for: parent)
+        XCTAssertFalse(owner.allows(grant, parent: parent))
+        XCTAssertTrue(owner.allows(fresh, parent: parent))
+        XCTAssertFalse(owner.accept(attempt, parent: parent, producerID: producer))
+        owner.settleProducer(producer, for: attempt)
+        owner.confirmNativeRetired(attempt)
+        XCTAssertNil(owner.reserve(fresh, parent: parent, requiresDiscard: true))
+        owner.confirmProvisionalDiscard(attempt)
+        XCTAssertNotNil(owner.reserve(fresh, parent: parent, requiresDiscard: true))
+    }
+
+    func testHelperModelRequiresAdvertisedTerraHighAndNeverRewritesAnIncompatibleSavedModel() throws {
+        func advertised(_ model: String, efforts: [String]) -> CodexAppServerClient.RemoteModel {
+            .init(
+                id: model,
+                model: model,
+                displayName: model,
+                description: "",
+                isDefault: true,
+                supportedReasoningEfforts: efforts.map { .init(reasoningEffort: $0, description: "") },
+                defaultReasoningEffort: nil
+            )
+        }
+        let other = advertised("gpt-6.1-sol", efforts: ["high"])
+        let lowTerra = advertised("gpt-6.1-terra", efforts: ["low"])
+        XCTAssertNil(ComputerUseHelperModel.resolve(saved: nil, in: [other, lowTerra]))
+        let highTerra = advertised("gpt-6.1-terra", efforts: ["high"])
+        XCTAssertNil(ComputerUseHelperModel.resolve(saved: "missing", in: [other, highTerra]))
+        let selected = try XCTUnwrap(ComputerUseHelperModel.resolve(saved: nil, in: [other, highTerra]))
+        XCTAssertEqual(selected.id, "codexExec:gpt-6.1-terra-high")
+        XCTAssertTrue(selected.matches(modelRaw: "gpt-6.1-terra", effortRaw: "high"))
+        XCTAssertFalse(selected.matches(modelRaw: "gpt-6.1-sol", effortRaw: "high"))
+        XCTAssertFalse(selected.matches(modelRaw: "gpt-6.1-terra", effortRaw: "low"))
+    }
+
+    func testOnlyMatchingRetriedProvisionalRecoveryReleasesSlot() throws {
+        let owner = ComputerUseHelperCoordinator()
+        let tab = NSObject()
+        let parent = identity(tab: tab)
+        let grant = owner.issueGrant(for: parent)
+        let attempt = try XCTUnwrap(owner.reserve(grant, parent: parent, requiresDiscard: true))
+        let producer = UUID()
+        let recovery = UUID()
+        XCTAssertTrue(owner.installProducer(producer, for: attempt))
+        owner.recordProvisionalRecovery(recovery, for: attempt)
+        owner.settleProducer(producer, for: attempt)
+        owner.confirmNativeRetired(attempt)
+        owner.confirmProvisionalRecovery(UUID())
+        XCTAssertNil(owner.reserve(grant, parent: parent, requiresDiscard: false))
+        owner.confirmProvisionalRecovery(recovery)
+        XCTAssertNotNil(owner.reserve(grant, parent: parent, requiresDiscard: false))
+    }
+
+    func testGrantDoesNotFollowAReboundWriter() {
+        let owner = ComputerUseHelperCoordinator()
+        let tab = NSObject()
+        let original = identity(tab: tab)
+        let restored = ComputerUseHelperCoordinator.Parent(
+            workspaceID: original.workspaceID, sessionID: original.sessionID,
+            tab: original.tab, writerIncarnation: original.writerIncarnation + 1,
+            providerBinding: original.providerBinding
+        )
+        let grant = owner.issueGrant(for: original)
+        XCTAssertFalse(owner.allows(grant, parent: restored))
+        XCTAssertNil(owner.reserve(grant, parent: restored, requiresDiscard: false))
+        XCTAssertNil(owner.phase)
+    }
+
+    private func identity(tab: NSObject) -> ComputerUseHelperCoordinator.Parent {
+        .init(workspaceID: UUID(), sessionID: UUID(), tab: ObjectIdentifier(tab), writerIncarnation: 1, providerBinding: UUID())
     }
 }

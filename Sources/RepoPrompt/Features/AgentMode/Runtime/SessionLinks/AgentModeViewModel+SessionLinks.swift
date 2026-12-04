@@ -562,35 +562,7 @@ extension AgentModeViewModel {
         _ enabled: Bool,
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> Bool {
-        guard linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint,
-              let session = sessions[endpoint.tabID],
-              session.hasLoadedPersistedState
-        else {
-            return false
-        }
-        guard session.oversight.autoWakeOnUpdates != enabled else { return true }
-        session.oversight.autoWakeOnUpdates = enabled
-        session.isDirty = true
-        persistenceRuntime.scheduleSave(for: endpoint.tabID)
-        if var entry = ownerValidatedSessionIndex[endpoint.sessionID] {
-            entry.autoWakeOnOversightUpdates = enabled
-            sessionIndexStore.applyLocalUpsert(entry)
-        }
-        // Re-enabling is an explicit recovery action and clears only failure suppression; it invents
-        // no admission basis, so a lane with no genuinely new content stays silent. Disabling never
-        // clears the queue and does not preemptively cancel: the shared selection fence below retracts
-        // routine status/overflow attempts while retaining exact purposeful attention, which is not
-        // governed by routine Auto-wake selection.
-        if enabled {
-            linkExecutionRuntime.agentSessionLinkClearAutoWakeSuppression(for: endpoint)
-        }
-        // Turning the master off may leave granular lanes effective, and turning it on selects every
-        // lane at once. Either way the resulting per-target selection is fenced synchronously here
-        // rather than waiting for the projection this signal schedules.
-        linkExecutionRuntime.agentSessionLinkFenceAutoWakeSelectionChange(for: endpoint)
-        ui.statusPills.update(makeStatusPillsSnapshot())
-        session.monitorObservationSignal.send(())
-        return true
+        agentSessionLinkApplyWakeSettings(for: endpoint, autoWake: enabled) != nil
     }
 
     @discardableResult
@@ -629,34 +601,9 @@ extension AgentModeViewModel {
         seconds: Int,
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> Bool {
-        guard linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint,
-              let session = sessions[endpoint.tabID],
-              session.hasLoadedPersistedState
-        else {
-            return false
-        }
-        let normalizedSeconds = AgentSessionLinkRoutineWakeInterval.normalized(seconds)
-        guard session.oversight.routineWakeIntervalEnabled != enabled
-            || session.oversight.routineWakeIntervalSeconds != normalizedSeconds
-        else {
-            return true
-        }
-        session.oversight.routineWakeIntervalEnabled = enabled
-        session.oversight.routineWakeIntervalSeconds = normalizedSeconds
-        session.isDirty = true
-        persistenceRuntime.scheduleSave(for: endpoint.tabID)
-        if var entry = ownerValidatedSessionIndex[endpoint.sessionID] {
-            entry.routineWakeIntervalEnabled = enabled
-            entry.routineWakeIntervalSeconds = normalizedSeconds
-            sessionIndexStore.applyLocalUpsert(entry)
-        }
-        // Fences an attempt this change just made ineligible and replays exactly one evaluation of
-        // the retained snapshot, which is also where the shared deadline is re-armed.
-        linkExecutionRuntime.agentSessionLinkNoteRoutineWakeIntervalChanged(for: endpoint)
-        // Oversight preferences have no mirrored-field invalidation in a full binding refresh.
-        ui.statusPills.update(makeStatusPillsSnapshot())
-        session.monitorObservationSignal.send(())
-        return true
+        agentSessionLinkApplyWakeSettings(
+            for: endpoint, routine: (enabled, AgentSessionLinkRoutineWakeInterval.normalized(seconds))
+        ) != nil
     }
 
     /// Saves periodic idle policy without changing notification selection or snoozes.
@@ -666,27 +613,86 @@ extension AgentModeViewModel {
         seconds: Int,
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> Bool {
+        agentSessionLinkApplyWakeSettings(
+            for: endpoint, keepAlive: enabled, keepAliveSeconds: AgentSessionLinkPeriodicWakeInterval.normalized(seconds)
+        ) != nil
+    }
+
+    /// Shared write for UI controls and a validated self-tool patch. Nil means the writer moved.
+    func agentSessionLinkApplyWakeSettings(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity,
+        autoWake: Bool? = nil, routine: (enabled: Bool, seconds: Int)? = nil,
+        keepAlive: Bool? = nil, keepAliveSeconds: Int? = nil
+    ) -> [String: Value]? {
         guard linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint,
-              let session = sessions[endpoint.tabID],
-              session.hasLoadedPersistedState
-        else { return false }
-        let normalizedSeconds = AgentSessionLinkPeriodicWakeInterval.normalized(seconds)
-        guard session.oversight.periodicIdleWakeEnabled != enabled
-            || session.oversight.periodicIdleWakeIntervalSeconds != normalizedSeconds
-        else { return true }
-        session.oversight.periodicIdleWakeEnabled = enabled
-        session.oversight.periodicIdleWakeIntervalSeconds = normalizedSeconds
+              let session = sessions[endpoint.tabID], session.hasLoadedPersistedState else { return nil }
+        let changed = Self.writeWakeSettings(
+            session, autoWake: autoWake, routine: routine, keepAlive: keepAlive, keepAliveSeconds: keepAliveSeconds
+        )
+        publishWakeSettings(changed, for: endpoint, session: session)
+        return changed
+    }
+
+    /// Assigns only durable fields. No callback or persistence may run under the grant fence.
+    static func writeWakeSettings(
+        _ session: TabSession, autoWake: Bool?, routine: (enabled: Bool, seconds: Int)?,
+        keepAlive: Bool?, keepAliveSeconds: Int?
+    ) -> [String: Value] {
+        var changed: [String: Value] = [:]
+        if let autoWake, session.oversight.autoWakeOnUpdates != autoWake {
+            session.oversight.autoWakeOnUpdates = autoWake
+            changed["auto_wake_on_updates"] = .bool(autoWake)
+        }
+        if let routine, (session.oversight.routineWakeIntervalEnabled, session.oversight.routineWakeIntervalSeconds) != routine {
+            session.oversight.routineWakeIntervalEnabled = routine.enabled
+            session.oversight.routineWakeIntervalSeconds = routine.seconds
+            changed["routine_interval_seconds"] = .int(routine.enabled ? routine.seconds : 0)
+        }
+        if let keepAlive, session.oversight.periodicIdleWakeEnabled != keepAlive {
+            session.oversight.periodicIdleWakeEnabled = keepAlive
+            changed["keep_alive_enabled"] = .bool(keepAlive)
+        }
+        if let keepAliveSeconds, session.oversight.periodicIdleWakeIntervalSeconds != keepAliveSeconds {
+            session.oversight.periodicIdleWakeIntervalSeconds = keepAliveSeconds
+            changed["keep_alive_interval_seconds"] = .int(keepAliveSeconds)
+        }
+        return changed
+    }
+
+    func publishWakeSettings(_ changed: [String: Value], for endpoint: DomainAgentSessionLinkEndpointIdentity, session: TabSession) {
+        guard !changed.isEmpty else { return }
+        let runtime = linkExecutionRuntime
         session.isDirty = true
         persistenceRuntime.scheduleSave(for: endpoint.tabID)
         if var entry = ownerValidatedSessionIndex[endpoint.sessionID] {
-            entry.periodicIdleWakeEnabled = enabled
-            entry.periodicIdleWakeIntervalSeconds = normalizedSeconds
+            if changed["auto_wake_on_updates"] != nil {
+                entry.autoWakeOnOversightUpdates = session.oversight.autoWakeOnUpdates
+            }
+            if changed["routine_interval_seconds"] != nil {
+                entry.routineWakeIntervalEnabled = session.oversight.routineWakeIntervalEnabled
+                entry.routineWakeIntervalSeconds = session.oversight.routineWakeIntervalSeconds
+            }
+            if changed["keep_alive_enabled"] != nil || changed["keep_alive_interval_seconds"] != nil {
+                entry.periodicIdleWakeEnabled = session.oversight.periodicIdleWakeEnabled
+                entry.periodicIdleWakeIntervalSeconds = session.oversight.periodicIdleWakeIntervalSeconds
+            }
             sessionIndexStore.applyLocalUpsert(entry)
         }
-        linkExecutionRuntime.agentSessionLinkReconcilePeriodicWake(for: endpoint)
+        if changed["auto_wake_on_updates"] != nil {
+            // Re-enable clears failure suppression, not the selection/admission fence or queue.
+            if session.oversight.autoWakeOnUpdates {
+                runtime.agentSessionLinkClearAutoWakeSuppression(for: endpoint)
+            }
+            runtime.agentSessionLinkFenceAutoWakeSelectionChange(for: endpoint)
+        }
+        if changed["routine_interval_seconds"] != nil {
+            runtime.agentSessionLinkNoteRoutineWakeIntervalChanged(for: endpoint)
+        }
+        if changed["keep_alive_enabled"] != nil || changed["keep_alive_interval_seconds"] != nil {
+            runtime.agentSessionLinkReconcilePeriodicWake(for: endpoint)
+        }
         ui.statusPills.update(makeStatusPillsSnapshot())
         session.monitorObservationSignal.send(())
-        return true
     }
 
     @discardableResult

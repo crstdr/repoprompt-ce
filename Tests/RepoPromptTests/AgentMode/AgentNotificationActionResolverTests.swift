@@ -158,6 +158,17 @@ final class AgentNotificationActionResolverTests: XCTestCase {
         XCTAssertEqual(target.approvals.count, 1)
     }
 
+    func testRestrictedSessionRejectsPreviouslyAdvertisedApprovalWithoutConsumingIt() throws {
+        let id = installApproval()
+        let reference = try reference()
+        session.purpose = AgentSession.computerUsePurpose
+
+        XCTAssertNil(AgentPendingInteractionDescriptor.make(from: session))
+        XCTAssertEqual(resolve(.approve, reference: reference), .ineligible)
+        XCTAssertEqual(session.pendingApproval?.id, id)
+        XCTAssertTrue(target.approvals.isEmpty)
+    }
+
     func testApproveUnavailableWhenACPHasNoOneTimeOption() throws {
         _ = installApproval(plainApproveAvailable: false)
         let reference = try reference()

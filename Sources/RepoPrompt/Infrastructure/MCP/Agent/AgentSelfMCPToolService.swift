@@ -2,6 +2,7 @@ import Foundation
 import MCP
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
+import RepoPromptSettingsCore
 
 /// One self-only MCP surface. Caller authority comes exclusively from server-owned run routing and
 /// the immutable registration-time run attempt; tool arguments cannot name a target.
@@ -27,7 +28,17 @@ struct AgentSelfMCPToolService {
     let acceptNoop: (WindowState, AgentSelfMCPCallOrigin, Endpoint?, UUID) -> Void
     let readSelf: (WindowState, Endpoint, AgentSelfMCPCallOrigin) -> AgentSelfContextSnapshot?
     let scheduleCompact: (WindowState, Endpoint, AgentSelfMCPCallOrigin, String, String) async -> Admission
+    var resolveWakeRoute: (MCPRequestMetadata, AgentSelfMCPCallOrigin) async -> WakeRoute? = { _, _ in nil }
     var isToolEnabled: () -> Bool = { ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.agentSelf) }
+
+    #if DEBUG
+        var testBeforeWakeMutation: (() async -> Void)?
+    #endif
+
+    struct WakeRoute {
+        let viewModel: AgentModeViewModel
+        let isCurrent: @MainActor () -> Bool
+    }
 
     static let unavailableError = MCPError.invalidParams(
         "self_compact is available only to the calling Agent Mode session with a resolved live binding; no target selector grants access."
@@ -51,6 +62,85 @@ struct AgentSelfMCPToolService {
             acceptNoop(window, origin, window.isClosing ? nil : endpoint, context.invocationID)
         }
         return AgentSelfNoopTool.acknowledgement
+    }
+
+    nonisolated static let invalidWakePatchDetail = "Use at least one supported wake setting and only picker values."
+
+    nonisolated static func parseWakePatch(_ args: [String: Value]) -> (Bool?, Int?, Bool?, Int?)? {
+        var autoWake: Bool?, routine: Int?, keepAlive: Bool?, keepAliveSeconds: Int?
+        guard !args.isEmpty else { return nil }
+        for (key, value) in args {
+            switch (key, value) {
+            case let ("auto_wake_on_updates", .bool(enabled)): autoWake = enabled
+            case let ("keep_alive_enabled", .bool(enabled)): keepAlive = enabled
+            case let ("routine_interval_seconds", .int(seconds)) where seconds == 0 || AgentSessionLinkRoutineWakeInterval.optionsSeconds.contains(seconds):
+                routine = seconds
+            case let ("keep_alive_interval_seconds", .int(seconds)) where AgentSessionLinkPeriodicWakeInterval.optionsSeconds.contains(seconds):
+                keepAliveSeconds = seconds
+            default: return nil
+            }
+        }
+        return (autoWake, routine, keepAlive, keepAliveSeconds)
+    }
+
+    func configureWake(
+        args: [String: Value], settings: GlobalSettingsStore? = nil,
+        authority: DomainAgentSessionLinkAuthority = AgentSessionLinkRuntimeBridge.sharedLinkAuthority
+    ) async throws -> Value {
+        let denied: Value = .object([
+            "result": .string("not_allowed"), "detail": .string("Wake settings are not available to this caller.")
+        ])
+        let settings = settings ?? GlobalSettingsStore.shared
+        guard settings.allowsSelfWakeConfiguration(), let origin = captureCallOrigin() else { return denied }
+        guard let (autoWake, routine, keepAlive, keepAliveSeconds) = Self.parseWakePatch(args) else {
+            throw MCPError.invalidParams(Self.invalidWakePatchDetail)
+        }
+        let endpoint = origin.endpoint
+        guard endpoint.hasResolvedPersistentBinding else { return denied }
+        let bridge = AgentSessionLinkRuntimeBridge.shared
+        let changesAutoWake = autoWake != nil || routine != nil
+        let outbound = changesAutoWake
+            ? await authority.outboundGrantCommit(observerEndpoint: endpoint) : nil
+        let metadata = await captureRequestMetadata()
+        guard let route = await resolveWakeRoute(metadata, origin) else { return denied }
+        #if DEBUG
+            if let testBeforeWakeMutation { await testBeforeWakeMutation() }
+        #endif
+        let vm = route.viewModel
+        let runtime = vm.linkExecutionRuntime
+        guard !Task.isCancelled, !bridge.isFrozenForShutdown, route.isCurrent(),
+              let session = origin.matchingSession(endpoint: endpoint, lookup: { runtime.sessions[$0] }, observerEndpoint: {
+                  runtime.agentSessionLinkObserverEndpoint(tabID: $0)
+              }), session.parentSessionID == nil, session.runState == .running, !session.terminalCommitInProgress,
+              session.hasLoadedPersistedState,
+              let command = runtime.admit(endpoint: endpoint), command.writer.session === session, command.isCurrent,
+              settings.allowsSelfWakeConfiguration(),
+              ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.selfConfigureWake)
+        else { return denied }
+        let routineSelection = routine.map {
+            AgentSessionLinkRoutineWakeInterval.pickerSelection($0, retaining: session.oversight.routineWakeIntervalSeconds)
+        }
+        func mutate() -> [String: Value] {
+            AgentModeViewModel.writeWakeSettings(
+                session, autoWake: autoWake, routine: routineSelection, keepAlive: keepAlive, keepAliveSeconds: keepAliveSeconds
+            )
+        }
+        let changed: [String: Value]
+        if changesAutoWake, bridge.overseerBootstrapState(for: endpoint)?.activation == nil {
+            guard let committed = outbound?.withLiveGrant(mutate) else { return denied }
+            changed = committed
+        } else {
+            changed = mutate()
+        }
+        vm.publishWakeSettings(changed, for: endpoint, session: session)
+        if changed["auto_wake_on_updates"] != nil {
+            await bridge.refreshWakeSettingsProjection(for: endpoint)
+        }
+        var result: [String: Value] = ["result": .string("applied"), "changed": .object(changed)]
+        if !changed.isEmpty {
+            result["persistence"] = .string("requested")
+        }
+        return .object(result)
     }
 
     func execute(args: [String: Value]) async throws -> Value {

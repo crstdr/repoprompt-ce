@@ -2007,6 +2007,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     }
 
     private func computerUseAdmissionMessage(session: AgentTabSession, checkRuntime: Bool = true) -> String? {
+        guard CodexComputerUseWorkflow.masterEnabled else { return CodexComputerUseWorkflow.masterDisabledMessage }
         guard CodexComputerUseWorkflow.isEnabled else { return CodexComputerUseWorkflow.disabledMessage }
         guard session.selectedAgent == .codexExec, session.parentSessionID == nil,
               presentationOwner?.sessions[session.tabID] === session,
@@ -2161,6 +2162,12 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     }
 
     private func computerUseForNextTurn(session: AgentTabSession) async throws -> Bool {
+        if session.purpose != nil {
+            guard !Task.isCancelled, session.computerUseHelperAttempt?.permitsExecution(on: session) == true else {
+                throw CodexAppServerClient.ClientError.executableUnavailable(ComputerUseHelperCoordinator.unavailableMessage)
+            }
+            return true
+        }
         guard let activation = session.pendingCodexComputerUseActivation else { return false }
         // A transient fence waits and re-evaluates; it never disarms. Any other refusal is
         // structural and behaves exactly as before. A superseded attempt leaves the armed
@@ -6254,6 +6261,15 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         await awaitCodexControllerRetirement(for: tabID)
     }
 
+    func detachRetiredComputerUseController(_ controller: CodexNativeSessionController, session: AgentTabSession) async {
+        if session.codexController.map(ObjectIdentifier.init) == ObjectIdentifier(controller) {
+            _ = invalidateCodexControllerForReconnect(
+                session: session, expectedController: controller, source: "computer-use-helper-retirement", preserveRunID: true
+            )
+        }
+        await awaitCodexControllerRetirement(for: session.tabID)
+    }
+
     private func awaitCodexControllerRetirement(for tabID: UUID) async {
         while let retirement = codexControllerRetirementTaskByTabID[tabID] {
             await retirement.task.value
@@ -6633,9 +6649,13 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         semanticRunState: AgentSessionRunState? = nil,
         startupClaimToken: UUID? = nil,
         providerLaunchInput: AgentProviderLaunchInput? = nil,
-        startupRouting: StartupRouting? = nil
+        startupRouting: StartupRouting? = nil,
+        computerUseAttempt: ComputerUseHelperAttempt? = nil
     ) async {
-        guard session.operationAdmissionFailureMessage == nil else { return }
+        let helperAuthorized = computerUseAttempt?.permitsExecution(on: session) == true
+        guard (helperAuthorized ? session.operationAdmissionFailureMessage : session.ordinaryDispatchFailureMessage) == nil else { return }
+        if helperAuthorized, startupRouting != nil || forIdleNativeCompact || deferPublicationUntilRouting { return }
+        let shouldManageCodexTooling = shouldManageCodexTooling && !helperAuthorized
         let managedSessionFence = CodexManagedSessionFence.shared
         let sessionInstallationToken = managedSessionFence.capturePublicationToken()
         guard session.selectedAgent == .codexExec,
@@ -6809,6 +6829,14 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
 
         let computerUseStartupStopFence = AgentRunStartStopFence(session: session)
         func computerUseStartupIsCurrent(_ controller: any CodexSessionControlling) async -> Bool {
+            if let computerUseAttempt {
+                return !Task.isCancelled && computerUseAttempt.permitsExecution(on: session)
+                    && computerUseStartupStopFence.permitsStart(of: session)
+                    && session.runID == runID && session.activeRunAttemptID == runAttemptIDAtEntry
+                    && session.codexController.map(ObjectIdentifier.init) == ObjectIdentifier(controller)
+                    && managedSessionFence.allowsCodexSessionInstallation(sessionInstallationToken)
+                    && providerLaunchInput?.isCurrent(for: session) != false
+            }
             guard providerLaunchInput?.isCurrent(for: session) != false,
                   startupRouting.map({ $0.stopFence.permitsStart(of: session)
                           && session.runID == $0.lease.runID && session.activeRunAttemptID == runAttemptIDAtEntry
@@ -6921,17 +6949,25 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
 
             if session.codexController == nil {
                 let contextWindowSelection = session.codexContextWindowForBinding(current: CodexContextWindowPreferences.selection(defaults: preferenceDefaults))
-                let controller = codexControllerFactory(
-                    runID,
-                    session.tabID,
-                    windowID,
-                    runtimeWorkspacePaths,
-                    controllerPermissionProfile,
-                    currentTaskLabelKind,
-                    wantsComputerUse,
-                    desiredFeatureState.capabilities,
-                    contextWindowSelection
-                )
+                let controller: any CodexSessionControlling
+                if let computerUseAttempt {
+                    guard let sealed = computerUseAttempt.makeNativeController(
+                        session: session, runID: runID, windowID: windowID, workspacePaths: runtimeWorkspacePaths
+                    ) else { return nil }
+                    controller = sealed
+                } else {
+                    controller = codexControllerFactory(
+                        runID,
+                        session.tabID,
+                        windowID,
+                        runtimeWorkspacePaths,
+                        controllerPermissionProfile,
+                        currentTaskLabelKind,
+                        wantsComputerUse,
+                        desiredFeatureState.capabilities,
+                        contextWindowSelection
+                    )
+                }
                 guard managedSessionFence.allowsCodexSessionInstallation(sessionInstallationToken),
                       providerLaunchInput?.isCurrent(for: session) != false
                 else {
@@ -7446,8 +7482,10 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         }
 
         let preferenceGenerationAtStart = session.codexToolPreferencesGeneration
-        let selection = effectiveCodexSelection(for: session)
-        let basePrompt = SystemPromptService.agentModePrompt(
+        let selection = computerUseAttempt.map {
+            (model: Optional($0.model.model), reasoningEffort: Optional($0.model.effort.rawValue), serviceTier: String?.none)
+        } ?? effectiveCodexSelection(for: session)
+        let basePrompt = helperAuthorized ? "" : SystemPromptService.agentModePrompt(
             agentKind: .codexExec,
             taskLabelKind: session.mcpControlContext?.taskLabelKind,
             codeMapsDisabled: GlobalSettingsStore.shared.globalCodeMapsDisabled()
@@ -7472,7 +7510,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                 model: selection.model,
                 reasoningEffort: selection.reasoningEffort,
                 serviceTier: selection.serviceTier,
-                allowMissingRolloutFallback: allowMissingRolloutFallback,
+                allowMissingRolloutFallback: allowMissingRolloutFallback && !helperAuthorized,
                 beforeStart: { await computerUseStartupIsCurrent(startController) }
             )
             guard await computerUseStartupIsCurrent(startController) else { return }
@@ -7519,7 +7557,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                       session.codexController.map(ObjectIdentifier.init) == ObjectIdentifier(startController) else { return }
             }
             var effectiveError: Error = error
-            if session.runState.isActive,
+            if !helperAuthorized, session.runState.isActive,
                let runID = session.runID,
                CodexManagedAuthRecoveryClassifier.isRecoverable(message: error.localizedDescription),
                codexAuthRecoveryAttemptedRunIDs.insert(runID).inserted
@@ -7736,12 +7774,21 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         autoEffortSelection: AutoEffortTurnSelection? = nil,
         selfCompactDispatchID: AgentSelfCompactionDispatchID? = nil,
         providerLaunchInput: AgentProviderLaunchInput? = nil,
+        computerUseAttempt: ComputerUseHelperAttempt? = nil,
         inputResourcesAreCurrent callerResourcesAreCurrent: @escaping @MainActor () -> Bool = { true },
         validateInputResources: (@MainActor () async -> Bool)? = nil,
         inputAttemptChanged: (@MainActor (Bool) -> Void)? = nil
     ) async -> NativeSendOutcome {
+        let helper = computerUseAttempt != nil
+        guard session.purpose == nil ? !helper : computerUseAttempt?.permitsExecution(on: session) == true else {
+            return .preDispatchRejected(message: ComputerUseHelperCoordinator.exactParentMessage)
+        }
+        if helper, session.runState.isActive || !attachments.isEmpty || fallbackContext != nil || selfCompactDispatchID != nil {
+            return .preDispatchRejected(message: ComputerUseHelperCoordinator.busyMessage)
+        }
         let inputResourcesAreCurrent: @MainActor () -> Bool = {
             callerResourcesAreCurrent() && providerLaunchInput?.isCurrent(for: session) != false
+                && (!helper || computerUseAttempt?.permitsExecution(on: session) == true)
         }
         guard inputResourcesAreCurrent() else { return .preDispatchRejected(message: "The input resource generation changed before Codex dispatch.") }
         if let refusal = codexEarlySendRefusal(
@@ -7887,6 +7934,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         cancelCodexIdleShutdown(for: session.tabID)
 
         func turnSelection() -> (model: String?, reasoningEffort: String?, serviceTier: String?, isAuto: Bool) {
+            if let computerUseAttempt { return (computerUseAttempt.model.model, computerUseAttempt.model.effort.rawValue, nil, false) }
             var manual = effectiveCodexSelection(for: session)
             guard !wasRunAlreadyActive,
                   let autoEffortSelection,
@@ -7914,7 +7962,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             reasoningEffort: initialSelection.reasoningEffort,
             serviceTier: initialSelection.serviceTier
         )
-        if !isSelfNote { session.codexPendingAuthRetryTurn = .init(
+        if !isSelfNote, !helper { session.codexPendingAuthRetryTurn = .init(
             text: text,
             attachments: attachments,
             model: selection.model,
@@ -7934,8 +7982,9 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             policyAlreadyInstalled: policyAlreadyInstalled,
             allowMissingRolloutFallback: !isSelfNote,
             deferReconnectForCurrentActiveTurn: wasRunAlreadyActive,
-            skipResumeWhenNoPriorCodexHistory: !isSelfNote && !wasRunAlreadyActive && !hadResumeEligibleCodexHistoryBeforeSend,
-            providerLaunchInput: providerLaunchInput
+            skipResumeWhenNoPriorCodexHistory: !helper && !isSelfNote && !wasRunAlreadyActive && !hadResumeEligibleCodexHistoryBeforeSend,
+            providerLaunchInput: providerLaunchInput,
+            computerUseAttempt: computerUseAttempt
         )
         if Task.isCancelled {
             // The run was cancelled during startup — e.g. while the MCP routing wait was suspended. The
@@ -8010,7 +8059,10 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             return .failed(message: message)
         }
 
-        guard await validateCodexComputerUseScope(session: session, controller: controller, activationID: computerUseActivationID) else {
+        let scopeIsCurrent = if helper { inputResourcesAreCurrent() } else {
+            await validateCodexComputerUseScope(session: session, controller: controller, activationID: computerUseActivationID)
+        }
+        guard scopeIsCurrent else {
             clearCodexPendingAuthRetryTurn(session)
             attachmentRuntime?.finalizeAttachmentsForTurn(for: session, reservationID: attachmentReservationID, disposition: .restoreToPending)
             return .preDispatchRejected(message: CodexComputerUseWorkflow.ineligibleMessage)
@@ -8057,6 +8109,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             }
         }
         if case let .fallback(decision) = dispatchPlan {
+            if helper { return .preDispatchRejected(message: ComputerUseHelperCoordinator.busyMessage) }
             // Native preparation above can suspend. Queue only for the originally admitted writer.
             if let refusal = codexEarlySendRefusal(
                 session: session, writerReceipt: writerReceipt, ownership: ownership,
@@ -8085,7 +8138,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
 
         let promptDispatchID = AgentSessionLinkPromptDispatchID.codexNativeSend(sendRunID)
         let expectedControllerID = ObjectIdentifier(controller)
-        var routeReadiness: AgentSessionLinkExecutionRuntime.ProviderInputRouteReadiness = if isSelfNote {
+        var routeReadiness: AgentSessionLinkExecutionRuntime.ProviderInputRouteReadiness = if isSelfNote || helper {
             .notRequired
         } else {
             await linkExecutionRuntime?.qualifyProviderInputRoute(for: session) ?? .unavailable
@@ -8132,12 +8185,12 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                 await afterReadiness()
             }
         #endif
-        if !isSelfNote, routeReadiness == .notRequired,
+        if !isSelfNote, !helper, routeReadiness == .notRequired,
            linkExecutionRuntime?.agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: routeReadiness) != true
         {
             routeReadiness = await linkExecutionRuntime?.qualifyProviderInputRoute(for: session) ?? .unavailable
         }
-        let inputRouteIsCurrent = isSelfNote || linkExecutionRuntime?.agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: routeReadiness) == true
+        let inputRouteIsCurrent = helper || isSelfNote || linkExecutionRuntime?.agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: routeReadiness) == true
         guard session.runID == sendRunID,
               session.codexController.map(ObjectIdentifier.init) == expectedControllerID,
               inputRouteIsCurrent
@@ -8191,6 +8244,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         defer { session.oracleBackgroundAwareness.release(oracleAwareness) }
         var acquiredAgentSessionLinkPhysicalDispatch = false
         let prepareAgentSessionLinkPhysicalDispatch: () async -> NativeSendOutcome? = {
+            if helper { return inputResourcesAreCurrent() ? nil : .cancelled }
             if isSelfNote {
                 guard let active = session.selfCompactState.active,
                       active.id == selfCompactDispatchID?.requestID,
@@ -8290,6 +8344,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         }
 
         func acquireFinalizedAgentSessionLinkDispatch() -> Bool {
+            if helper { return inputResourcesAreCurrent() }
             guard !isSelfNote else { return true }
             let acquired = linkExecutionRuntime?.agentSessionLinkAcquirePhysicalDispatch(
                 for: session, dispatchID: promptDispatchID
@@ -8314,12 +8369,13 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                 && session.runID == sendRunID && session.activeRunAttemptID == sendRunAttemptIDAtEntry
                 && session.codexController.map(ObjectIdentifier.init) == expectedControllerID
                 && session.pendingCodexComputerUseActivation?.id == computerUseActivationID
-                && (computerUseActivationID != nil || session.codexControllerFeatureState?.computerUseEnabled != true)
+                && (helper || computerUseActivationID != nil || session.codexControllerFeatureState?.computerUseEnabled != true)
                 && (computerUseActivationID == nil || (session.codexControllerFeatureState?.computerUseEnabled == true && computerUseAdmissionMessage(session: session) == nil))
-                && (allowSelfNote || linkExecutionRuntime?.agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: routeReadiness) == true)
+                && (helper || allowSelfNote || linkExecutionRuntime?.agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: routeReadiness) == true)
         }
 
         func computerUsePhysicalDispatchIsCurrent() async -> Bool {
+            if helper { return ownsPhysicalSendAfterProof(allowSelfNote: false) }
             guard inputResourcesAreCurrent() else { return false }
             guard await validateCodexComputerUseScope(session: session, controller: controller, activationID: computerUseActivationID) else { return false }
             guard computerUseActivationID != nil else { return inputResourcesAreCurrent() }
@@ -8336,7 +8392,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             setRunningStatus("Sending message…", source: .transport, session: session, urgent: true)
             switch dispatchPlan {
             case .start:
-                let hookGateDispatchOwnerToken = isSelfNote ? nil : try await gateFirstTurnForProjectHooks(
+                let hookGateDispatchOwnerToken = (isSelfNote || helper) ? nil : try await gateFirstTurnForProjectHooks(
                     session: session,
                     controller: controller
                 )
@@ -10054,7 +10110,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             // Auto-approve RepoPrompt MCP tool approval requests instead of forwarding to the parent agent.
             // Codex expects the literal option label (e.g. "Allow"), not a generic "accept" decision.
             let computerUseArmed = session.codexControllerFeatureState?.computerUseEnabled == true
-            if !computerUseArmed, Self.shouldAutoApproveCodexMCPToolRequest(request) {
+            if session.purpose == nil, !computerUseArmed, Self.shouldAutoApproveCodexMCPToolRequest(request) {
                 let response = Self.buildAutoApprovalResponse(for: request)
                 await session.codexController?.respondToServerRequest(receipt: request.receipt, result: response.jsonObject)
                 return
@@ -10065,7 +10121,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                 approvalPolicy: session.permissionProfile.codexApprovalPolicy,
                 sandboxMode: session.permissionProfile.codexSandboxMode
             )
-            if computerUseArmed,
+            if session.purpose == nil, computerUseArmed,
                let response = request.repoPromptOneShotAutoApprovalResponse
                ?? (autoApproveCompanion ? request.companionOneShotAutoApprovalResponse : nil),
                let controller = session.codexController

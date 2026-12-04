@@ -364,7 +364,9 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
     }
 
     var hasQualifiedSidecarLocation: Bool {
-        if isEphemeral || !requiresRegisteredDocument { return true }
+        if isEphemeral || !requiresRegisteredDocument {
+            return true
+        }
         guard let registeredDocumentURL else { return false }
         return customStoragePath.map {
             $0.standardizedFileURL.path == registeredDocumentURL.deletingLastPathComponent().path

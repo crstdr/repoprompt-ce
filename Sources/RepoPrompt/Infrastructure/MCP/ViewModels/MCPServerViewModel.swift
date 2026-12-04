@@ -1060,6 +1060,20 @@ final class MCPServerViewModel: ObservableObject {
                 await window.agentModeViewModel.linkExecutionRuntime.agentSelfCompactMCPAdmission(
                     endpoint: endpoint, origin: origin, note: note, idempotencyKey: key
                 )
+            },
+            resolveWakeRoute: { metadata, origin in
+                let endpoint = origin.endpoint
+                guard !routeResources.isClosing, let connectionID = metadata.connectionID,
+                      let token = await ServerNetworkManager.shared.authoritativeRunCatalogRouteToken(
+                          runID: origin.runID, windowID: endpoint.windowID, tabID: endpoint.tabID
+                      ), token.connectionID == connectionID, token.observerEndpoint == endpoint
+                else { return nil }
+                guard let window = WindowStatesManager.shared.modelRoutingWindow(withID: endpoint.windowID, sessionID: endpoint.sessionID),
+                      window.mcpServer.routeResources === routeResources else { return nil }
+                return .init(viewModel: window.agentModeViewModel) {
+                    !routeResources.isClosing && !window.isClosing
+                        && routeResources.runRouteBindings.hasCurrentCatalogRouteToken(token, expectedTabID: endpoint.tabID)
+                }
             }
         )
     }
@@ -1429,6 +1443,9 @@ final class MCPServerViewModel: ObservableObject {
                 }
                 if MCPInvocationContextBridge.current?.toolName == MCPWindowToolName.selfNoop {
                     return try await agentSelfToolService(route: routeResources).executeNoop(args: args)
+                }
+                if MCPInvocationContextBridge.current?.toolName == MCPWindowToolName.selfConfigureWake {
+                    return try await agentSelfToolService(route: routeResources).configureWake(args: args)
                 }
                 return try await agentSelfToolService(route: routeResources).execute(args: args)
             },
@@ -3608,6 +3625,20 @@ final class MCPServerViewModel: ObservableObject {
         } else {
             nil
         }
+        // Freeze the attempt before the first post-snapshot suspension; warm provider
+        // connections can reuse a run ID for a later turn.
+        let wakeOrigin: AgentSelfMCPCallOrigin? = if name == MCPWindowToolName.selfConfigureWake,
+                                                     let context = resolvedContext?.snapshot, let runID = context.runID,
+                                                     let sessionID = context.activeAgentSessionID,
+                                                     let window = WindowStatesManager.shared.modelRoutingWindow(withID: windowID, sessionID: sessionID),
+                                                     window.mcpServer.routeResources === routeResources,
+                                                     let session = window.agentModeViewModel.sessions[context.tabID], session.runID == runID,
+                                                     let ownership = session.activeRunOwnership,
+                                                     let endpoint = window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: context.tabID),
+                                                     endpoint.sessionID == sessionID, endpoint.workspaceID == context.workspaceID
+        {
+            .init(endpoint: endpoint, runID: runID, runAttemptID: ownership.attemptID)
+        } else { nil }
         let shouldTrackActiveTool = await shouldTrackActiveTool(for: metadata)
         let executionRunID = modelOnly ? modelRoute?.runID
             : await resolveRunIDForExecution(route: routeResources, metadata: metadata, resolvedContext: resolvedContext)
@@ -3618,7 +3649,9 @@ final class MCPServerViewModel: ObservableObject {
         // request metadata nor a later live tab lookup may substitute a successor run attempt.
         // `manage_worktree` uses the same proof to defer a session's own worktree switch to the
         // terminal boundary of exactly this turn.
-        let selfCallOrigin: AgentSelfMCPCallOrigin? = if name == MCPWindowToolName.agentSelf
+        let selfCallOrigin: AgentSelfMCPCallOrigin? = if name == MCPWindowToolName.selfConfigureWake {
+            wakeOrigin?.runID == indexedRunID ? wakeOrigin : nil
+        } else if name == MCPWindowToolName.agentSelf
             || name == MCPWindowToolName.selfNoop
             || name == MCPWindowToolName.manageWorktree,
             let context = resolvedContext?.snapshot,

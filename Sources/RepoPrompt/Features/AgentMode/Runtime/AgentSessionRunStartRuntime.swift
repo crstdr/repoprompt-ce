@@ -233,7 +233,7 @@ final class AgentSessionRunStartRuntime {
             return .failed(message: message)
         }
         if let message = environment.availabilityFailure(session.selectedAgent) {
-            if session.mcpFollowUpRunPending, session.scheduledACPFollowUp == nil {
+            if directStartOptions.computerUseAttempt == nil, session.mcpFollowUpRunPending, session.scheduledACPFollowUp == nil {
                 session.mcpFollowUpRunPending = false
                 owner.mcp.handleObservedMCPStateChange(for: session)
             }
@@ -246,7 +246,8 @@ final class AgentSessionRunStartRuntime {
             let ownsCleanup = writer.map {
                 $0.isCurrent || (owner.sessions[tabID] !== session && session.currentRestorationBindingToken == $0.restoration)
             } ?? isCurrent()
-            if ownsCleanup, session.mcpFollowUpRunPending, session.scheduledACPFollowUp == nil {
+            // A helper's accepted producer settles its startup mask with the exact control cursor.
+            if directStartOptions.computerUseAttempt == nil, ownsCleanup, session.mcpFollowUpRunPending, session.scheduledACPFollowUp == nil {
                 session.mcpFollowUpRunPending = false
                 owner.mcp.handleObservedMCPStateChange(for: session)
             }
@@ -308,7 +309,9 @@ final class AgentSessionRunStartRuntime {
                 && inputSources.allSatisfy { $0.isCurrent() }
         }
         func runInputIsCurrent() -> Bool {
-            directStartOptions.providerControlCommand?.claudeWakeCompaction?.isCurrent(for: session) != false
+            let helper = directStartOptions.computerUseAttempt
+            guard session.purpose == nil ? helper == nil : helper?.permitsExecution(on: session) == true else { return false }
+            return directStartOptions.providerControlCommand?.claudeWakeCompaction?.isCurrent(for: session) != false
                 && periodicStartIsCurrent() && stopFence.permitsStart(of: session) && command.isCurrent && resourcesAreCurrent()
                 && session.operationAdmissionFailureMessage == nil && inputSources.allSatisfy { $0.isCurrent() }
         }
@@ -357,7 +360,9 @@ final class AgentSessionRunStartRuntime {
             guard inputIsCurrent() else { return nil }
             // A provider control command is exactly its fixed native text: prepending initial-thread
             // context would make it ordinary prose the provider no longer recognizes as a command.
-            initialMessageForRun = if let switchMessages { switchMessages.initial } else { directStartOptions.providerControlCommand != nil
+            initialMessageForRun = if directStartOptions.computerUseAttempt != nil {
+                ComputerUseHelperAttempt.instructionProvenance + "\n\n" + augmentedInitialMessage
+            } else if let switchMessages { switchMessages.initial } else { directStartOptions.providerControlCommand != nil
                 || directStartOptions.selfCompactDispatchID?.stage == .note
                 ? augmentedInitialMessage
                 : try await environment.input.buildInitialThreadMessageIfNeeded(
@@ -416,13 +421,21 @@ final class AgentSessionRunStartRuntime {
         AgentSessionProviderInputRuntime.recordTaggedFileFailures(taggedFileFailures, session: session, scope: owner)
         candidateTransferred = true
         claudeEventsTransferred = true
+        let providerMessage: String = if directStartOptions.localComposerCandidate != nil, let identity = session.computerUseParentIdentity,
+                                         let grant = session.computerUseParentGrant,
+                                         let notice = AppDomainRuntimeComposition.computerUseHelper.takeNotice(for: grant, parent: identity)
+        {
+            notice + "\n\n" + initialMessageForRun
+        } else {
+            initialMessageForRun
+        }
         return await environment.composition().startRun(
             tabID: tabID,
             session: session,
             origin: command,
             providerLaunchInput: providerLaunchInput,
             initialUserMessage: augmentedInitialMessage,
-            initialMessageForRun: initialMessageForRun,
+            initialMessageForRun: providerMessage,
             attachments: attachments,
             codexFallbackContext: preparedCodexFallbackContext,
             autoEffortSelection: autoEffortSelection,
@@ -432,7 +445,8 @@ final class AgentSessionRunStartRuntime {
             stopFence: stopFence,
             localComposerCandidate: directStartOptions.localComposerCandidate,
             initialUserItemID: directStartOptions.initialUserItemID,
-            preparedClaudeEvents: preparedClaudeEvents
+            preparedClaudeEvents: preparedClaudeEvents,
+            computerUseAttempt: directStartOptions.computerUseAttempt
         )
     }
 

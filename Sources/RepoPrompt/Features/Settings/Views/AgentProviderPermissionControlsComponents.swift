@@ -104,6 +104,7 @@ struct AgentProviderToolsRuntimeDisclosure: View {
     let onToggle: () -> Void
     let onApplyCodexToolSettingMutation: (CodexToolSettingMutation) -> Void
     let onApplyClaudeToolSettingMutation: (ClaudeToolSettingMutation) -> Void
+    var onOpenComputerUse: (() -> Void)?
 
     var body: some View {
         if hasToolOptions {
@@ -129,7 +130,8 @@ struct AgentProviderToolsRuntimeDisclosure: View {
                         providerID: providerID,
                         binding: binding,
                         onApplyCodexToolSettingMutation: onApplyCodexToolSettingMutation,
-                        onApplyClaudeToolSettingMutation: onApplyClaudeToolSettingMutation
+                        onApplyClaudeToolSettingMutation: onApplyClaudeToolSettingMutation,
+                        onOpenComputerUse: onOpenComputerUse
                     )
                     .padding(.top, 6)
                     .transition(.opacity)
@@ -152,6 +154,7 @@ struct AgentProviderToolsRuntimeControls: View {
     let binding: AgentProviderControlsBinding
     let onApplyCodexToolSettingMutation: (CodexToolSettingMutation) -> Void
     let onApplyClaudeToolSettingMutation: (ClaudeToolSettingMutation) -> Void
+    var onOpenComputerUse: (() -> Void)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: AgentPermissionSettingsLayout.controlSpacing) {
@@ -160,7 +163,8 @@ struct AgentProviderToolsRuntimeControls: View {
                 if let codexTools = binding.codexTools {
                     CodexProviderToolsRuntimeSection(
                         tools: codexTools,
-                        onApplyMutation: onApplyCodexToolSettingMutation
+                        onApplyMutation: onApplyCodexToolSettingMutation,
+                        onOpenComputerUse: onOpenComputerUse
                     )
                 }
             case .claude:
@@ -181,6 +185,7 @@ struct AgentProviderToolsRuntimeControls: View {
 struct CodexProviderToolsRuntimeSection: View {
     let tools: CodexToolSettingsBinding
     let onApplyMutation: (CodexToolSettingMutation) -> Void
+    var onOpenComputerUse: (() -> Void)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -228,12 +233,9 @@ struct CodexProviderToolsRuntimeSection: View {
             .hoverTooltip("Controls Codex memory generation and use for app-server launch and thread start/resume. Off by default.")
 
             ProviderRuntimeSubsection(title: "Optional Codex Features") {
-                ProviderRuntimeToggleRow(
-                    title: "Computer Use",
-                    description: "Use /computer-use in direct Codex sessions with the installed Computer Use companion and an OpenAI-signed Codex executable. Re-signed runtimes may fail companion authentication; select a local runtime under Codex CLI → Advanced and restart if needed. Off by default. Grant Screen Recording and Accessibility permissions in macOS when prompted.",
-                    isOn: tools.computerUseEnabled,
-                    onChange: { onApplyMutation(.computerUse(enabled: $0)) }
-                )
+                if let onOpenComputerUse {
+                    Button("Open Computer Use Settings", action: onOpenComputerUse)
+                }
 
                 ProviderRuntimeToggleRow(
                     title: "Apps",

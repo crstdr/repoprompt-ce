@@ -163,8 +163,20 @@ extension GlobalSettingsStore {
         CodexGoalSupport.postDidChangeIfNeeded(previousValue: oldValue, currentValue: codexGoalSupportEnabled())
     }
 
+    var codexComputerUsePreferenceEnabled: Bool {
+        scalarPreferences.agentMode?.codexComputerUseEnabled ?? false
+    }
+
     func codexComputerUseEnabled() -> Bool {
-        CodexComputerUseWorkflow.isEnabled(persistedValue: scalarPreferences.agentMode?.codexComputerUseEnabled)
+        let preferences = scalarPreferences.agentMode
+        return CodexComputerUseWorkflow.isEnabled(
+            persistedValue: preferences?.codexComputerUseEnabled,
+            masterEnabled: preferences?.computerUseMasterEnabled
+        )
+    }
+
+    func setComputerUseMasterEnabled(_ enabled: Bool, commit: Bool = true) {
+        updateAgentModeScalar(commit: commit) { $0.computerUseMasterEnabled = enabled }
     }
 
     func setCodexComputerUseEnabled(_ enabled: Bool, commit: Bool = true) {

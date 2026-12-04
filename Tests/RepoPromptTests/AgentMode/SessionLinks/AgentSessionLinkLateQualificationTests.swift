@@ -478,7 +478,7 @@ import XCTest
                     }
                 }
                 XCTAssertEqual(sent.count, 1)
-                XCTAssertEqual(try XCTUnwrap(sent.first).contains("Nothing needed? Call self_noop."), catalogBeforeSend)
+                XCTAssertEqual(try XCTUnwrap(sent.first).contains("If this routine wake needs no action or reply, call self_noop and end the turn without text."), catalogBeforeSend)
                 let owner = try XCTUnwrap(observer.activeRunOwnership)
                 XCTAssertEqual(observer.quietLedger.routineWakeID(owner: owner) == attempt.wakeID, catalogBeforeSend)
                 XCTAssertEqual(observer.quietLedger.hasOrdinaryOccurrence(owner: owner), !catalogBeforeSend)

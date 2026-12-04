@@ -367,6 +367,63 @@ struct MCPBootstrapLifecycleTiming {
     )
 }
 
+/// A single Computer Use tool call's transport fence. Consent and the native attempt are separate.
+final class MCPComputerUseRouteCandidate: @unchecked Sendable {
+    let invocationID: UUID
+    let route: AgentSessionLinkRunCatalogRouteToken
+    private enum State { case qualifying, armed, withdrawn, consumed }
+    private let hostIsCurrent: @MainActor @Sendable () -> Bool
+    private let lock = NSLock()
+    private var state: State = .qualifying
+
+    init(invocationID: UUID, route: AgentSessionLinkRunCatalogRouteToken, hostIsCurrent: @escaping @MainActor @Sendable () -> Bool) {
+        self.invocationID = invocationID
+        self.route = route
+        self.hostIsCurrent = hostIsCurrent
+    }
+
+    func arm() -> Bool {
+        lock.withLock {
+            guard state == .qualifying else { return false }
+            state = .armed
+            return true
+        }
+    }
+
+    func invalidate() {
+        lock.withLock { state = .withdrawn }
+    }
+
+    @MainActor var isCurrent: Bool {
+        isCurrent(allowingConsumed: false)
+    }
+
+    /// An accepted call cannot enqueue again, but its reply still depends on the live route.
+    @MainActor var mayReadResult: Bool {
+        isCurrent(allowingConsumed: true)
+    }
+
+    @MainActor
+    private func isCurrent(allowingConsumed: Bool) -> Bool {
+        guard hostIsCurrent() else {
+            invalidate()
+            return false
+        }
+        return lock.withLock { state == .armed || (allowingConsumed && state == .consumed) }
+    }
+
+    /// The callback may record a synchronous, fully-owned enqueue. Do not wait for provider work here.
+    @MainActor
+    func accept(_ enqueue: @MainActor () -> Bool) -> Bool {
+        guard isCurrent else { return false }
+        return lock.withLock {
+            guard state == .armed, !Task.isCancelled, enqueue() else { return false }
+            state = .consumed
+            return true
+        }
+    }
+}
+
 /// A single bootstrap invocation's revocable commit fence, never a grant or provisional activation.
 /// The network owner qualifies/arms it and revokes it before authority writes. Only the final,
 /// synchronous MainActor incarnation CAS may run under its per-request lock; no async settlement.
@@ -3035,6 +3092,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         let hasActiveOutboundLink: Bool
         /// Catalog reachability only; every scope operation re-authorizes at execution.
         var isSessionAdminEligible = false
+        var canConfigureOwnWake = false
         /// Activation admission: the session is eligible to activate right now.
         let canBecomeOverseer: Bool
         /// Catalog listing and early call admission. Wider than `canBecomeOverseer`: a session
@@ -3045,10 +3103,21 @@ actor ServerNetworkManager: MCPServerConnectionHost {
 
         var additionalGrants: Set<String> {
             var grants: Set<String> = []
-            if hasAnyActiveLink || hasActivatedOverseer { grants.insert(MCPWindowToolName.agentSessionLink) }
-            if hasActiveOutboundLink { grants.insert(MCPWindowToolName.selfNoop) }
-            if canListBecomeOverseer { grants.insert(MCPWindowToolName.becomeOverseer) }
-            if isSessionAdminEligible { grants.insert(MCPWindowToolName.sessionAdmin) }
+            if hasAnyActiveLink || hasActivatedOverseer {
+                grants.insert(MCPWindowToolName.agentSessionLink)
+            }
+            if hasActiveOutboundLink {
+                grants.insert(MCPWindowToolName.selfNoop)
+            }
+            if canListBecomeOverseer {
+                grants.insert(MCPWindowToolName.becomeOverseer)
+            }
+            if isSessionAdminEligible {
+                grants.insert(MCPWindowToolName.sessionAdmin)
+            }
+            if canConfigureOwnWake {
+                grants.insert(MCPWindowToolName.selfConfigureWake)
+            }
             return grants
         }
 
@@ -3115,13 +3184,25 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         // One immutable, request-local sample from the owning actor; never a capability cache.
         // Scope discovery is read-only. Collecting it alongside the other role facts removes
         // an intermediate route fence, not the final fence after all owner reads below.
-        let (bootstrapState, oversightEnabled, globalOverseer, holdsLiveScope) = await MainActor.run {
+        let (bootstrapState, oversightEnabled, globalOverseer, holdsLiveScope, canConfigureOwnWake) = await MainActor.run {
+            let endpoint = routeToken.observerEndpoint
             let bridge = AgentSessionLinkRuntimeBridge.shared
+            let canConfigureOwnWake: Bool = if !bridge.isFrozenForShutdown,
+                                               GlobalSettingsStore.shared.allowsSelfWakeConfiguration(),
+                                               let session = WindowStatesManager.shared.modelRoutingWindow(
+                                                   withID: endpoint.windowID, sessionID: endpoint.sessionID
+                                               )?.agentModeViewModel.sessions[tabID],
+                                               session.runID == runID, session.activeAgentSessionID == endpoint.sessionID,
+                                               session.bindingTransitionGeneration == endpoint.bindingTransitionGeneration
+            {
+                session.parentSessionID == nil
+            } else { false }
             return (
                 bridge.overseerBootstrapState(for: routeToken.observerEndpoint),
                 ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.agentSessionLink),
                 OverseerAuthorizationEngine.current.listsFullOversightSurface,
-                bridge.delegationScopes.hasLiveScopeForCatalog(grantedTo: routeToken.observerEndpoint.sessionID)
+                bridge.delegationScopes.hasLiveScopeForCatalog(grantedTo: routeToken.observerEndpoint.sessionID),
+                canConfigureOwnWake
             )
         }
         // Still qualify the complete sample against the exact current run/endpoint and bootstrap
@@ -3156,6 +3237,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         // Explicit incarnation-local overseer opt-in can request a scope, but grants no scope
         // authority. Keep durable scope eligibility independent of activation retirement.
         snapshot.canListBecomeOverseer = isEnabledState && oversightEnabled && (eligible || transientlyIneligible)
+        snapshot.canConfigureOwnWake = canConfigureOwnWake
         // Every session that can become an overseer also sees session_admin from its first turn,
         // so it can request a scope without waiting for a catalog refresh some providers (Codex)
         // never perform mid-thread. Listing grants nothing: each op re-authorizes at execution.
@@ -3178,6 +3260,73 @@ actor ServerNetworkManager: MCPServerConnectionHost {
 
     /// Request lifetimes only, not a route/role index. Weak references never retain an invocation.
     private var becomeOverseerActivationProofs: [UUID: WeakBecomeOverseerActivationProof] = [:]
+    private var computerUseRouteCandidates: [UUID: MCPComputerUseRouteCandidate] = [:]
+
+    func issueComputerUseRouteCandidate(invocation: ToolInvocationContext) async -> MCPComputerUseRouteCandidate? {
+        guard !Task.isCancelled, isEnabledState, case .network = invocation.origin,
+              invocation.toolName == MCPWindowToolName.agentRun,
+              invocation.metadata.invocationID == invocation.invocationID,
+              invocation.metadata.explicitWindowRoutingHint == nil,
+              let authorization = invocation.dispatchAuthorization,
+              invocation.connectionID == authorization.connectionID,
+              isCurrentToolDispatchAuthorization(authorization),
+              let identity = authorization.windowIdentity,
+              case let token? = identity.computerUseRouteToken,
+              let cached = cachedModelRunRoute(connectionID: authorization.connectionID),
+              cached.runID == token.runID, cached.windowID == identity.windowID,
+              cached.workspaceID == token.observerEndpoint.workspaceID,
+              cached.tabID == token.observerEndpoint.tabID,
+              cached.connectionLifecycleGeneration == authorization.lifecycleGeneration,
+              cached.connectionLifecycleGeneration == token.connectionLifecycleGeneration,
+              cached.routingAuthorityGeneration == token.routingAuthorityGeneration,
+              runPolicyStateByRunID[cached.runID]?.taskLabelKind != .explore,
+              computerUseRouteCandidates[invocation.invocationID] == nil
+        else { return nil }
+        let registration = runPolicyStateByRunID[cached.runID]?.cleanupReceipt
+        let candidate = MCPComputerUseRouteCandidate(invocationID: invocation.invocationID, route: token) {
+            let endpoint = token.observerEndpoint
+            guard let window = WindowStatesManager.shared.window(withID: identity.windowID),
+                  !window.isClosing, window.nsWindow != nil else { return false }
+            let server = window.mcpServer
+            let matchesVisibleIdentity = ObjectIdentifier(window) == identity.windowStateIdentity
+                && ObjectIdentifier(server) == identity.serverViewModelIdentity
+            if let registration, let owner = registration.routeOwner {
+                if owner.identity.kind == .independent {
+                    guard ObjectIdentifier(owner) == identity.windowStateIdentity,
+                          ObjectIdentifier(owner) == identity.serverViewModelIdentity,
+                          owner.catalogHandle == identity.catalogRegistrationHandle else { return false }
+                } else {
+                    guard matchesVisibleIdentity, server.routeResources === owner else { return false }
+                }
+                return owner.registeredModelObserverEndpoint(
+                    registration: registration, connectionID: token.connectionID,
+                    workspaceID: endpoint.workspaceID, tabID: endpoint.tabID
+                ) == endpoint
+            }
+            guard matchesVisibleIdentity else { return false }
+            return server.cachedModelObserverEndpoint(
+                resources: server.routeResources, connectionID: token.connectionID, route: cached, modelRouteToken: token
+            ) == endpoint
+        }
+        computerUseRouteCandidates[invocation.invocationID] = candidate
+        // Publish the unarmed candidate before the endpoint owner is consulted. A withdrawn
+        // route cannot arm again even if the same visible tab comes back during that await.
+        if await cachedModelCatalogRouteToken(connectionID: authorization.connectionID) == token,
+           !Task.isCancelled, computerUseRouteCandidates[invocation.invocationID] === candidate,
+           isCurrentToolDispatchAuthorization(authorization), candidate.arm()
+        {
+            return candidate
+        }
+        finishComputerUseRouteCandidate(candidate)
+        return nil
+    }
+
+    func finishComputerUseRouteCandidate(_ candidate: MCPComputerUseRouteCandidate) {
+        candidate.invalidate()
+        if computerUseRouteCandidates[candidate.invocationID] === candidate {
+            computerUseRouteCandidates.removeValue(forKey: candidate.invocationID)
+        }
+    }
 
     /// Revoke before publishing an affected connection/run write. Lifecycle _modify stages its
     /// proposed value until this fence runs; comparing after a backing-state write would be too late.
@@ -3186,6 +3335,12 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     private func revokeBecomeOverseerActivationProofs(
         where isAffected: (AgentSessionLinkRunCatalogRouteToken) -> Bool = { _ in true }
     ) {
+        if !computerUseRouteCandidates.isEmpty {
+            let candidates = computerUseRouteCandidates
+            for candidate in candidates.values where isAffected(candidate.route) {
+                finishComputerUseRouteCandidate(candidate)
+            }
+        }
         guard !becomeOverseerActivationProofs.isEmpty else { return }
         let proofs = becomeOverseerActivationProofs
         for (invocationID, entry) in proofs {
@@ -14582,6 +14737,11 @@ actor ServerNetworkManager: MCPServerConnectionHost {
             }
             defer { endPreLimiterEnvelopeIfNeeded() }
 
+            // A self patch has no selector or nested args syntax. The generic normalizer
+            // would otherwise strip extras before the strict tool body could reject them.
+            if toolName == MCPWindowToolName.selfConfigureWake, AgentSelfMCPToolService.parseWakePatch(targetArguments) == nil {
+                return Self.toolErrorResult(rawJSON: false, message: AgentSelfMCPToolService.invalidWakePatchDetail)
+            }
             // Normalize arguments using shared module
             connectionLog("tools/call \(toolName): normalizing args")
             let normalized = MCPToolCallPreparation.normalize(
@@ -14656,9 +14816,22 @@ actor ServerNetworkManager: MCPServerConnectionHost {
             // Do not repeat it on each tools/call; it can re-enter routing notifications
             // while the call is waiting for a response.
 
-            let isMemoryOnlyModelCall = Self.isMemoryOnlyModelCall(toolName: toolName, arguments: cleanedArguments)
-            let memoryRouteUnavailableMessage = toolName == MCPWindowToolName.becomeOverseer
-                ? "Tool 'become_overseer' is not available for this session." : Self.modelRouteUnavailableMessage
+            let agentRunOperation = toolName == MCPWindowToolName.agentRun
+                ? AgentMCPToolHelpers.normalizedString(cleanedArguments["op"])?.lowercased() ?? "wait" : nil
+            let isComputerUseStart: Bool
+            do {
+                isComputerUseStart = try agentRunOperation.map {
+                    try MCPAgentRunComputerUse.requested(cleanedArguments, operation: $0)
+                } ?? false
+            } catch {
+                return Self.toolErrorResult(rawJSON: capturedRawJSON, message: error.localizedDescription)
+            }
+            let isMemoryOnlyModelCall = isComputerUseStart || Self.isMemoryOnlyModelCall(toolName: toolName, arguments: cleanedArguments)
+            let memoryRouteUnavailableMessage = if isComputerUseStart {
+                ComputerUseHelperCoordinator.exactParentMessage
+            } else if toolName == MCPWindowToolName.becomeOverseer {
+                "Tool 'become_overseer' is not available for this session."
+            } else { Self.modelRouteUnavailableMessage }
             let modelRouteToken = isMemoryOnlyModelCall
                 ? await cachedModelCatalogRouteToken(connectionID: connectionID) : nil
             if isMemoryOnlyModelCall {
@@ -14781,6 +14954,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                         || toolName == MCPWindowToolName.becomeOverseer
                         || toolName == MCPWindowToolName.sessionAdmin
                         || toolName == MCPWindowToolName.selfNoop
+                        || toolName == MCPWindowToolName.selfConfigureWake
                 )
                     ? await liveSessionLinkGrantSnapshot(connectionID: connectionID, modelOnly: isMemoryOnlyModelCall)
                     : nil
@@ -14890,6 +15064,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                         || toolName == MCPWindowToolName.becomeOverseer
                         || toolName == MCPWindowToolName.sessionAdmin
                         || toolName == MCPWindowToolName.selfNoop
+                        || toolName == MCPWindowToolName.selfConfigureWake
                 )
                     ? await liveSessionLinkGrantSnapshot(connectionID: connectionID, modelOnly: isMemoryOnlyModelCall)
                     : nil
@@ -15993,7 +16168,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                                     // Window-scoped bindings retain exact registry generation ownership.
                                     if case let .window(registeredWindowID) = resolvedTool.scope {
                                         let ownershipWindowID = chosenID ?? registeredWindowID
-                                        guard let windowDispatchIdentity = await self.captureWindowToolDispatchIdentity(
+                                        guard var windowDispatchIdentity = await self.captureWindowToolDispatchIdentity(
                                             windowID: ownershipWindowID,
                                             catalogRegistrationHandle: resolvedTool.registrationHandle,
                                             modelRouteToken: modelRouteToken
@@ -16003,6 +16178,15 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                                                 code: "tool_execution_window_terminal",
                                                 message: "The selected window is closing or no longer owns this tool catalog."
                                             )
+                                        }
+                                        if isComputerUseStart {
+                                            windowDispatchIdentity.computerUseRouteToken = modelRouteToken
+                                        } else if ["steer", "poll", "wait", "cancel"].contains(agentRunOperation ?? ""),
+                                                  capturedWindowID == nil,
+                                                  let route = await self.cachedModelCatalogRouteToken(connectionID: connectionID),
+                                                  route.observerEndpoint.windowID == ownershipWindowID
+                                        {
+                                            windowDispatchIdentity.computerUseRouteToken = route
                                         }
                                         let dispatchAuthorization = await self.toolDispatchAuthorization(
                                             connectionID: connectionID,

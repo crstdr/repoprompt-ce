@@ -309,7 +309,8 @@ final class AgentModeRunService {
         stopFence: AgentRunStartStopFence? = nil,
         localComposerCandidate: UUID? = nil,
         initialUserItemID: UUID? = nil,
-        preparedClaudeEvents: ClaudeAttemptEventReservation? = nil
+        preparedClaudeEvents: ClaudeAttemptEventReservation? = nil,
+        computerUseAttempt: ComputerUseHelperAttempt? = nil
     ) async -> StartPreparation {
         var claudeEventsTransferred = false
         defer {
@@ -338,7 +339,8 @@ final class AgentModeRunService {
             return .completed(nil)
         }
         assert(session.tabID == tabID, "AgentModeRunService.prepareRun requires the originating tab ID to match the AgentTabSession tab ID")
-        if let message = session.operationAdmissionFailureMessage {
+        let helperAuthorized = computerUseAttempt?.permitsExecution(on: session) == true
+        if let message = helperAuthorized ? session.operationAdmissionFailureMessage : session.ordinaryDispatchFailureMessage {
             startOutcome?.recordStartFailure(message: message)
             return .completed(session.selectedAgent == .codexExec ? .preDispatchRejected(message: message) : nil)
         }
@@ -398,7 +400,8 @@ final class AgentModeRunService {
                 fallbackContext: codexFallbackContext,
                 autoEffortSelection: autoEffortSelection,
                 selfCompactDispatchID: selfCompactDispatchID,
-                stopFence: stopFence
+                stopFence: stopFence,
+                computerUseAttempt: computerUseAttempt
             )
             startOutcome?.record(codexOutcome: outcome)
             return .completed(outcome)

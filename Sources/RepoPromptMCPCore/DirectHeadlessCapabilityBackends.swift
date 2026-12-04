@@ -870,6 +870,7 @@ actor DirectHeadlessAgentBackend: DomainAgentCapabilityBackend {
 
     func run(_ request: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult {
         let args = try request.mcpArguments()
+        try MCPAgentRunComputerUse.requireHeadlessCompatibility(args, operation: args["op"]?.stringValue ?? "")
         return try await dispatchLifecycle(args: args, request: request, defaultAgent: "pair")
     }
 

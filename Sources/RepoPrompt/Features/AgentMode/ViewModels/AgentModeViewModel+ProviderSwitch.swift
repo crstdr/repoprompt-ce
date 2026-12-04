@@ -1136,7 +1136,7 @@ extension AgentModeViewModel {
         let id = preview.id
         // Force only bypasses the source's own liveness; every hard blocker still refuses.
         let forcing = force && !discard && !preview.isReview
-        guard !preview.building,
+        guard preview.session.purpose == nil, !preview.building,
               preview.generationItemID == nil,
               preview.session.pendingHandoff.providerSwitchAcceptedID == nil,
               discard
@@ -1148,6 +1148,7 @@ extension AgentModeViewModel {
               let claim = providerSwitchClaim(preview, discard: discard, allowsPendingStartWithdrawal: false), let workspaceID = workspaceManager?.activeWorkspaceID else { return false }
         defer { releaseComposerSubmitClaim(claim) }
         let session = preview.session
+        session.invalidateComputerUseParent()
         var rollback = ProviderSwitchRollback(session)
         let mutation = ProviderSwitchMutation(id: UUID(), session: session, preview: preview, saveGenerationAtEntry: session.saveRequestGeneration)
         providerSwitchBackgroundOutcome = nil

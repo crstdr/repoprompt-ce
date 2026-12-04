@@ -4676,7 +4676,7 @@ extension AgentSessionLinkPromptClaimStoreTests {
     func testRoutineBooleanIsDefaultFalseAndPartOfRenderClaimCopyAndReuseIdentity() throws {
         let live = inventory(revision: 1, targetCount: 1)
         let batch = passiveSnapshot(linkSetRevision: 1, targetIDs: [grantedTargetID(0)])
-        for provider in [AgentSessionLinkPromptProviderContext.codexExec, .claudeCode, .devin, .unselected] {
+        for provider in [AgentSessionLinkPromptProviderContext.codexExec, .claudeCode, .antigravity, .devin, .unselected] {
             let store = AgentSessionLinkOutboundPromptClaimStore()
             let epoch = AgentSessionLinkPromptEpoch(endpoint: endpoint, allowsSupplement: true, providerContext: provider)
             let dispatch = AgentSessionLinkPromptDispatchID.autoWake(wakeID: UUID())
@@ -4688,9 +4688,10 @@ extension AgentSessionLinkPromptClaimStoreTests {
             let ordinary = try XCTUnwrap(store.claim(dispatchID: dispatch, epoch: epoch, inventory: live, passiveNotices: batch, render: render))
             XCTAssertFalse(ordinary.routineQuietCheckIn)
             let routine = try XCTUnwrap(store.claim(dispatchID: dispatch, epoch: epoch, inventory: live, passiveNotices: batch, routineQuietCheckIn: true, render: render))
-            let supports = provider == .codexExec || provider == .claudeCode
+            let supports = provider == .codexExec || provider == .claudeCode || provider == .antigravity
             XCTAssertEqual(routine.routineQuietCheckIn, supports)
-            XCTAssertEqual(routine.fragment.contains("Nothing needed? Call self_noop."), supports)
+            XCTAssertEqual(routine.fragment.contains("If this routine wake needs no action or reply, call self_noop and end the turn without text."), supports && provider != .antigravity)
+            XCTAssertEqual(routine.fragment.contains("If this routine wake needs no action or reply, call self_noop, then give a brief closing reply."), provider == .antigravity)
             if !supports { XCTAssertEqual(routine.fragment, ordinary.fragment) }
             XCTAssertEqual(renderedBits, supports ? [false, true] : [false])
             XCTAssertEqual(Set([ordinary, routine]).count, supports ? 2 : 1)
@@ -4737,9 +4738,11 @@ extension AgentSessionLinkPromptClaimStoreTests {
 
 extension AgentSessionLinkPromptClaimStoreTests {
     func testQuietCopyWholeEnvelopesAcrossProvidersBasesGuidanceAndBudgetFreezeRenderedReceipts() throws {
-        let literal = "Nothing needed? Call self_noop."
         let modes = ["routine", "overflow", "attention", "manual", "periodic", "natural", "task", "piggyback", "waiting"]
         for provider in AgentSessionLinkPromptProviderContext.allCases {
+            let literal = provider == .antigravity
+                ? "If this routine wake needs no action or reply, call self_noop, then give a brief closing reply."
+                : "If this routine wake needs no action or reply, call self_noop and end the turn without text."
             for reminder in [false, true] {
                 for nearCap in [false, true] {
                     // Other providers are byte-identical controls; Claude/Codex exercise every basis.

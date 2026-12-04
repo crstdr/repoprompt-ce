@@ -55,13 +55,13 @@ private enum CodexNativeFeatureGate: Hashable {
         isEnabled(persistedValue: Optional(persistedValue))
     }
 
-    func isEnabled(persistedValue: Bool?) -> Bool {
+    func isEnabled(persistedValue: Bool?, environment: [String: String]? = nil) -> Bool {
         #if DEBUG
             if let override = testingOverride {
                 return override
             }
         #endif
-        return (persistedValue ?? defaultPersistedValue) || environmentFlagEnabled
+        return (persistedValue ?? defaultPersistedValue) || environmentFlagEnabled(environment ?? ProcessInfo.processInfo.environment)
     }
 
     func setEnabled(_ value: Bool, defaults: UserDefaults, notification: Notification.Name) {
@@ -93,8 +93,8 @@ private enum CodexNativeFeatureGate: Hashable {
         }
     #endif
 
-    private var environmentFlagEnabled: Bool {
-        let rawValue = ProcessInfo.processInfo.environment[environmentKey]?
+    private func environmentFlagEnabled(_ environment: [String: String]) -> Bool {
+        let rawValue = environment[environmentKey]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
         return rawValue.map { Self.enabledEnvironmentValues.contains($0) } ?? false
@@ -138,7 +138,8 @@ enum CodexGoalSupport {
 
 enum CodexComputerUseWorkflow {
     static let commandName = "computer-use"
-    static let disabledMessage = "Computer Use is turned off. Enable Computer Use in Codex Direct Agent permissions, then submit /computer-use. macOS permissions must be granted manually."
+    static let disabledMessage = "Computer Use is turned off. Enable Codex chats in Computer Use settings, then submit /computer-use. Grant macOS permissions manually."
+    static let masterDisabledMessage = "Computer Use is off. Enable Computer Use in Settings."
     static let unavailableMessage = "Computer Use requires the installed SkyComputerUseClient companion from Codex or ChatGPT. No companion is available; this turn cannot use computer-use tools."
     static let collisionMessage = "Computer Use cannot start because the RepoPrompt-owned Codex runtime already contains a reserved 'computer-use' MCP entry. Review and manually remove or rename that entry in the owned runtime configuration, then retry. RepoPrompt will not rewrite it or import personal Codex configuration."
     static let ineligibleMessage = "Computer Use requires a top-level native Codex session with its own tab, the feature enabled, and an available companion. Enable it locally in that tab."
@@ -236,6 +237,11 @@ enum CodexComputerUseWorkflow {
     }
 
     @MainActor
+    static var masterEnabled: Bool {
+        GlobalSettingsStore.shared.computerUseMasterEnabled
+    }
+
+    @MainActor
     static var isEnabled: Bool {
         GlobalSettingsStore.shared.codexComputerUseEnabled()
     }
@@ -244,8 +250,12 @@ enum CodexComputerUseWorkflow {
         CodexNativeFeatureGate.computerUse.isEnabled(defaults: defaults)
     }
 
-    static func isEnabled(persistedValue: Bool?) -> Bool {
-        CodexNativeFeatureGate.computerUse.isEnabled(persistedValue: persistedValue)
+    static func isEnabled(
+        persistedValue: Bool?,
+        masterEnabled: Bool? = nil,
+        environment: [String: String]? = nil
+    ) -> Bool {
+        masterEnabled != false && CodexNativeFeatureGate.computerUse.isEnabled(persistedValue: persistedValue, environment: environment)
     }
 
     static func setEnabled(_ value: Bool, defaults: UserDefaults = .standard) {

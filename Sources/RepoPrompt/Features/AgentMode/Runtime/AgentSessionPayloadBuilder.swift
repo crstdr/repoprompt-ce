@@ -45,6 +45,7 @@ enum AgentSessionPayloadBuilder {
             providerTokenUsageByTurn: session.providerTokenUsageByTurn,
             automationTurnAudit: session.automationTurnAudit,
             parentSessionID: session.parentSessionID,
+            purpose: session.purpose,
             createdByOverseerSessionID: session.createdByOverseerSessionID,
             ownedSubagentOf: session.ownedSubagentOf,
             organizationalParentID: session.organizationalParentID,
@@ -116,6 +117,7 @@ enum AgentSessionPayloadBuilder {
         payload.periodicIdleWakeEnabled = session.oversight.periodicIdleWakeEnabled
         payload.periodicIdleWakeIntervalSeconds = AgentSessionLinkPeriodicWakeInterval.normalized(session.oversight.periodicIdleWakeIntervalSeconds)
         payload.parentSessionID = session.parentSessionID
+        payload.purpose = session.purpose
         payload.createdByOverseerSessionID = session.createdByOverseerSessionID
         payload.ownedSubagentOf = session.ownedSubagentOf
         payload.organizationalParentID = session.organizationalParentID

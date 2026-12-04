@@ -999,8 +999,10 @@ accepted task input, other tool, interaction, recovery, uncertainty, incomplete 
 occurred. Exactly one accepted same-run `self_noop` declaration and its successfully completed,
 identity-correlated canonical result are required. Leading assistant output is ordinary; text-only
 closing output after the declaration need not use a keyword. Silence, `[ack]` and all other magic
-replies without that declaration remain ordinary. Completion notifications are unchanged. Unsupported providers, natural/manual/periodic/waiting/control work,
-watchdog completion, and replay onto a new owner are ordinary.
+replies without that declaration remain ordinary. Completion notifications are unchanged. Unsupported providers, natural/manual/waiting/control work,
+watchdog completion, and replay onto a new owner are ordinary. A periodic wake can qualify at the
+same physical boundary without a lane claim, but only with current returned-tool proof and no
+delivered attention.
 
 The owed batch is reserved early; the existing attempt retains its original idle-follow-up candidacy,
 not frozen quiet qualification. After provider preparation, the prompt owner finalizes the claim/render
@@ -1013,10 +1015,14 @@ expiry. An absent or invalidated observation cannot be restored from expected de
 change followed by reversal still needs a fresh actual list.
 Qualification may upgrade only before acquisition and may still be removed until release. Missing,
 withdrawn, ambiguous, stale or after-send evidence cannot qualify; there is no added wait or relist.
-Actual rendered attention makes it false. Qualified Claude Code and Codex get
-`Nothing needed? Call self_noop.` in that dispatch's lane guidance only with that proof,
-inside the existing 24 KiB budget and deterministic subset selection; adding the hint cannot replace
-the reserved receipt.
+Actual rendered attention makes it false. Qualified Claude Code and Codex turns get
+`If this routine wake needs no action or reply, call self_noop and end the turn without text.`
+Antigravity requires output after the tool call, so its qualified turns get
+`If this routine wake needs no action or reply, call self_noop, then give a brief closing reply.`
+The existing quiet settlement hides that closing reply when the turn qualifies.
+Linked wakes carry it inside the 24 KiB supplement budget and retain the reserved receipt.
+Periodic wakes append it to provider input at final handoff, outside the lane supplement.
+The MCP grant still requires an outbound oversight link.
 Devin's classification and copy
 remain disabled together until its raw negative-evidence qualification closes. No standing guidance
 revision, autonomy rule, public field, provider protocol, or saved state changes.
@@ -1378,7 +1384,7 @@ The `Wake after being idle for:` checkbox and adjacent picker offer 10 or 30 min
 wake-controls block is visible only with outbound oversight; inbound-only sessions do not show it.
 Hiding these controls does not clear the session's saved preferences.
 
-A periodic wake starts an ordinary turn after the observer has remained idle for the chosen interval
+A periodic wake starts a turn after the observer has remained idle for the chosen interval
 since its last completed turn. It may run with no pending notifications. The turn receives:
 
 > [Periodic wake-up. Perform only checks or follow-ups previously requested by the user. If none are due, take no action and return to idle.]

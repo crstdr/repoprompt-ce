@@ -4874,7 +4874,9 @@ class WorkspaceManagerViewModel: ObservableObject {
     }
 
     nonisolated func workspaceFileURL(for workspace: WorkspaceModel, baseRoot: URL) -> URL {
-        if let registeredDocumentURL = workspace.registeredDocumentURL { return registeredDocumentURL }
+        if let registeredDocumentURL = workspace.registeredDocumentURL {
+            return registeredDocumentURL
+        }
         // Keep document identity separate from transient sidecars, including read-only lookup
         // of legacy ephemeral documents. Save admission still rejects ephemeral workspaces.
         let directory = workspace.customStoragePath ?? baseRoot.appendingPathComponent(directoryName(for: workspace))
@@ -18576,33 +18578,53 @@ class WorkspaceManagerViewModel: ObservableObject {
     nonisolated static func writeSessionSidecar(
         _ data: Data, to file: URL, registeredDocument: URL?, createFolder: Bool, fileManager: FileManager = .default
     ) throws {
-        let locations = AppProfileLocations.current
-        try locations.validateMetadataFile(file)
-        if let registeredDocument, !workspaceDocumentExists(at: registeredDocument) {
-            throw CocoaError(.fileNoSuchFile, userInfo: [NSURLErrorKey: registeredDocument])
-        }
         if createFolder {
-            let folder = file.deletingLastPathComponent()
-            try locations.validateMetadataFile(folder.deletingLastPathComponent())
-            try locations.validateMetadataFile(folder)
-            try ensureSidecarDirectory(folder, createIntermediates: registeredDocument == nil, fileManager: fileManager)
+            try prepareSessionSidecarDirectory(for: file, registeredDocument: registeredDocument, fileManager: fileManager)
+        } else {
+            try validateSessionSidecar(file, registeredDocument: registeredDocument)
         }
         try data.write(to: file, options: .atomic)
     }
 
+    private nonisolated static func validateSessionSidecar(_ file: URL, registeredDocument: URL?) throws {
+        try AppProfileLocations.current.validateMetadataFile(file)
+        if let registeredDocument, !workspaceDocumentExists(at: registeredDocument) {
+            throw CocoaError(.fileNoSuchFile, userInfo: [NSURLErrorKey: registeredDocument])
+        }
+    }
+
+    /// True only when this call created the sidecar directory, not when another writer won.
+    @discardableResult
+    nonisolated static func prepareSessionSidecarDirectory(
+        for file: URL, registeredDocument: URL?, fileManager: FileManager = .default
+    ) throws -> Bool {
+        try validateSessionSidecar(file, registeredDocument: registeredDocument)
+        let locations = AppProfileLocations.current
+        let folder = file.deletingLastPathComponent()
+        try locations.validateMetadataFile(folder)
+        try locations.validateMetadataFile(folder.deletingLastPathComponent())
+        return try ensureSidecarDirectory(folder, createIntermediates: registeredDocument == nil, fileManager: fileManager)
+    }
+
+    @discardableResult
     private nonisolated static func ensureSidecarDirectory(
         _ directory: URL, createIntermediates: Bool, fileManager: FileManager = .default
-    ) throws {
+    ) throws -> Bool {
         var isDirectory: ObjCBool = false
         if fileManager.fileExists(atPath: directory.path, isDirectory: &isDirectory), isDirectory.boolValue {
-            return
+            return false
+        }
+        if createIntermediates {
+            try fileManager.createDirectory(at: directory.deletingLastPathComponent(), withIntermediateDirectories: true)
         }
         do {
-            try fileManager.createDirectory(at: directory, withIntermediateDirectories: createIntermediates)
+            try fileManager.createDirectory(at: directory, withIntermediateDirectories: false)
+            return true
         } catch let error as CocoaError where error.code == .fileWriteFileExists {
             // A session writer and workspace save may both try to create Chats for the first time.
             guard fileManager.fileExists(atPath: directory.path, isDirectory: &isDirectory),
                   isDirectory.boolValue else { throw error }
+            return false
         }
     }
 

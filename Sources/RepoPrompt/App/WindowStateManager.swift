@@ -726,10 +726,18 @@ class WindowStatesManager: ObservableObject {
     private var modelRoutingWindowIndexes: [Int: Int] = [:]
 
     /// Read-only exact lookup for configuration-only routing. Never falls back to discovery.
-    func modelRoutingWindow(withID id: Int) -> WindowState? {
+    func modelRoutingWindow(withID id: Int, sessionID: UUID? = nil) -> WindowState? {
         guard !isTerminating else { return nil }
-        if !preparedOversightWindows.isEmpty,
-           let prepared = sessionRuntimeWindows.first(where: { $0.isPreparedSessionOwner && $0.windowID == id && !$0.isClosing })
+        if let sessionID {
+            if let owner = preparedOversightWindows[sessionID], owner.windowID == id, !owner.isClosing,
+               let witness = preparedOversightOwnerLocations[sessionID], witness.isCurrent,
+               let location = preparedOversightLocations[sessionID], witness.agreesOnCarrierAndProvenance(with: location),
+               !preparedOversightHandoffs.contains(sessionID)
+            {
+                return owner
+            }
+        } else if !preparedOversightWindows.isEmpty,
+                  let prepared = sessionRuntimeWindows.first(where: { $0.isPreparedSessionOwner && $0.windowID == id && !$0.isClosing })
         {
             return prepared
         }

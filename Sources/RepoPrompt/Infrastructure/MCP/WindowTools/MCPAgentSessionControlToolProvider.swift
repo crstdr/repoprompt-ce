@@ -22,10 +22,25 @@ final class MCPAgentSessionControlToolProvider: MCPAppToolProviding {
         [
             agentSelfTool(),
             selfNoopTool(),
+            selfConfigureWakeTool(),
             shareThoughtsTool(),
             setStatusTool(),
             waitForNextInstructionTool()
         ]
+    }
+
+    private func selfConfigureWakeTool() -> Tool {
+        let name = MCPWindowToolName.selfConfigureWake
+        guard let definition = MCPDomainCanonicalToolDefinitions.definition(named: name),
+              let schema = try? JSONDecoder().decode(JSONSchema.self, from: JSONEncoder().encode(definition.inputSchema))
+        else { preconditionFailure("Missing canonical wake tool schema") }
+        return runtime.tool(
+            name: name, freshnessPolicy: .none, description: definition.description,
+            annotations: .init(readOnlyHint: false, destructiveHint: false, openWorldHint: true), inputSchema: schema
+        ) { [dependencies] invocation, args in
+            _ = try await dependencies.requireAgentModeConnection(invocation.context, name)
+            return try await dependencies.executeAgentSelf(args)
+        }
     }
 
     private func selfNoopTool() -> Tool {

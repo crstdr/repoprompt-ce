@@ -258,7 +258,8 @@ enum AgentSessionHydrationRuntime {
               expected.binding?.sessionID == payload.sessionID,
               payload.persistedSession.id == payload.sessionID,
               expected.binding?.workspaceID.map({ $0 == payload.sourceWorkspaceID }) ?? true,
-              payload.persistedSession.workspaceID.map({ $0 == payload.sourceWorkspaceID }) ?? true
+              payload.persistedSession.workspaceID.map({ $0 == payload.sourceWorkspaceID }) ?? true,
+              indexedPlacement?.purpose.map({ $0 == payload.persistedSession.purpose }) ?? true
         else { return nil }
         let persisted = payload.persistedSession
         session.setItemsSilently(payload.canonicalLiveItems, reason: .persistedSessionHydration)
@@ -266,6 +267,7 @@ enum AgentSessionHydrationRuntime {
         // writer between it and this application of the matching prepared transcript.
         AgentSessionTranscriptRuntime.apply(payload.builtPresentation, to: session)
         session.hasSentFirstMessage = payload.transcript.turns.contains { $0.request != nil }
+        session.purpose = persisted.purpose
         session.parentSessionID = persisted.parentSessionID
         session.createdByOverseerSessionID = persisted.createdByOverseerSessionID
         session.ownedSubagentOf = persisted.ownedSubagentOf

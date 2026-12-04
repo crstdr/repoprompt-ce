@@ -244,7 +244,7 @@ struct SettingsView: View {
             // Overview (formerly "Behavior") is the top-level entry point that
             // deep-links into each of the other Agent Mode settings surfaces, so
             // it sits first in the sidebar.
-            [.agentMode, .cliProviders, .agentModels, .agentPermissions, .agentWorkflows, .modelRouter, .contextBuilder]
+            [.agentMode, .cliProviders, .agentModels, .agentPermissions, .computerUse, .agentWorkflows, .modelRouter, .contextBuilder]
         case .mcp:
             [.mcp, .mcpTools, .permissions, .modelPresets]
         case .api:
@@ -449,6 +449,8 @@ struct SettingsView: View {
                 onNavigate: { tab in selectedTab = tab }
             )
             .transition(.opacity.animation(.easeInOut(duration: 0.15)))
+        case .computerUse:
+            ComputerUseSettingsView(apiSettingsViewModel: apiSettingsViewModel)
         case .agentWorkflows:
             AgentModeWorkflowsSettingsView(
                 workflowStore: .shared,
@@ -610,6 +612,7 @@ enum SettingsTab: String, CaseIterable {
     case modelRouter // Agent Decisions settings (Model Router, Auto Effort, decision services)
     case agentModels // NEW: Unified model config shell (Phase 1 IA scaffolding)
     case agentPermissions // NEW: Unified permissions shell (Phase 1 IA scaffolding)
+    case computerUse
     case agentWorkflows // Agent Mode workflow prompts and featured/custom workflows
 
     var title: String {
@@ -641,6 +644,7 @@ enum SettingsTab: String, CaseIterable {
         case .modelRouter: "Agent Decisions"
         case .agentModels: "Agent Models"
         case .agentPermissions: "Agent Permissions"
+        case .computerUse: "Computer Use"
         case .agentWorkflows: "Agent Workflows"
         }
     }
@@ -674,6 +678,7 @@ enum SettingsTab: String, CaseIterable {
         case .modelRouter: "point.3.connected.trianglepath.dotted"
         case .agentModels: "brain"
         case .agentPermissions: "lock.shield"
+        case .computerUse: "cursorarrow"
         case .agentWorkflows: "bolt.fill"
         }
     }
@@ -684,6 +689,7 @@ enum SettingsTab: String, CaseIterable {
         case .cliProviders,
              .agentModels,
              .agentPermissions,
+             .computerUse,
              .agentWorkflows,
              .modelRouter,
              .contextBuilder,
@@ -1238,6 +1244,8 @@ enum SettingsTab: String, CaseIterable {
                 "permission profile",
                 "provider permissions"
             ]
+        case .computerUse:
+            ["computer use", "desktop", "screen recording", "accessibility", "codex companion"]
         case .agentWorkflows:
             [
                 "agent workflows",

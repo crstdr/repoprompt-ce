@@ -3354,7 +3354,8 @@ class PromptViewModel: ObservableObject {
         sessionID: UUID,
         expectedWorkspaceID: UUID,
         lifecycleAuthority: AgentSessionLifecycleAuthority,
-        onCreated: (@MainActor (ComposeTabState) -> Bool)? = nil
+        onCreated: (@MainActor (ComposeTabState, UUID) -> Bool)? = nil,
+        onDiscarded: (@MainActor @Sendable (UUID) -> Void)? = nil
     ) async throws -> DurableBackgroundComposeTabCreationResult {
         guard let manager = workspaceManager else {
             return .rejected(
@@ -3457,7 +3458,7 @@ class PromptViewModel: ObservableObject {
                 in: manager,
                 workspaceIndex: index
             )
-            guard onCreated?(newTab) ?? true else {
+            guard onCreated?(newTab, provisionalIdentity.recoveryID) ?? true else {
                 return .rejected(
                     .init(outcome: .rejected(reason: "creation_preparation_changed"), commitEvidence: .none),
                     .sessionIdentityChanged
@@ -3495,6 +3496,7 @@ class PromptViewModel: ObservableObject {
                     manager: manager
                 )
                 recoveryClaim.markComplete()
+                onDiscarded?(provisionalIdentity.recoveryID)
                 if isCancelled {
                     throw CancellationError()
                 }
@@ -3509,7 +3511,8 @@ class PromptViewModel: ObservableObject {
                     provisionalIdentity,
                     claim: recoveryClaim,
                     rollbackCheckpoint: rollbackCheckpoint,
-                    manager: manager
+                    manager: manager,
+                    onDiscarded: onDiscarded
                 )
                 let shouldRollbackLocally: Bool
                 let requiresRecoveryEvidence: Bool
@@ -3545,6 +3548,7 @@ class PromptViewModel: ObservableObject {
                     // identity even when local projection removal has already completed.
                     return .recoveryRequired(provisionalIdentity, receipt, reason, recoveryOutcome)
                 }
+                onDiscarded?(provisionalIdentity.recoveryID)
                 if isCancelled {
                     throw CancellationError()
                 }
@@ -3578,10 +3582,22 @@ class PromptViewModel: ObservableObject {
         _ identity: AgentProvisionalAdmissionIdentity,
         claim: AgentProvisionalAdmissionClaim,
         rollbackCheckpoint: ProvisionalAgentSessionTabRollbackCheckpoint,
-        manager: WorkspaceManagerViewModel
+        manager: WorkspaceManagerViewModel,
+        onDiscarded: (@MainActor @Sendable (UUID) -> Void)?
     ) async -> AgentAdmissionRecoveryOutcome {
         let outcome = await manager.recoverProvisionalAgentAdmission(identity)
         switch outcome {
+        case .ownershipChanged where onDiscarded != nil:
+            // Lost ownership is not proof of durable discard for a restricted helper.
+            let category: WorkspacePersistenceFailureCategory = .durabilityUncertain
+            claim.markBlockedForManualRecovery(category)
+            manager.recordAgentAdmissionRecoveryBlocked(identity, category: category, attempts: 0)
+            let blocked = AgentAdmissionRecoveryOutcome.blockedManual(category)
+            retainProvisionalAgentAdmissionRecovery(
+                identity, claim: claim, rollbackCheckpoint: rollbackCheckpoint,
+                initialOutcome: blocked, manager: manager, start: .blockedManual(category), onDiscarded: onDiscarded
+            )
+            return blocked
         case .recovered, .alreadyRecovered, .localOnly, .ownershipChanged:
             return outcome
         case .retryablePartial:
@@ -3591,7 +3607,8 @@ class PromptViewModel: ObservableObject {
                 rollbackCheckpoint: rollbackCheckpoint,
                 initialOutcome: outcome,
                 manager: manager,
-                start: .automatic
+                start: .automatic,
+                onDiscarded: onDiscarded
             )
         case let .failed(category):
             if category.isRetryableAgentAdmissionRecoveryFailure {
@@ -3601,7 +3618,8 @@ class PromptViewModel: ObservableObject {
                     rollbackCheckpoint: rollbackCheckpoint,
                     initialOutcome: outcome,
                     manager: manager,
-                    start: .automatic
+                    start: .automatic,
+                    onDiscarded: onDiscarded
                 )
             } else {
                 let blocked = AgentAdmissionRecoveryOutcome.blockedManual(category)
@@ -3617,7 +3635,8 @@ class PromptViewModel: ObservableObject {
                     rollbackCheckpoint: rollbackCheckpoint,
                     initialOutcome: blocked,
                     manager: manager,
-                    start: .blockedManual(category)
+                    start: .blockedManual(category),
+                    onDiscarded: onDiscarded
                 )
                 return blocked
             }
@@ -3634,7 +3653,8 @@ class PromptViewModel: ObservableObject {
                 rollbackCheckpoint: rollbackCheckpoint,
                 initialOutcome: outcome,
                 manager: manager,
-                start: .blockedManual(category)
+                start: .blockedManual(category),
+                onDiscarded: onDiscarded
             )
             return outcome
         }
@@ -3647,7 +3667,8 @@ class PromptViewModel: ObservableObject {
         rollbackCheckpoint: ProvisionalAgentSessionTabRollbackCheckpoint,
         initialOutcome: AgentAdmissionRecoveryOutcome,
         manager: WorkspaceManagerViewModel,
-        start: AgentAdmissionRetainedRecoveryStart
+        start: AgentAdmissionRetainedRecoveryStart,
+        onDiscarded: (@MainActor @Sendable (UUID) -> Void)?
     ) {
         manager.retainProvisionalAgentAdmissionRecovery(
             recoveryID: identity.recoveryID,
@@ -3694,11 +3715,18 @@ class PromptViewModel: ObservableObject {
                         checkpoint: rollbackCheckpoint,
                         manager: manager
                     )
+                    onDiscarded?(identity.recoveryID)
                     await notifyAgentAdmissionRecoveryCompletedForTesting(
                         identity,
                         outcome: outcome
                     )
                     return .complete(outcome)
+                case .ownershipChanged where onDiscarded != nil:
+                    let category: WorkspacePersistenceFailureCategory = .durabilityUncertain
+                    claim.markBlockedForManualRecovery(category)
+                    manager.recordAgentAdmissionRecoveryBlocked(identity, category: category, attempts: attempt + 1)
+                    await notifyAgentAdmissionRecoveryCompletedForTesting(identity, outcome: .blockedManual(category))
+                    return .blockedManual(category)
                 case .ownershipChanged:
                     claim.markComplete()
                     await rollbackProvisionalAgentSessionTab(

@@ -3,6 +3,7 @@ import MCP
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
+import RepoPromptMCPServer
 import RepoPromptSettingsCore
 import RepoPromptShared
 import RepoPromptVCS
@@ -447,6 +448,10 @@ struct AgentRunMCPToolService {
 
     func execute(args: [String: Value]) async throws -> Value {
         let op = normalizedString(args["op"])?.lowercased() ?? "wait"
+        if try MCPAgentRunComputerUse.requested(args, operation: op) {
+            try MCPAgentRunComputerUse.validateStartOptions(args)
+            return try await executeComputerUse(args: args, existingSessionID: nil)
+        }
         #if DEBUG
             if op != "start", args["_worktree_startup_benchmark_token"] != nil {
                 throw MCPError.invalidParams("The worktree startup benchmark token is only supported with agent_run op=start.")
@@ -458,13 +463,16 @@ struct AgentRunMCPToolService {
         switch op {
         case "start":
             return try await executeStart(args: args)
-        case "poll":
-            return try await executeWait(args: args, forcePoll: true)
-        case "wait":
-            return try await executeWait(args: args)
-        case "cancel":
-            return try await executeCancel(args: args)
+        case "poll", "wait", "cancel":
+            if let helperID = try await restrictedComputerUseTarget(in: args) {
+                return try await executeComputerUse(args: args, existingSessionID: helperID)
+            }
+            if op == "cancel" { return try await executeCancel(args: args) }
+            return try await executeWait(args: args, forcePoll: op == "poll")
         case "steer":
+            if let helperID = try await restrictedComputerUseTarget(in: args) {
+                return try await executeComputerUse(args: args, existingSessionID: helperID)
+            }
             do {
                 return try await executeSteer(args: args)
             } catch let OversightSteerRouting.required(metadata) {
@@ -480,6 +488,9 @@ struct AgentRunMCPToolService {
                 return try await forwardOversightSteer(args, metadata)
             }
         case "respond":
+            if try await restrictedComputerUseTarget(in: args) != nil {
+                throw MCPError.invalidRequest(ComputerUseHelperCoordinator.privatePromptMessage)
+            }
             return try await executeRespond(args: args)
         default:
             throw MCPError.invalidParams("Unsupported agent_run op '\(op)'. Use start, poll, wait, cancel, steer, or respond.")
@@ -544,6 +555,208 @@ struct AgentRunMCPToolService {
         )
     }
 
+    /// Point classification before generic activation or managed-link fallback. No tab is opened here.
+    private func restrictedComputerUseTarget(in args: [String: Value]) async throws -> UUID? {
+        guard let reference = normalizedString(args["session_id"]), let id = UUID(uuidString: reference),
+              let window = try? requireTargetWindow() else { return nil }
+        let evidence = await AgentSessionTargetOperationGuard.provenance(
+            for: id, agentModeVM: window.agentModeViewModel, workspace: window.workspaceManager.activeWorkspace
+        )
+        return evidence.isRestricted ? id : nil
+    }
+
+    private func executeComputerUse(args: [String: Value], existingSessionID: UUID?) async throws -> Value {
+        let operation = normalizedString(args["op"])?.lowercased() ?? "wait"
+        if operation == "steer" {
+            let allowed: Set = ["op", "session_id", "message", "wait", "timeout_seconds"]
+            guard args.keys.allSatisfy(allowed.contains) else {
+                throw MCPError.invalidParams(MCPAgentRunComputerUse.conflictingOptionsMessage)
+            }
+        }
+        let startsTurn = operation == "start" || operation == "steer"
+        let message = try startsTurn ? resolveMessage(args["message"], name: "message") : ""
+        let timeoutKey = operation == "steer" ? "timeout_seconds" : "timeout"
+        let timeout = try Self.resolvedStartTimeoutSeconds(args[timeoutKey], capturedDefaultWaitSeconds: Self.capturedDefaultWaitTimeoutSeconds())
+        guard let invocation = MCPInvocationContextBridge.current, case .network = invocation.origin,
+              let windowIdentity = invocation.dispatchAuthorization?.windowIdentity
+        else {
+            throw MCPError.invalidRequest(ComputerUseHelperCoordinator.exactParentMessage)
+        }
+        let targetWindow = try requireTargetWindow()
+        guard windowIdentity.windowID == targetWindow.windowID,
+              WindowStatesManager.shared.window(withID: windowIdentity.windowID) === targetWindow,
+              let route = await ServerNetworkManager.shared.issueComputerUseRouteCandidate(invocation: invocation)
+        else {
+            throw MCPError.invalidRequest(ComputerUseHelperCoordinator.exactParentMessage)
+        }
+        defer {
+            route.invalidate()
+            Task { await ServerNetworkManager.shared.finishComputerUseRouteCandidate(route) }
+        }
+        return try await withTaskCancellationHandler {
+            try await performComputerUse(
+                args: args, operation: operation, timeout: timeout, message: message,
+                existingSessionID: existingSessionID, targetWindow: targetWindow, route: route, metadata: invocation.metadata
+            )
+        } onCancel: { route.invalidate() }
+    }
+
+    private func performComputerUse(
+        args: [String: Value], operation: String, timeout: TimeInterval, message: String,
+        existingSessionID: UUID?, targetWindow: WindowState, route: MCPComputerUseRouteCandidate, metadata: MCPRequestMetadata
+    ) async throws -> Value {
+        let owner = targetWindow.agentModeViewModel
+        let endpoint = route.route.observerEndpoint
+        guard route.isCurrent, targetWindow.nsWindow != nil,
+              let workspace = targetWindow.workspaceManager.activeWorkspace,
+              !workspace.isSystemWorkspace, endpoint.workspaceID == workspace.id,
+              let parent = owner.sessions[endpoint.tabID], parent.runID == route.route.runID,
+              owner.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint,
+              let identity = parent.computerUseParentIdentity, identity.sessionID == endpoint.sessionID
+        else {
+            throw MCPError.invalidRequest(ComputerUseHelperCoordinator.exactParentMessage)
+        }
+        let settings = GlobalSettingsStore.shared
+        guard settings.computerUseHelperPolicy.enabled else { throw MCPError.invalidRequest(CodexComputerUseWorkflow.masterDisabledMessage) }
+        guard let grant = parent.computerUseParentGrant,
+              AppDomainRuntimeComposition.computerUseHelper.allows(grant, parent: identity)
+        else {
+            throw MCPError.invalidRequest(ComputerUseHelperCoordinator.consentMessage)
+        }
+        func requireObservationAuthority() throws {
+            guard !Task.isCancelled, route.mayReadResult, parent.runID == route.route.runID,
+                  parent.computerUseParentIdentity == identity,
+                  AppDomainRuntimeComposition.computerUseHelper.allows(grant, parent: identity)
+            else { throw MCPError.invalidRequest(ComputerUseHelperCoordinator.withdrawnMessage) }
+        }
+        if let existingSessionID, ["poll", "wait", "cancel"].contains(operation) {
+            guard let child = try? owner.authoritativeLiveSession(for: existingSessionID),
+                  child.purpose == AgentSession.computerUsePurpose, child.parentSessionID == identity.sessionID,
+                  route.isCurrent else { throw MCPError.invalidRequest(ComputerUseHelperCoordinator.exactParentMessage) }
+            if operation == "cancel" {
+                guard child.computerUseHelperAttempt?.parent === parent, route.accept({ true }) else {
+                    throw MCPError.invalidRequest(ComputerUseHelperCoordinator.exactParentMessage)
+                }
+                child.computerUseHelperAttempt?.revoke()
+                await owner.cancelAgentRun(tabID: child.tabID)
+            } else if operation == "wait", timeout > 0 {
+                let result = try await waitForInterestingState(
+                    sessionID: existingSessionID, agentModeVM: owner, metadata: metadata, timeoutSeconds: timeout,
+                    stage: "waiting", message: "Waiting for the started run to finish or request input...", workflow: nil
+                )
+                try requireObservationAuthority()
+                return result
+            }
+            try requireObservationAuthority()
+            return .object(Self.startExpirySnapshot(sessionID: existingSessionID, agentModeVM: owner).asObject())
+        }
+        guard let model = ComputerUseHelperModel.resolve(
+            saved: settings.computerUseHelperPolicy.model, in: targetWindow.apiSettingsViewModel.availableCodexModels
+        ) else { throw MCPError.invalidRequest(ComputerUseHelperCoordinator.unavailableMessage) }
+        try owner.mcpValidateAgentRunSpawnAllowed(sourceTabID: endpoint.tabID)
+        try await Self.requireWritableWorkspaceAuthority(
+            targetWindow.workspaceManager.domainAuthorityAdmissionIssue(for: workspace.id)
+        )
+        guard route.isCurrent, owner.sessions[endpoint.tabID] === parent,
+              parent.computerUseParentIdentity == identity, parent.computerUseParentGrant === grant,
+              owner.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint,
+              parent.runID == route.route.runID, targetWindow.workspaceManager.activeWorkspaceID == workspace.id
+        else {
+            throw MCPError.invalidRequest(ComputerUseHelperCoordinator.withdrawnMessage)
+        }
+        let attempt = try ComputerUseHelperAttempt(
+            owner: owner, parent: parent, identity: identity, grant: grant, model: model,
+            route: route, requiresDiscard: existingSessionID == nil
+        )
+        var activation: AgentModeViewModel.AgentMCPControlContext?
+        let sessionID: UUID
+        let delivery: AgentModeViewModel.MCPInstructionDispatch
+        do {
+            let existing = await AgentSessionDataService.shared.cachedRestrictedChild(of: identity.sessionID, for: workspace)
+            guard attempt.permitsPreparation else { throw MCPError.invalidRequest(ComputerUseHelperCoordinator.withdrawnMessage) }
+            if let existingSessionID {
+                guard existing == .unique(existingSessionID), let child = owner.openComputerUseTarget(sessionID: existingSessionID) else {
+                    throw MCPError.invalidRequest(ComputerUseHelperCoordinator.exactParentMessage)
+                }
+                // Compare the saved selection before restoration can normalize an unavailable model.
+                guard let saved = try await AgentSessionDataService.shared.metadataRecordForSessionID(existingSessionID, for: workspace),
+                      attempt.permitsPreparation, saved.id == existingSessionID, saved.workspaceID == workspace.id,
+                      saved.purpose == AgentSession.computerUsePurpose, saved.parentSessionID == identity.sessionID,
+                      saved.agentKindRaw == AgentProviderKind.codexExec.rawValue,
+                      model.matches(modelRaw: saved.agentModelRaw, effortRaw: saved.agentReasoningEffortRaw)
+                else {
+                    throw MCPError.invalidRequest(ComputerUseHelperCoordinator.unavailableMessage)
+                }
+                let hydrated = await owner.ensureSessionReady(tabID: child.tabID, reconnectActiveProviders: false)
+                guard attempt.permitsPreparation, hydrated === child, child.activeAgentSessionID == existingSessionID,
+                      child.purpose == AgentSession.computerUsePurpose, child.parentSessionID == identity.sessionID,
+                      child.selectedAgent == .codexExec,
+                      model.matches(modelRaw: child.selectedModelRaw, effortRaw: child.selectedReasoningEffortRaw),
+                      child.codexConversationID?.isEmpty == false, child.operationAdmissionFailureMessage == nil,
+                      !child.runState.isActive, child.agentTask == nil, child.pendingInstructions.isEmpty,
+                      child.codexController == nil, child.worktreeBindings == parent.worktreeBindings,
+                      attempt.install(on: child) else { throw MCPError.invalidRequest(ComputerUseHelperCoordinator.unavailableMessage) }
+                activation = try await owner.mcpActivateControlContext(
+                    forTabID: child.tabID, sessionID: existingSessionID, originatingConnectionID: route.route.connectionID,
+                    startPending: true, requireInactiveRunState: true, computerUseAttempt: attempt
+                )
+                sessionID = existingSessionID
+                delivery = try owner.enqueueComputerUseInstruction(message, sessionID: sessionID, attempt: attempt)
+            } else {
+                if case let .unique(id) = existing {
+                    attempt.abandonBeforeAcceptance(discardConfirmed: false)
+                    try requireObservationAuthority()
+                    return .object([
+                        "session_id": .string(id.uuidString), "status": .string("exists"),
+                        "message": .string("Computer Use helper exists. Open it in RepoPrompt, then steer it.")
+                    ])
+                }
+                guard existing == .absent else { throw MCPError.invalidRequest(ComputerUseHelperCoordinator.unavailableMessage) }
+                let target = try await owner.mcpResolveOrCreateSessionTarget(
+                    tabID: nil, sessionID: nil, createIfNeeded: true, sessionName: "Computer Use",
+                    parentSessionID: identity.sessionID, expectedWorkspaceID: workspace.id, creationKind: .computerUse(attempt)
+                )
+                attempt.provisionalTarget = target
+                guard let createdID = target.sessionID, attempt.permitsPreparation else {
+                    throw MCPError.invalidRequest(ComputerUseHelperCoordinator.withdrawnMessage)
+                }
+                let result = try await AgentExternalMCPRunStarter.startPreservingCallerBinding(
+                    target: target, message: message, metadata: metadata, agentModeVM: owner,
+                    agentRaw: AgentProviderKind.codexExec.rawValue, modelRaw: model.model, reasoningEffortRaw: model.effort.rawValue,
+                    dispatchInstruction: { id, _, text, _, vm in
+                        try vm.enqueueComputerUseInstruction(text, sessionID: id, attempt: attempt)
+                    },
+                    computerUseAttempt: attempt
+                )
+                sessionID = createdID
+                delivery = result.delivery
+            }
+        } catch {
+            if let activation, let existingSessionID {
+                _ = await owner.mcpDeactivateOwnedControlContext(sessionID: existingSessionID, expectedContext: activation)
+            }
+            let discardConfirmed: Bool = if let target = attempt.provisionalTarget {
+                await owner.mcpDiscardSessionTarget(target) == .complete
+            } else {
+                false
+            }
+            attempt.abandonBeforeAcceptance(discardConfirmed: discardConfirmed)
+            throw error
+        }
+        let detach = existingSessionID == nil ? parseBool(args["detach"]) == true : parseBool(args["wait"]) == false
+        if detach || timeout <= 0 {
+            try requireObservationAuthority()
+            return .object(Self.startExpirySnapshot(sessionID: sessionID, agentModeVM: owner).asObject())
+        }
+        let result = try await waitForInterestingState(
+            sessionID: sessionID, agentModeVM: owner, metadata: metadata, timeoutSeconds: timeout,
+            stage: existingSessionID == nil ? "starting" : "steering",
+            message: "Waiting for the started run to finish or request input...", workflow: nil, initialDelivery: delivery
+        )
+        try requireObservationAuthority()
+        return result
+    }
+
     static func startExpiryValue(sessionID: UUID, agentModeVM: AgentModeViewModel) -> Value {
         let snapshot = startExpirySnapshot(sessionID: sessionID, agentModeVM: agentModeVM)
         var object = snapshot.asObject()
@@ -553,15 +766,21 @@ struct AgentRunMCPToolService {
 
     static func startExpirySnapshot(sessionID: UUID, agentModeVM: AgentModeViewModel) -> AgentRunMCPSnapshot {
         guard let live = agentModeVM.mcpSnapshot(sessionID: sessionID) else { return .expired(sessionID: sessionID) }
-        if let session = agentModeVM.mcpRuntime.controlledWriter(sessionID: sessionID)?.session,
-           let epoch = session.mcpControlContext?.currentEpoch
-        {
-            let ownership = session.runState.isActive
-                ? session.activeRunOwnership
-                : session.lastTerminalCommitRevision?.ownership
-            // Preparation alone leaves prior-run IDs/text visible; only this turn's attempt owns them.
-            if ownership?.turnEpoch == epoch, live.runID != nil || !live.isStartupPendingForMCPWait {
+        if let session = agentModeVM.mcpRuntime.controlledWriter(sessionID: sessionID)?.session {
+            if session.purpose == AgentSession.computerUsePurpose,
+               !session.mcpFollowUpRunPending, session.activeRunOwnership == nil, !session.terminalCommitInProgress,
+               live.status == .failed || live.status == .cancelled
+            {
                 return live
+            }
+            if let epoch = session.mcpControlContext?.currentEpoch {
+                let ownership = session.runState.isActive
+                    ? session.activeRunOwnership
+                    : session.lastTerminalCommitRevision?.ownership
+                // Preparation alone leaves prior-run IDs/text visible; only this turn's attempt owns them.
+                if ownership?.turnEpoch == epoch, live.runID != nil || !live.isStartupPendingForMCPWait {
+                    return live
+                }
             }
         }
         return AgentRunMCPSnapshot(
@@ -1498,7 +1717,7 @@ struct AgentRunMCPToolService {
         else { throw AgentSessionTargetOperationGuard.denialError(sessionID: target.sessionID) }
         let provenance: DomainAgentSessionTargetProvenance = session.hasLoadedPersistedState
             ? AgentSessionTargetOperationGuard.provenance(
-                for: target.sessionID, loadedParentSessionID: session.parentSessionID
+                for: target.sessionID, loadedParentSessionID: session.parentSessionID, purpose: session.purpose
             )
             : .unknown(targetSessionID: target.sessionID)
         try AgentSessionTargetOperationGuard.require(
@@ -3683,17 +3902,18 @@ struct AgentRunMCPToolService {
             targetWindow: targetWindow,
             resolveSpawnParentSessionID: resolveSpawnParentSessionID
         )
-        guard caller != .administrativePrincipal else { return }
         let workspace = targetWindow.workspaceManager.activeWorkspace
         for sessionID in sessionIDs {
+            let provenance = await AgentSessionTargetOperationGuard.provenance(
+                for: sessionID, agentModeVM: agentModeVM, workspace: workspace
+            )
+            let reference = (sessionIDs.count == 1 ? reference : nil) ?? sessionID.uuidString
+            // Restricted sessions use exact-parent UUID ingress only. A batch, alias or
+            // administrative caller must not reach generic snapshot or link forwarding.
+            guard !provenance.isRestricted else { throw AgentSessionTargetOperationGuard.denialError(reference: reference) }
             do {
-                try await AgentSessionTargetOperationGuard.require(
-                    operation: operation,
-                    caller: caller,
-                    sessionID: sessionID,
-                    reference: sessionIDs.count == 1 ? reference : nil,
-                    agentModeVM: agentModeVM,
-                    workspace: workspace
+                try AgentSessionTargetOperationGuard.require(
+                    operation: operation, caller: caller, provenance: provenance, reference: reference
                 )
             } catch {
                 if operation == .runSteer, caller.agentSessionID != nil, forwardOversightSteer != nil {

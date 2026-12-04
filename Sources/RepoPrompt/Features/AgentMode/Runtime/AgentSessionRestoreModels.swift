@@ -23,6 +23,7 @@ struct AgentSessionIndexEntry: Identifiable, Equatable {
     var periodicIdleWakeEnabled: Bool = false
     var periodicIdleWakeIntervalSeconds: Int = AgentSessionLinkPeriodicWakeInterval.defaultSeconds
     var parentSessionID: UUID?
+    var purpose: String?
     var createdByOverseerSessionID: UUID?
     /// Mutable organizational placement; `nil` follows spawn provenance.
     var organizationalParentID: UUID?

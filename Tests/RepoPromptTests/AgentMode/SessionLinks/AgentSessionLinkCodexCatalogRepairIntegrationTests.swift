@@ -805,7 +805,14 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             }
         }
 
+        func testKeepAliveOnlyInvitesQuietCloseWithCurrentToolProofAndNoOrdinaryWork() async throws {
+            try await MCPSharedServerTestLease.shared.withLease { _ in
+                try await self.exerciseLiveDiscovery(w0fProvider: .claudeCode, w2Probe: .periodicQuiet)
+            }
+        }
+
         private enum W2Probe {
+            case periodicQuiet
             case coldCatalogOverlap
             case repeatDisplay(tools: Int)
             case scale(stamps: Bool, diagnostic: Bool)
@@ -1597,6 +1604,8 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                         try await w2CatalogProof(window: window, session: observer, provider: provider, endpoint: endpoint, route: route, runID: runID, withdraw: withdraw, replaced: replaced, ordinaryCandidate: ordinaryCandidate)
                     case .lateAttention:
                         try await w2LateAttention(window: window, session: observer, target: target, endpoint: endpoint)
+                    case .periodicQuiet:
+                        try await exercisePeriodicQuietHandoff(window: window, session: observer, endpoint: endpoint, provider: provider, connection: connection, runID: runID)
                     case .catalogCost:
                         try await w2CatalogCost(window: window, session: observer, provider: provider, endpoint: endpoint, runID: runID, inactiveTabID: targetTab)
                     }
@@ -3412,6 +3421,74 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             }
         }
 
+        private func exercisePeriodicQuietHandoff(
+            window: WindowState, session: AgentTabSession, endpoint: DomainAgentSessionLinkEndpointIdentity,
+            provider: HeldDiscoveryProvider, connection: PersistentMCPTestEndpoint, runID: UUID
+        ) async throws {
+            let vm = window.agentModeViewModel
+            let runtime = vm.linkExecutionRuntime
+            let manager = ServerNetworkManager.shared
+            var originalProjection = try XCTUnwrap(vm.agentSessionLinkRunCatalogProjectionByEndpoint[endpoint])
+            let originalLiveness = vm.agentSessionLinkPeriodicObserverIsLive
+            let originalEnabled = session.oversight.periodicIdleWakeEnabled
+            vm.agentSessionLinkPeriodicObserverIsLive = { $0 == endpoint }
+            session.oversight.periodicIdleWakeEnabled = true
+            defer {
+                session.oversight.pendingAutoWake = nil
+                session.oversight.periodicIdleWakeEnabled = originalEnabled
+                vm.agentSessionLinkPeriodicObserverIsLive = originalLiveness
+                vm.agentSessionLinkRunCatalogProjectionByEndpoint[endpoint] = originalProjection
+            }
+            session.appendItem(.user("Earlier request", sequenceIndex: session.nextSequenceIndex))
+            session.appendItem(.assistant("Earlier answer", sequenceIndex: session.nextSequenceIndex))
+            session.runState = .completed
+            vm.refreshDerivedTranscriptState(for: session, publishActivePresentation: false)
+            for (hasCatalog, hasWork) in [(false, false), (true, true), (true, false)] {
+                if !hasCatalog {
+                    await manager.debugSetReturnedCatalogToolsForTesting(Self.w0fReturnedShape(copies: 0))
+                    _ = try await provider.listTools()
+                    vm.agentSessionLinkRunCatalogProjectionByEndpoint[endpoint] = originalProjection
+                } else if hasWork {
+                    await manager.debugSetReturnedCatalogToolsForTesting(Self.w0fReturnedShape())
+                    _ = try await provider.listTools()
+                    originalProjection = try XCTUnwrap(vm.agentSessionLinkRunCatalogProjectionByEndpoint[endpoint])
+                }
+                let wakeID = UUID()
+                let dispatch = AgentSessionLinkPromptDispatchID.claudeNativeSend(UUID())
+                session.oversight.pendingAutoWake = .init(
+                    wakeID: wakeID, observerEndpoint: endpoint, queueEpoch: nil, queueRevision: 0,
+                    wakeFingerprint: nil, admissionBasis: .periodic, attemptedFingerprint: nil,
+                    physicalOutcome: .notAttempted, phase: .preparingDispatch, task: nil
+                )
+                let context = AgentSessionLinkDispatchContext(session: session, dispatchID: dispatch)
+                XCTAssertTrue(context.isPeriodic)
+                let owner = session.beginRunAttempt(source: "periodic-quiet-fixture")
+                let proof = await runtime.agentSessionLinkProveProviderInput(for: session, claim: nil)
+                XCTAssertTrue(runtime.agentSessionLinkAcquireAutoWakePhysicalDispatch(for: session, dispatchID: dispatch))
+                if hasWork { session.noteAcceptedTaskInput() }
+                let released = runtime.agentSessionLinkHandoffProviderInput(for: session, dispatchID: dispatch, claim: nil, proof: proof)
+                let expectedQuiet = hasCatalog && !hasWork
+                XCTAssertFalse(released.mustAbortDispatch)
+                XCTAssertNil(released.claim)
+                XCTAssertEqual(
+                    released.message(AgentMessage(systemPrompt: "fixture", userMessage: AgentSessionLinkExecutionRuntime.periodicWakeMessage)).userMessage.contains("If this routine wake needs no action or reply, call self_noop and end the turn without text."),
+                    expectedQuiet
+                )
+                XCTAssertEqual(session.quietLedger.routineWakeID(owner: owner), expectedQuiet ? wakeID : nil)
+                runtime.acceptAgentSessionLinkDispatch(session: session, context: context, claim: nil)
+                XCTAssertNil(session.oversight.pendingAutoWake)
+                if expectedQuiet {
+                    try await w2RegisteredTerminal(
+                        window: window, session: session, connection: connection, runID: runID,
+                        delayed: false, nativeResult: true, closing: false, leading: false,
+                        cancel: false, w3Owner: owner
+                    )
+                } else {
+                    XCTAssertTrue(session.endRunAttempt(ifCurrent: owner, source: "periodic-quiet-fixture"))
+                }
+            }
+        }
+
         func w2RoutineClaim(
             window: WindowState, session: AgentTabSession, endpoint: DomainAgentSessionLinkEndpointIdentity,
             localRead: Bool, ordinaryCandidate: Bool = false
@@ -3437,7 +3514,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             let claim = try XCTUnwrap(vm.linkExecutionRuntime.agentSessionLinkPromptClaimOutcome(for: session, dispatchID: dispatch).claim)
             vm.agentSessionLinkRunCatalogProjectionByEndpoint[endpoint] = projection
             XCTAssertEqual(claim.routineQuietCheckIn, !ordinaryCandidate)
-            XCTAssertEqual(claim.fragment.contains("Nothing needed? Call self_noop."), !ordinaryCandidate)
+            XCTAssertEqual(claim.fragment.contains("If this routine wake needs no action or reply, call self_noop and end the turn without text."), !ordinaryCandidate)
             let owner = session.beginRunAttempt(source: "W2.production-proof-fixture")
             session.quietLedger.markRoutineWake(owner: owner, wakeID: wake)
             if !ordinaryCandidate { session.oversight.pendingAutoWake?.phase = .dispatching }
@@ -3474,7 +3551,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             XCTAssertFalse(released.mustAbortDispatch)
             XCTAssertFalse(try XCTUnwrap(released.claim).routineQuietCheckIn)
             XCTAssertEqual(released.claim?.passive?.receipt.deliveredAttentionOccurrences, [attention.occurrence])
-            XCTAssertFalse(released.text("").contains("Nothing needed? Call self_noop."))
+            XCTAssertFalse(released.text("").contains("If this routine wake needs no action or reply, call self_noop and end the turn without text."))
             XCTAssertTrue(session.quietLedger.hasOrdinaryOccurrence(owner: owner), "The actual attention-bearing release, not the earlier reservation, decides quiet qualification")
         }
 
@@ -3546,7 +3623,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                 _ = try await capturing.streamAgentMessage(released.message(AgentMessage(systemPrompt: "fixture", userMessage: "routine")), runID: runID)
                 let messages = await capturing.messages
                 XCTAssertEqual(messages.count, 1)
-                XCTAssertEqual(messages[0].userMessage.contains("Nothing needed? Call self_noop."), !withdraw)
+                XCTAssertEqual(messages[0].userMessage.contains("If this routine wake needs no action or reply, call self_noop and end the turn without text."), !withdraw)
                 XCTAssertEqual(released.claim?.routineQuietCheckIn, !withdraw)
                 if withdraw {
                     let stillHeld = await manager.debugIsRunCatalogPublicationBeforeMainActorSuspended()
@@ -3628,7 +3705,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                     let finished = clock.now
                     XCTAssertFalse(released.mustAbortDispatch)
                     XCTAssertEqual(released.claim, original)
-                    XCTAssertTrue(released.fragment?.contains("Nothing needed? Call self_noop.") == true)
+                    XCTAssertTrue(released.fragment?.contains("If this routine wake needs no action or reply, call self_noop and end the turn without text.") == true)
                     if sample >= 5 {
                         claimMS.append(ms(start.duration(to: claimedAt)))
                         proofMS.append(ms(claimedAt.duration(to: provedAt)))
@@ -3718,7 +3795,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                       window.agentModeViewModel.agentSessionLinkRunCatalogProjectionByEndpoint[endpoint]?.projectionRevision == sample.projectionRevision,
                       manager.hasLiveProviderInputConnection(token)
                 else { return nil }
-                return "Nothing needed? Call self_noop."
+                return "If this routine wake needs no action or reply, call self_noop and end the turn without text."
             }
             func assertNoQuietRepair() {
                 guard kind == .codexExec else { return }
@@ -3729,7 +3806,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                 XCTAssertEqual(observer.runID, runID)
             }
             let supportedHint = await hint(positive, owner: owner)
-            XCTAssertEqual(supportedHint, "Nothing needed? Call self_noop.")
+            XCTAssertEqual(supportedHint, "If this routine wake needs no action or reply, call self_noop and end the turn without text.")
             let acknowledgement = try await provider.callSelfNoop()
             let callObject = try MCPExportWatchdogIntegrationTests.responseObject(from: acknowledgement)
             let callResult = try XCTUnwrap(callObject["result"] as? [String: Any])
@@ -3781,7 +3858,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             _ = try await provider.listTools()
             let restored = try await w0fProjection(manager, runID)
             let restoredHint = await hint(restored, owner: successor)
-            XCTAssertEqual(restoredHint, "Nothing needed? Call self_noop.")
+            XCTAssertEqual(restoredHint, "If this routine wake needs no action or reply, call self_noop and end the turn without text.")
             let nativeAfter = await provider.heldTurnSnapshot
             XCTAssertEqual(nativeAfter, nativeBefore)
             XCTAssertEqual(codexRecorder.events, codexBefore)

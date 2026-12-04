@@ -1113,6 +1113,7 @@ package enum MCPDomainCanonicalToolDefinitions {
         else {
             preconditionFailure("Invalid canonical MCP domain tool definitions")
         }
+        definitions.insert(selfConfigureWakeDefinition, at: insertion)
         definitions.insert(AgentSelfNoopTool.definition, at: insertion)
         definitions.insert(agentSelfDefinition, at: insertion)
         if let linkIndex = definitions.firstIndex(where: { $0.name == MCPWindowToolName.agentSessionLink }) {
@@ -1215,6 +1216,21 @@ package enum MCPDomainCanonicalToolDefinitions {
             ])
         ]),
         annotations: .init(readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false)
+    )
+
+    private static let selfConfigureWakeDefinition = MCPDomainToolDefinition(
+        name: MCPWindowToolName.selfConfigureWake,
+        description: "Set your chat's wake settings. Omitted fields stay unchanged. Auto-wake fields are for overseers only. Routine delay 0 means no delay. Keep-alive changes can increase model usage.",
+        inputSchema: .object([
+            "type": .string("object"), "minProperties": .int(1), "additionalProperties": .bool(false),
+            "properties": .object([
+                "auto_wake_on_updates": .object(["type": .string("boolean")]),
+                "routine_interval_seconds": .object(["type": .string("integer"), "enum": .array([0, 60, 180, 300, 600, 900, 1800, 3600, 10800].map(Value.int))]),
+                "keep_alive_enabled": .object(["type": .string("boolean")]),
+                "keep_alive_interval_seconds": .object(["type": .string("integer"), "enum": .array([600, 1800, 3600, 7200, 10800, 21600, 43200, 86400].map(Value.int))])
+            ])
+        ]),
+        annotations: .init(readOnlyHint: false, destructiveHint: false, openWorldHint: true)
     )
 
     private static let agentSelfDefinition = MCPDomainToolDefinition(
@@ -1546,6 +1562,18 @@ package enum MCPDomainCanonicalToolDefinitions {
         )
     }
 
+    private static func agentRunComputerUseSchema(_ input: Value) -> Value {
+        guard case var .object(schema) = input,
+              case var .object(properties)? = schema["properties"]
+        else { preconditionFailure("Missing canonical agent_run properties") }
+        properties[MCPAgentRunComputerUse.parameter] = .object([
+            "type": .string("boolean"),
+            "description": .string(MCPAgentRunComputerUse.description)
+        ])
+        schema["properties"] = .object(properties)
+        return .object(schema)
+    }
+
     private static func canonicalizeGlobalSemantics(
         _ definition: MCPDomainToolDefinition
     ) -> MCPDomainToolDefinition {
@@ -1582,7 +1610,7 @@ package enum MCPDomainCanonicalToolDefinitions {
                 MCPDomainToolDefinition(
                     name: definition.name,
                     description: description,
-                    inputSchema: definition.inputSchema,
+                    inputSchema: agentRunComputerUseSchema(definition.inputSchema),
                     annotations: definition.annotations,
                     isEnabledByDefault: definition.isEnabledByDefault
                 )

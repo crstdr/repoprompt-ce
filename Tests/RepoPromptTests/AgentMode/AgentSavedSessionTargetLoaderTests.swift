@@ -107,7 +107,9 @@ final class AgentSavedSessionTargetLoaderTests: XCTestCase {
                 sessionID: sessionID, workspaces: [original],
                 readRecord: { _, _ in
                     current.name = "Renamed"
-                    if move { current = current.withRegisteredDocumentURL(moved) }
+                    if move {
+                        current = current.withRegisteredDocumentURL(moved)
+                    }
                     return nil
                 },
                 currentMetadata: { _ in .init(entry: self.entry(sessionID, tab.id), isAuthoritative: false) },

@@ -443,7 +443,7 @@ final class ACPPermissionScopeTests: XCTestCase {
             let responses = try String(contentsOf: record, encoding: .utf8).split(separator: "\n")
             XCTAssertEqual(responses.count, 1 + followUpKinds.count, "Exactly one wire response per request")
             let outcomes = try responses.map { try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: String]) }
-            return (approvalRequested, try XCTUnwrap(outcomes.first), outcomes.dropFirst().compactMap { $0["optionId"] })
+            return try (approvalRequested, XCTUnwrap(outcomes.first), outcomes.dropFirst().compactMap { $0["optionId"] })
         } catch {
             await controller.shutdown()
             throw error
@@ -1258,6 +1258,30 @@ final class CodexApprovalChoiceTests: XCTestCase {
                 XCTAssertNil(CodexAgentModeCoordinator.buildApprovalResult(decision: decision, request: target), malformed)
             }
         }
+    }
+
+    func testRestrictedSessionWithholdsPromptAndRefusesPreviouslyObservedResponse() async throws {
+        let context = try await makeContext()
+        let viewModel = context.window.agentModeViewModel
+        let session = context.session
+        session.selectedAgent = .codexExec
+        let approval = try parsedRequest(Self.plainCommand)
+        install(approval, in: context)
+        let observed = try XCTUnwrap(viewModel.mcpRuntime.mcpPendingInteraction(for: session))
+        session.purpose = AgentSession.computerUsePurpose
+
+        XCTAssertNil(viewModel.mcpRuntime.mcpPendingInteraction(for: session))
+        let sessionID = try XCTUnwrap(session.activeAgentSessionID)
+        do {
+            _ = try await viewModel.mcpResolvePendingInteraction(
+                sessionID: sessionID, interactionID: observed.id, payload: payload("accept", nil)
+            )
+            XCTFail("Remote response must not consume a private prompt")
+        } catch let MCPError.invalidParams(message) {
+            XCTAssertEqual(message, "Computer Use helper prompts require the user in RepoPrompt.")
+        }
+        XCTAssertEqual(session.pendingApproval, approval)
+        XCTAssertEqual(session.runState, .waitingForApproval)
     }
 
     func testCheckedApplyPreservesRejectedRequestsAndRecordsOnlyAllowedWireResponses() async throws {

@@ -512,7 +512,7 @@ final class MCPCompactToolCatalogTests: XCTestCase {
     }
 
     func testSerializedEagerDefinitionsStaySmall() throws {
-        let native = try ["self_compact", "self_noop", "set_status"].map { name in
+        let native = try ["self_compact", "self_noop", "set_status", "self_configure_wake"].map { name in
             let tool = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: name))
             return MCP.Tool(name: tool.name, description: tool.description, inputSchema: tool.inputSchema, annotations: tool.annotations.mcpAnnotations)
         }
@@ -521,6 +521,11 @@ final class MCPCompactToolCatalogTests: XCTestCase {
         let projection = MCPCompactToolCatalog.project(native, compact: true, enabled: true)
         let data = try encoder.encode(projection)
         XCTAssertEqual(projection.count, 5)
+        XCTAssertFalse(projection.contains { $0.name == "self_configure_wake" })
+        let wake = try XCTUnwrap(native.last)
+        let wakeData = try encoder.encode(wake)
+        XCTAssertLessThan(wakeData.count, 850)
+        print("Self wake definition fixture: \(String(decoding: wakeData, as: UTF8.self))")
         // Check the actual production encoder output. The sanitized fixture is also
         // captured in the test log for the o200k_base comparison in the release gate.
         XCTAssertLessThan(data.count, 2271)
