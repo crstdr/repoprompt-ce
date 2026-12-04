@@ -30,13 +30,17 @@ struct AgentSessionAttachmentPlacement {
 final class AgentSessionAttachmentRuntime {
     static let activeSendRefusalMessage = "Files are still attached to your draft. Send them after this turn finishes."
 
-    static func activeSendRefusal(for session: AgentTabSession, attachments: [AgentFileAttachment]) -> String? {
+    static func activeSendRefusal(
+        for session: AgentTabSession,
+        attachments: [AgentFileAttachment],
+        allowsClaudeWaitingRestart: Bool = false
+    ) -> String? {
         guard !attachments.isEmpty,
               session.runState.isActive || session.activeRunOwnership != nil || session.terminalCommitInProgress
         else { return nil }
         // Claude's wait-tool restart already sends a new turn with the original files.
-        if session.runState == .waitingForUser, session.selectedAgent.usesClaudeNativeRuntime,
-           !session.terminalCommitInProgress { return nil }
+        if allowsClaudeWaitingRestart, session.runState == .waitingForUser,
+           session.selectedAgent.usesClaudeNativeRuntime, !session.terminalCommitInProgress { return nil }
         // Active paths cannot own a file-bearing payload independently of the current turn's cleanup.
         return activeSendRefusalMessage
     }

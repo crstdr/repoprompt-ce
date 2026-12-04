@@ -15108,7 +15108,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         if let message = session.operationAdmissionFailureMessage {
             return .blocked(message: message)
         }
-        if let message = AgentSessionAttachmentRuntime.activeSendRefusal(for: session, attachments: attachmentsToSend) {
+        if let message = AgentSessionAttachmentRuntime.activeSendRefusal(for: session, attachments: attachmentsToSend, allowsClaudeWaitingRestart: true) {
             return .blocked(message: message)
         }
         guard AgentModelCatalog.isAgentAvailable(session.selectedAgent, availability: agentAvailabilityContext) else {
@@ -15924,7 +15924,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         scheduledProviderSwitchSubmission: ((Task<UserTurnSubmissionResult, Never>) -> Void)? = nil
     ) -> UserTurnSubmissionResult {
         guard repromptedText == nil || (isLocalComposerInput && managedTurn == nil) else { return .blocked(message: "Re-prompt is local composer input only.") }
-        if let message = AgentSessionAttachmentRuntime.activeSendRefusal(for: session, attachments: attachmentsToSend) {
+        if let message = AgentSessionAttachmentRuntime.activeSendRefusal(for: session, attachments: attachmentsToSend, allowsClaudeWaitingRestart: true) {
             return .blocked(message: message)
         }
         let trimmedText = repromptedText ?? originalText
@@ -16557,7 +16557,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                     #if DEBUG
                         defer { test_claudeAttachmentRestartFinished?() }
                     #endif
-                    @MainActor func restoreIfStopped() {
+                    @MainActor func restoreUnsentRestart(message: String = "This scheduled run was cancelled by Stop.") {
                         guard sessions[tabID] === session,
                               session.persistentSessionBindingIdentity == producerStopFence.binding
                         else { return }
@@ -16573,11 +16573,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                             taggedFiles: taggedFilesToSend,
                             selectedWorkflow: restorationSelectedWorkflow,
                             selectedWorkflowMutationGeneration: restorationSelectedWorkflowMutationGeneration,
-                            message: "This scheduled run was cancelled by Stop."
+                            message: message
                         )
                     }
                     guard sessions[tabID] === session, producerStopFence.permitsStart(of: session) else {
-                        restoreIfStopped()
+                        restoreUnsentRestart()
                         return
                     }
                     await cancelAgentRun(tabID: tabID, origin: .internalLifecycle)
@@ -16589,11 +16589,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                           session.persistentSessionBindingIdentity == producerStopFence.binding,
                           session.stopState.cancellationCount == producerStopFence.cancellationCount + 1
                     else {
-                        restoreIfStopped()
+                        restoreUnsentRestart()
                         return
                     }
                     let resumedFence = AgentRunStartStopFence(session: session)
-                    await startAgentRun(
+                    let outcome = await startAgentRun(
                         tabID: tabID,
                         initialMessage: wrappedText,
                         attachments: attachmentsToSend,
@@ -16602,6 +16602,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                         directStartOptions: AgentDirectRunStartOptions(skipsSlashExpansion: providerSkipsSlashExpansion, stopFence: resumedFence, localComposerCandidate: localComposerCandidate, initialUserItemID: userItem.id, restorationDraftText: restorationDraftText),
                         providerSwitchPreparation: acceptedSwitchPreparation
                     )
+                    if case let .preDispatchRejected(message)? = outcome { restoreUnsentRestart(message: message) }
                 }
                 return UserTurnSubmissionResult.submitted
             }
@@ -16640,7 +16641,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             composerStart?.retainProducer()
             Task {
                 defer { composerStart?.releaseProducer() }
-                await startAgentRun(
+                let outcome = await startAgentRun(
                     tabID: tabID,
                     initialMessage: wrappedText,
                     attachments: attachmentsToSend,
@@ -16649,6 +16650,18 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                     directStartOptions: AgentDirectRunStartOptions(skipsSlashExpansion: providerSkipsSlashExpansion, stopFence: producerStopFence, localComposerCandidate: localComposerCandidate, initialUserItemID: userItem.id, restorationDraftText: restorationDraftText),
                     providerSwitchPreparation: acceptedSwitchPreparation
                 )
+                if case let .preDispatchRejected(message)? = outcome, isLocalComposerInput, !attachmentsToSend.isEmpty,
+                   sessions[tabID] === session, session.persistentSessionBindingIdentity == producerStopFence.binding
+                {
+                    restoreRejectedManualSubmissionComposerState(
+                        repromptedText: repromptedText, tabID: tabID, session: session,
+                        draftText: composerStart?.didRestoreDraft == true || draftRuntime.text(for: tabID) == restorationDraftText
+                            ? "" : restorationDraftText,
+                        attachments: attachmentsToSend, taggedFiles: taggedFilesToSend,
+                        selectedWorkflow: restorationSelectedWorkflow,
+                        selectedWorkflowMutationGeneration: restorationSelectedWorkflowMutationGeneration, message: message
+                    )
+                }
             }
         } else if let route = activeProviderSteeringRoute(for: session, attachments: attachmentsToSend) {
             let accepted = submitActiveProviderSteering(

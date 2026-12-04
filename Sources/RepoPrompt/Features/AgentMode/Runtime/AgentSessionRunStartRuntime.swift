@@ -146,7 +146,13 @@ final class AgentSessionRunStartRuntime {
             guard await resources.validate() else { return false }
             return !Task.isCancelled && isCurrent() && periodicStartIsCurrent() && fence.permitsStart(of: session)
         }
+        func activeFileRefusal() -> CodexAgentModeCoordinator.NativeSendOutcome? {
+            guard let message = AgentSessionAttachmentRuntime.activeSendRefusal(for: session, attachments: attachments) else { return nil }
+            startOutcome?.recordStartFailure(message: message)
+            return .preDispatchRejected(message: message)
+        }
         guard await admitHostResources(originalStopFence) else { return nil }
+        if let refusal = activeFileRefusal() { return refusal }
         var preparedClaudeEvents: ClaudeAttemptEventReservation?
         var claudeEventsTransferred = false
         defer {
@@ -177,6 +183,7 @@ final class AgentSessionRunStartRuntime {
                 }
             }
             guard await admitHostResources(originalStopFence) else { return nil }
+            if let refusal = activeFileRefusal() { return refusal }
             // The resource authority hop can admit a new provider adoption. Do not reserve
             // events or steer through that operation's preparation ownership.
             guard claudeCoordinator.pendingProviderAdoption(for: session) == nil else {
@@ -228,6 +235,7 @@ final class AgentSessionRunStartRuntime {
         }
         await environment.prepareSession(session)
         guard isCurrent(), originalStopFence.permitsStart(of: session) else { return nil }
+        if let refusal = activeFileRefusal() { return refusal }
         if let message = session.operationAdmissionFailureMessage {
             startOutcome?.recordStartFailure(message: message)
             return .failed(message: message)
@@ -413,6 +421,7 @@ final class AgentSessionRunStartRuntime {
             recordClaudeStartRefusal()
             return nil
         }
+        if let refusal = activeFileRefusal() { return refusal }
         AgentSessionProviderInputRuntime.recordTaggedFileFailures(taggedFileFailures, session: session, scope: owner)
         candidateTransferred = true
         claudeEventsTransferred = true

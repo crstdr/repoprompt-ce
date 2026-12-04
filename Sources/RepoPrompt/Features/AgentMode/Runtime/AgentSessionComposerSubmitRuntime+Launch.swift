@@ -172,12 +172,10 @@ extension AgentSessionComposerSubmitRuntime {
             } else {
                 .preDispatchRejected(message: "The originating session changed before provider dispatch.")
             }
-            // Ordinary non-Codex startup keeps its retained-row settlement. An active-file
-            // refusal is definitely pre-dispatch and still owes the composer its input.
-            let activeFileRefused: Bool = if case let .preDispatchRejected(message)? = result {
-                message == AgentSessionAttachmentRuntime.activeSendRefusalMessage
-            } else { false }
-            if agent == .codexExec || activeFileRefused {
+            // Ordinary non-Codex startup keeps its retained-row settlement. A file-bearing
+            // input explicitly refused before dispatch still owes the composer its input.
+            let filesRefused: Bool = if case .preDispatchRejected? = result { !turn.attachments.isEmpty } else { false }
+            if agent == .codexExec || filesRefused {
                 let message: String? = switch result {
                 case let .preDispatchRejected(message)?: message
                 case .cancelled?: "Codex send was cancelled before provider dispatch."
@@ -186,7 +184,7 @@ extension AgentSessionComposerSubmitRuntime {
                 if let message, owner.membership(of: session)?.identity == membership.identity {
                     if rollbackCanonicalPublication(turn, claim: claim, message: message) {
                         rejectedPresentation?(message)
-                    } else if activeFileRefused, owner.membership(of: session)?.identity == membership.identity {
+                    } else if filesRefused, owner.membership(of: session)?.identity == membership.identity {
                         // Streaming may invalidate row rollback without taking ownership of unsent files.
                         let draft = claim.cancellation.didRestoreDraft || session.draftText == turn.draftText
                             ? "" : (claim.cancellation.takeOwedDraftForRecovery() ?? turn.draftText)

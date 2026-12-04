@@ -818,10 +818,6 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
 
             let existing = AgentChatItem.user("confirmed", sequenceIndex: fixture.session.nextSequenceIndex)
             fixture.session.appendItem(existing)
-            let image = AgentFileAttachment(
-                source: .localFile(path: "/tmp/superseded-catalog-image.png"),
-                title: "superseded-catalog-image.png"
-            )
             let taggedFile = AgentTaggedFileAttachment(
                 relativePath: "Sources/Feature/Superseded.swift",
                 displayName: "Superseded.swift"
@@ -833,7 +829,6 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
             )
             let expanded = await fixture.viewModel.augmentUserMessageForProviderSend("fixture precondition", taggedFileAttachments: [taggedFile], session: fixture.session)
             XCTAssertTrue(expanded.contains(content), "The route test must really admit the explicitly attached file: \(expanded)")
-            fixture.session.pendingFileAttachments = [image]
             fixture.session.pendingTaggedFileAttachments = [taggedFile]
             fixture.session.selectedWorkflow = workflow
             let rawDraft = "  restore exact superseded input  "
@@ -869,7 +864,6 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
             }
             XCTAssertEqual(fixture.session.items.filter { $0.kind == .user }.map(\.id), [existing.id])
             XCTAssertEqual(fixture.viewModel.draftRuntime.text(for: fixture.tabID), rawDraft)
-            XCTAssertEqual(fixture.session.pendingFileAttachments, [image])
             XCTAssertEqual(fixture.session.pendingTaggedFileAttachments, [taggedFile])
             XCTAssertEqual(fixture.session.selectedWorkflow, workflow)
             XCTAssertEqual(fixture.viewModel.selectedWorkflow, workflow)

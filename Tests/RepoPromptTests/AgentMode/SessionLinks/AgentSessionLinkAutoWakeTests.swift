@@ -285,6 +285,38 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertTrue(session.pendingHandoff.isStagedForSend)
     }
 
+    func testFileBearingClaudeStartupRefusesIfAnotherRunStartsDuringPreparation() async throws {
+        let f = try fixture()
+        let session = f.session
+        session.selectedAgent = .claudeCode
+        session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: f.endpoint.sessionID, workspaceID: f.endpoint.workspaceID))
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        var otherRun: AgentRunOwnership?
+        let environment = AgentSessionRunStartRuntime.Environment(
+            currentWorkspaceID: { f.endpoint.workspaceID },
+            prepareSession: { exact in
+                otherRun = exact.beginRunAttempt(source: "test.claude.concurrentStart")
+                exact.runState = .running
+            },
+            availabilityFailure: { _ in nil },
+            bindSession: { .init(sessionID: $0.activeAgentSessionID!, creation: nil) },
+            providerSwitchRefusal: { _ in "Unexpected switch" },
+            input: AgentSessionProviderInputRuntime(skillCatalog: AgentSkillCatalog()),
+            workspacePaths: { [] }, inputWorkspace: { _ in nil }, initialThreadInput: { _ in nil },
+            composition: { preconditionFailure("The refused startup must not reach a provider") }
+        )
+        let attachment = AgentFileAttachment(source: .localFile(path: "/tmp/pending-image.png"))
+        let result = await f.scope.startup.start(
+            session: session, initialMessage: "Unsent files", attachments: [attachment],
+            claudeCoordinator: .init(windowID: 401, workspacePathProvider: { _ in nil }),
+            links: f.runtime, environment: environment
+        )
+        guard case let .preDispatchRejected(message)? = result else { return XCTFail("Expected a pre-dispatch file refusal") }
+        XCTAssertEqual(message, AgentSessionAttachmentRuntime.activeSendRefusalMessage)
+        XCTAssertEqual(session.activeRunOwnership, try XCTUnwrap(otherRun))
+        XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty)
+    }
+
     func testStartupDoesNotAcknowledgeAReboundAttemptAfterInputSuspension() async throws {
         for change in ["binding", "reacquired", "workspace", "retirement", "stop"] {
             let f = try fixture()
