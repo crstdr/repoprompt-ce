@@ -459,19 +459,22 @@ extension OracleViewModel {
         activateInUI: Bool = true,
         setActiveForTab: Bool = true,
         agentModeSessionID: UUID? = nil,
-        agentModeRunID: UUID? = nil
+        agentModeRunID: UUID? = nil,
+        reservedID: UUID? = nil
     ) async throws -> ChatSession {
         let safeName = ChatSession.validatedName(name ?? "")
         let createdID = await startNewChatSession(
+            id: reservedID ?? UUID(),
             name: safeName,
             tabID: tabID,
             agentModeSessionID: agentModeSessionID,
             agentModeRunID: agentModeRunID,
             activateInUI: activateInUI,
-            setActiveForTab: setActiveForTab
+            setActiveForTab: setActiveForTab,
+            reuseBlankSession: reservedID == nil
         )
 
-        guard let id = createdID ?? currentSessionID,
+        guard let id = createdID ?? (reservedID == nil ? currentSessionID : nil),
               let session = sessions.first(where: { $0.id == id })
         else {
             throw ChatToolError.internalError("Failed to create chat session")
@@ -763,7 +766,9 @@ extension OracleViewModel {
         agentModeSessionID: UUID? = nil,
         agentModeRunID: UUID? = nil,
         implicitSessionID: UUID? = nil,
-        contextBuilderScope: ContextBuilderOracleLaneScope? = nil
+        contextBuilderScope: ContextBuilderOracleLaneScope? = nil,
+        reserveNewChat: Bool = false,
+        admitSend: ((UUID) async throws -> Void)? = nil
     ) async throws -> UUID {
         try contextBuilderScope?.checkpoint()
         if let activeWorkspace = workspaceManager.activeWorkspace {
@@ -772,14 +777,18 @@ extension OracleViewModel {
         let resolvedTabID = tabID ?? promptViewModel.activeComposeTabID
 
         if forceNew {
+            let reserved = reserveNewChat ? UUID() : nil
+            if let reserved { try await admitSend?(reserved) }
             let new = try await createSession(
                 named: desiredName,
                 tabID: resolvedTabID,
                 activateInUI: activateInUI,
                 setActiveForTab: true,
                 agentModeSessionID: agentModeSessionID,
-                agentModeRunID: agentModeRunID
+                agentModeRunID: agentModeRunID,
+                reservedID: reserved
             )
+            if reserved == nil { try await admitSend?(new.id) }
             return new.id
         }
 
@@ -793,6 +802,7 @@ extension OracleViewModel {
             )
 
             try contextBuilderScope?.checkpoint()
+            try await admitSend?(existing.id)
             await applyOracleOwnerIfNeeded(
                 sessionID: existing.id,
                 tabID: resolvedTabID,
@@ -807,7 +817,7 @@ extension OracleViewModel {
                !newName.isEmpty,
                newName != existing.name
             {
-                renameSession(id: existing.id, newName: ChatSession.validatedName(newName))
+                renameSession(id: existing.id, newName: ChatSession.validatedName(newName), reservedSend: reserveNewChat)
             }
             return existing.id
         }
@@ -828,6 +838,7 @@ extension OracleViewModel {
         }
 
         if let candidate = implicitCandidate {
+            try await admitSend?(candidate.id)
             await applyOracleOwnerIfNeeded(
                 sessionID: candidate.id,
                 tabID: resolvedTabID,
@@ -839,19 +850,23 @@ extension OracleViewModel {
                !newName.isEmpty,
                newName != candidate.name
             {
-                renameSession(id: candidate.id, newName: ChatSession.validatedName(newName))
+                renameSession(id: candidate.id, newName: ChatSession.validatedName(newName), reservedSend: reserveNewChat)
             }
             return candidate.id
         }
 
+        let reserved = reserveNewChat ? UUID() : nil
+        if let reserved { try await admitSend?(reserved) }
         let new = try await createSession(
             named: desiredName ?? "New Chat",
             tabID: resolvedTabID,
             activateInUI: activateInUI,
             setActiveForTab: true,
             agentModeSessionID: agentModeSessionID,
-            agentModeRunID: agentModeRunID
+            agentModeRunID: agentModeRunID,
+            reservedID: reserved
         )
+        if reserved == nil { try await admitSend?(new.id) }
         return new.id
     }
 
@@ -868,7 +883,8 @@ extension OracleViewModel {
         onQueryCreated: ((UUID) -> Void)? = nil,
         onProgress: ((_ text: String, _ reasoning: String?) -> Void)? = nil,
         backgroundJob: OracleBackgroundInvocationRegistry.Job? = nil,
-        backgroundLaneIndex: Int = 0
+        backgroundLaneIndex: Int? = 0,
+        standaloneTurnID: UUID? = nil
     ) async throws
         -> [String: Value]
     {
@@ -946,6 +962,8 @@ extension OracleViewModel {
         // ────────── 3. Resolve chat session ──────────
         let tabID = tabContext?.tabID ?? promptVM.activeComposeTabID
         let shouldActivate = shouldActivateOracleSendSession(tabContext: tabContext, promptVM: promptVM)
+        var foregroundPreparation: UUID?
+        defer { if let foregroundPreparation { endOracleSendPreparation(foregroundPreparation) } }
         let chatID = try await locateOrCreateChat(
             chatIdIn,
             desiredName: chatName,
@@ -955,7 +973,26 @@ extension OracleViewModel {
             agentModeSessionID: tabContext?.agentModeSessionID,
             agentModeRunID: tabContext?.agentModeRunID,
             implicitSessionID: implicitSessionID,
-            contextBuilderScope: contextBuilderScope
+            contextBuilderScope: contextBuilderScope,
+            reserveNewChat: standaloneTurnID != nil,
+            admitSend: { id in
+                let registry = OracleBackgroundInvocationRegistry.shared
+                if let standaloneTurnID, let backgroundJob {
+                    guard !self.oracleChatDeletionIDs.contains(id), !self.isSessionStreaming(id),
+                          !self.hasOracleSendPreparation(id) else { throw OracleBackgroundInvocationRegistry.RegistryError.busy }
+                    try backgroundJob.reserveSingle(.init(chatID: id, turnID: standaloneTurnID), mode: mode) { [weak self] in
+                        await self?.drainStandaloneAutosaves(chatID: id)
+                    }
+                    try await backgroundJob.preparedSingle()
+                    try Task.checkCancellation()
+                } else {
+                    guard registry.singleReservation(chatID: id) == nil else {
+                        throw ChatToolError.invalidParams("Oracle work is busy. Collect its result before continuing.")
+                    }
+                    self.beginOracleSendPreparation(id)
+                    foregroundPreparation = id
+                }
+            }
         )
         try contextBuilderScope?.checkpoint()
         pinSession(chatID)
@@ -1009,10 +1046,29 @@ extension OracleViewModel {
                 oracleAttachments: attachments,
                 completionPolicy: contextBuilderScope == nil ? .interactive : .contextBuilderStrict,
                 contextBuilderScope: contextBuilderScope,
-                onQueryCreated: onQueryCreated,
+                onQueryCreated: { id in
+                    if let standaloneTurnID, id == standaloneTurnID, let backgroundJob {
+                        do {
+                            try backgroundJob.registerSingleQuery(
+                                identity: .init(sessionID: chatID, queryID: id),
+                                isCurrent: { [weak self] in self?.backgroundOracleQueryIsCurrent($0) == true },
+                                cancel: { [self] identity in
+                                    await cancelAIResponse(
+                                        in: identity.sessionID,
+                                        skipPartialParseAndSave: true,
+                                        cleanupOwnerIsCurrent: { self.backgroundOracleQueryIsCurrent(identity) },
+                                        preserveGlobalRetryTask: true
+                                    )
+                                }
+                            )
+                        } catch { backgroundJob.cancelExecution() }
+                    }
+                    onQueryCreated?(id)
+                },
                 onProgress: onProgress,
                 backgroundJob: backgroundJob,
-                backgroundLaneIndex: backgroundLaneIndex
+                backgroundLaneIndex: backgroundLaneIndex,
+                standaloneTurnID: standaloneTurnID
             )
         }
         let queryId: UUID?
@@ -1025,6 +1081,10 @@ extension OracleViewModel {
         #else
             queryId = await send()
         #endif
+        if let id = foregroundPreparation {
+            endOracleSendPreparation(id)
+            foregroundPreparation = nil
+        }
         guard let queryId else {
             // No query exists to clear the label this call set above.
             clearMCPSessionUIState(for: chatID)
@@ -1667,19 +1727,26 @@ extension MCPOracleToolService {
         OracleBackgroundInvocationRegistry.shared
     }
 
-    func startBackgroundOracle(args: [String: Value], tabContext: OracleViewModel.OracleSendTabContext, caller: OracleBackgroundCaller, invocationID: UUID) async throws -> Value {
+    func startBackgroundOracle(args: [String: Value], tabContext: OracleViewModel.OracleSendTabContext, caller: OracleBackgroundCaller, invocationID: UUID, publicationHandoff: MCPToolPublicationHandoff? = nil) async throws -> Value {
         guard caller.admitsStart else { return Self.backgroundEnvelope(.unsupported, reason: "session") }
         let registry = backgroundRegistry
         let context = OracleViewModel.backgroundOracleContext(tabContext)
         let profile = GlobalSettingsStore.shared.effectiveAgentModelsProfile(workspaceID: caller.owner.workspaceID)
+        if let alias = args["chat_id"]?.stringValue,
+           let id = UUID(uuidString: alias) ?? oracleVM.sessions.first(where: { $0.shortID == alias && $0.composeTabID == caller.owner.binding.tabID })?.id,
+           registry.singleReservation(chatID: id) != nil
+        {
+            return Self.backgroundEnvelope(.busy, reference: registry.liveSingle(chatID: id, owner: caller.owner), caller: caller)
+        }
         do {
             let prepared = try await oracleVM.prepareConfiguredOracleRoster(args: args, promptVM: promptVM, tabContext: context, capturedProfile: profile, freezeGroupLanes: true)
-            guard prepared.isGrouped else { return Self.backgroundEnvelope(.unsupported, reason: "group") }
             guard caller.admitsStart else { return Self.backgroundEnvelope(.unsupported, reason: "session") }
             if let group = prepared.existingGroup, let busy = authorizedLiveBackground(groupID: group.group.id, caller: caller) {
                 return Self.backgroundEnvelope(.busy, reference: busy.reference, caller: caller)
             }
-            let admits = { caller.admitsStart && oracleVM.oracleBackgroundHistoryAdmissionIsOpen(workspaceID: caller.owner.workspaceID, groupID: prepared.existingGroup?.group.id) }
+            let admits: @MainActor @Sendable () -> Bool = { [oracleVM, groupID = prepared.existingGroup?.group.id] in
+                caller.admitsStart && oracleVM.oracleBackgroundHistoryAdmissionIsOpen(workspaceID: caller.owner.workspaceID, groupID: groupID)
+            }
             guard admits() else { return Self.backgroundEnvelope(.busy, caller: caller) }
             if let previous = caller.session.oracleBackgroundOwner, previous != caller.owner, !registry.isDrained(previous) {
                 return Self.backgroundEnvelope(.busy, caller: caller)
@@ -1690,12 +1757,29 @@ extension MCPOracleToolService {
             // Install only after preparation/validation, without a suspension before registry reservation.
             // A different binding's outstanding drain must never lose its session Stop pointer.
             caller.session.oracleBackgroundOwner = caller.owner
-            let reference = try await registry.start(owner: caller.owner, runID: caller.runID, invocationID: invocationID, admissionIsCurrent: admits) { [oracleVM, promptVM, window = caller.window] job in
+            let reference = try await registry.start(owner: caller.owner, runID: caller.runID, invocationID: invocationID, admissionIsCurrent: admits, publicationHandoff: publicationHandoff) { [oracleVM, promptVM, window = caller.window] job in
                 // The worker owns captured composition independently of parent-run disposal.
                 defer { withExtendedLifetime(window) {} }
-                _ = try await oracleVM.executePreparedOracleGroup(prepared, args: args, promptVM: promptVM, tabContext: context, backgroundJob: job)
+                if prepared.isGrouped {
+                    _ = try await oracleVM.executePreparedOracleGroup(prepared, args: args, promptVM: promptVM, tabContext: context, backgroundJob: job)
+                } else {
+                    do {
+                        _ = try await oracleVM.tool_chatSend(
+                            args: args, promptVM: promptVM, tabContext: context,
+                            resolvedExecution: prepared.singleExecution, implicitSessionID: prepared.singleSessionID,
+                            backgroundJob: job, backgroundLaneIndex: nil, standaloneTurnID: OracleBackgroundContract.makeStandaloneTurnID()
+                        )
+                    } catch {
+                        job.recordSingleOutcome(job.isCancellationRequested ? .cancelled : .failed)
+                        throw error
+                    }
+                }
             }
             var receipt = Self.backgroundIdentity(reference, caller: caller)
+            if case .single = reference.target {
+                receipt["status"] = .string("running")
+                return .object(receipt)
+            }
             receipt.merge([
                 "status": .string("running"), "chat_id": .string(reference.members[0].publicChatID),
                 "oracle_count": .int(reference.members.count), "mode": args["mode"] ?? .string("chat"),
@@ -1730,6 +1814,11 @@ extension MCPOracleToolService {
     }
 
     func backgroundBusyContinuation(chatID: String, caller: OracleBackgroundCaller) async -> Value? {
+        if let id = UUID(uuidString: chatID) ?? oracleVM.sessions.first(where: { $0.shortID == chatID && $0.composeTabID == caller.owner.binding.tabID })?.id,
+           backgroundRegistry.singleReservation(chatID: id) != nil
+        {
+            return Self.backgroundEnvelope(.busy, reference: backgroundRegistry.liveSingle(chatID: id, owner: caller.owner), caller: caller)
+        }
         guard let owner = try? OracleViewModel.oracleGroupOwner(workspaceID: caller.owner.workspaceID, tabID: caller.owner.binding.tabID),
               let lookup = try? OracleMemberLookup(publicChatID: chatID),
               let group = try? await oracleVM.oracleConversationStore.load(member: lookup, owner: owner),
@@ -1740,7 +1829,10 @@ extension MCPOracleToolService {
     }
 
     func executeBackgroundOracleControl(args: [String: Value], invocation: ToolInvocationContext, cancel: Bool) async throws -> Value {
-        let allowed = cancel ? ["op", "oracle_group_id", "oracle_turn_id"] : ["op", "oracle_group_id", "oracle_turn_id", "chat_id", "include_finished"]
+        let standaloneCancel = cancel && args["oracle_group_id"] == nil && args["chat_id"] != nil
+        let allowed = if cancel {
+            standaloneCancel ? ["op", "chat_id", "oracle_turn_id"] : ["op", "oracle_group_id", "oracle_turn_id"]
+        } else { ["op", "oracle_group_id", "oracle_turn_id", "chat_id", "include_finished"] }
         let unsupported = args.keys.filter { !$0.hasPrefix("_") && !allowed.contains($0) }.sorted()
         if !unsupported.isEmpty {
             throw MCPError.invalidParams("\(cancel ? askOracleToolName : oracleChatLogToolName) only accepts: \(allowed.joined(separator: ", ")). Unsupported args: \(unsupported.joined(separator: ", "))")
@@ -1753,11 +1845,21 @@ extension MCPOracleToolService {
             guard let text = value.stringValue, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw OracleBackgroundContract.invalid("chat_id", expected: "non-empty string") }
             chatID = text.trimmingCharacters(in: .whitespacesAndNewlines)
         } else { chatID = nil }
-        if cancel, groupID == nil || turnID == nil { throw OracleBackgroundContract.invalidConstraint("cancel needs both Oracle IDs") }
+        let singleChatID = (groupID == nil && turnID.map { OracleBackgroundContract.isStandaloneTurnID($0.rawValue) } == true)
+            ? chatID.flatMap(UUID.init(uuidString:)) : nil
+        if standaloneCancel, singleChatID == nil {
+            throw OracleBackgroundContract.invalidConstraint("cancel needs oracle_turn_id and full chat_id UUID")
+        }
+        if cancel, !standaloneCancel, groupID == nil || turnID == nil {
+            throw OracleBackgroundContract.invalidConstraint("cancel needs both Oracle IDs")
+        }
         if turnID != nil, groupID == nil, chatID == nil { throw OracleBackgroundContract.invalidConstraint("turn ID needs group ID or chat_id") }
         if args["include_finished"] != nil, groupID != nil || chatID != nil || turnID != nil { throw OracleBackgroundContract.invalidConstraint("include_finished needs no selector") }
         guard let caller = try await backgroundCaller(args: args, invocation: invocation, tool: cancel ? askOracleToolName : oracleChatLogToolName), caller.isCurrent else {
             return Self.backgroundEnvelope(.unsupported, reason: "session")
+        }
+        if let singleChatID, let turnID {
+            return await controlStandaloneBackground(.init(chatID: singleChatID, turnID: turnID.rawValue), caller: caller, cancel: cancel)
         }
         if groupID == nil, chatID == nil {
             return backgroundList(caller: caller, includeFinished: includeFinished)
@@ -1873,7 +1975,8 @@ extension MCPOracleToolService {
     private func backgroundReloadPublished(reference: OracleBackgroundInvocationRegistry.Reference, caller: OracleBackgroundCaller) async -> Value {
         do {
             let owner = try OracleViewModel.oracleGroupOwner(workspaceID: caller.owner.workspaceID, tabID: caller.owner.binding.tabID)
-            let loaded = try await oracleVM.oracleConversationStore.load(groupID: reference.groupID, owner: owner)
+            guard let groupID = reference.groupID else { return Self.backgroundEnvelope(.unavailable, caller: caller) }
+            let loaded = try await oracleVM.oracleConversationStore.load(groupID: groupID, owner: owner)
             guard caller.isCurrent else { return Self.backgroundEnvelope(.notFound, caller: caller) }
             guard let document = loaded, let turn = document.turns.first(where: { $0.id == reference.turnID }),
                   turn.backgroundExecution == reference.provenance,
@@ -1904,6 +2007,79 @@ extension MCPOracleToolService {
         return true
     }
 
+    private func controlStandaloneBackground(
+        _ handle: OracleBackgroundInvocationRegistry.SingleHandle, caller: OracleBackgroundCaller, cancel: Bool
+    ) async -> Value {
+        let registry = backgroundRegistry
+        func liveResult() -> Value? {
+            if oracleVM.oracleChatDeletionIDs.contains(handle.chatID) {
+                return Self.backgroundEnvelope(.notFound, caller: caller)
+            }
+            if let item = registry.singleSnapshot(handle, owner: caller.owner) {
+                if !cancel { return .object(Self.standaloneBackgroundSnapshot(item, caller: caller, includeAnswer: true)) }
+                guard item.phase.isLive else { return Self.backgroundEnvelope(.notRunning, reference: item.reference, caller: caller) }
+                guard (try? registry.cancel(owner: caller.owner, reference: item.reference)) == true else {
+                    return Self.backgroundEnvelope(.notFound, caller: caller)
+                }
+                return Self.backgroundEnvelope(.cancelling, reference: item.reference, caller: caller)
+            }
+            if cancel { return Self.backgroundEnvelope(.notFound, caller: caller) }
+            if let owner = registry.singleReservation(chatID: handle.chatID) {
+				return Self.backgroundEnvelope(owner == caller.owner ? .unavailable : .notFound, caller: caller)
+            }
+            return nil
+        }
+        if let result = liveResult() { return result }
+        guard let workspace = oracleVM.workspaceManager.activeWorkspace,
+              workspace.id == caller.owner.workspaceID else { return Self.backgroundEnvelope(.notFound, caller: caller) }
+        let saved = await oracleVM.chatData.recoverStandaloneTurn(
+            chatID: handle.chatID, turnID: handle.turnID, workspace: workspace,
+            tabID: caller.owner.binding.tabID, agentSessionID: caller.owner.binding.sessionID
+        )
+        guard caller.isCurrent else { return Self.backgroundEnvelope(.notFound, caller: caller) }
+        if let result = liveResult() { return result }
+        let identity: [String: Value] = ["chat_id": .string(handle.chatID.uuidString), "oracle_turn_id": .string(handle.turnID.uuidString), "answer_ready": .bool(false)]
+        switch saved {
+        case .notFound:
+            return Self.backgroundEnvelope(.notFound, caller: caller)
+        case .interrupted:
+            guard case var .object(result) = Self.backgroundEnvelope(.interrupted, caller: caller) else { preconditionFailure() }
+            result.merge(identity) { _, value in value }
+            return .object(result)
+        case let .saved(text):
+            var result = identity
+            result["status"] = .string("recovered")
+            result["saved_text"] = .string(text)
+            result["message"] = .string("Saved assistant text; completion is unverified.")
+            return .object(result)
+        }
+    }
+
+    private static func standaloneBackgroundSnapshot(
+        _ item: OracleBackgroundInvocationRegistry.Snapshot, caller: OracleBackgroundCaller, includeAnswer: Bool
+    ) -> [String: Value] {
+        var result = backgroundIdentity(item.reference, caller: caller)
+        result["answer_ready"] = .bool(false)
+        switch item.phase {
+        case .preparing, .awaitingHandoff, .running: result["status"] = .string("running")
+        case .cancelling: result["status"] = .string("cancelling")
+        case .orphaned: result["status"] = .string("unavailable")
+        case .settled:
+            switch item.singleOutcome {
+            case let .completed(answer, saved):
+                result["status"] = .string("completed")
+                result["answer_ready"] = .bool(true)
+                if includeAnswer { result["answer"] = .string(answer) }
+                if !saved { result["message"] = .string("Final save failed; recovery after restart may be unavailable.") }
+            case .cancelled: result["status"] = .string("cancelled")
+            case .failed, nil:
+                result["status"] = .string("unavailable")
+                result["message"] = .string("Oracle did not complete this turn. Start a new call if needed.")
+            }
+        }
+        return result
+    }
+
     private func backgroundList(caller: OracleBackgroundCaller, includeFinished: Bool) -> Value {
         let snapshot = backgroundRegistry.snapshot(for: caller.owner, includeFinished: includeFinished)
         let open = snapshot.invocations.filter(\.phase.isLive)
@@ -1914,6 +2090,9 @@ extension MCPOracleToolService {
             "retention_limit": .int(OracleBackgroundInvocationRegistry.inactiveSessionLimit), "history_truncated": .bool(snapshot.historyTruncated),
             "backend": .string("app"), "context_id": .string(caller.owner.binding.tabID.uuidString), "agent_session_id": .string(caller.owner.binding.sessionID.uuidString),
             "turns": .array(snapshot.invocations.map { item in
+                if case .single = item.reference.target {
+                    return .object(Self.standaloneBackgroundSnapshot(item, caller: caller, includeAnswer: false))
+                }
                 var turn = Self.backgroundIdentity(item.reference, caller: caller)
                 turn["status"] = .string(item.phase == .orphaned ? "unavailable" : item.phase == .cancelling ? "cancelling" : item.phase.isLive ? "running" : item.groupStatus?.rawValue ?? "unavailable")
                 turn["lanes"] = .array(item.reference.members.map { member in
@@ -1937,14 +2116,21 @@ extension MCPOracleToolService {
     }
 
     static func backgroundIdentity(_ reference: OracleBackgroundInvocationRegistry.Reference, caller: OracleBackgroundCaller) -> [String: Value] {
-        [
-            "oracle_group_id": .string(reference.groupID.rawValue.uuidString),
+        var identity: [String: Value] = [
             "oracle_turn_id": .string(reference.turnID.rawValue.uuidString),
             "agent_session_id": .string(reference.provenance.agentSessionID.uuidString),
             "agent_run_id": .string(reference.provenance.agentRunID.uuidString),
             "backend": .string("app"),
             "context_id": .string(caller.owner.binding.tabID.uuidString)
         ]
+        switch reference.target {
+        case let .grouped(id, _, _): identity["oracle_group_id"] = .string(id.rawValue.uuidString)
+        case let .single(handle, mode):
+            identity["chat_id"] = .string(handle.chatID.uuidString)
+            identity["mode"] = .string(mode)
+            identity["oracle_count"] = .int(1)
+        }
+        return identity
     }
 
     static func backgroundEnvelope(_ code: OracleBackgroundContract.ResultCode, reference: OracleBackgroundInvocationRegistry.Reference? = nil, caller: OracleBackgroundCaller? = nil, reason: String? = nil) -> Value {
@@ -1957,7 +2143,10 @@ extension MCPOracleToolService {
         if [.busy, .notFound, .notRunning, .cancelling, .unavailable].contains(code) {
             var args: [String: Value] = ["op": .string("collect")]
             if let reference {
-                args["oracle_group_id"] = .string(reference.groupID.rawValue.uuidString)
+                switch reference.target {
+                case let .grouped(id, _, _): args["oracle_group_id"] = .string(id.rawValue.uuidString)
+                case let .single(handle, _): args["chat_id"] = .string(handle.chatID.uuidString)
+                }
                 args["oracle_turn_id"] = .string(reference.turnID.rawValue.uuidString)
             }
             object["next_action"] = .object(["tool": .string("oracle_chat_log"), "arguments": .object(args)])

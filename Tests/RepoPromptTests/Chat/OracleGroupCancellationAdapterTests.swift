@@ -4,7 +4,7 @@ import MCP
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
-import RepoPromptMCPServer
+@testable import RepoPromptMCPServer
 import RepoPromptSettingsCore
 @testable import RepoPromptWorkspaceContext
 import XCTest
@@ -360,12 +360,10 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
                 XCTAssertEqual(stale.objectValue?["reason"]?.stringValue, "session")
                 scopeAvailable = true
                 XCTAssertEqual(window.oracleViewModel.sessions.map(\.id), before)
-                for (extra, reason): ([String: Value], String) in [(["export_response": .bool(true)], "export"), (["additional_oracles": .array([])], "group")] {
-                    let refusal = try await service.executeAskOracle(args: args.merging(extra) { _, new in new }, invocationContext: invocation())
-                    XCTAssertEqual(refusal.objectValue?["code"]?.stringValue, "oracle_background_unsupported")
-                    XCTAssertEqual(refusal.objectValue?["reason"]?.stringValue, reason)
-                    XCTAssertEqual(window.oracleViewModel.sessions.map(\.id), before)
-                }
+                let refusal = try await service.executeAskOracle(args: args.merging(["export_response": .bool(true)]) { _, new in new }, invocationContext: invocation())
+                XCTAssertEqual(refusal.objectValue?["code"]?.stringValue, "oracle_background_unsupported")
+                XCTAssertEqual(refusal.objectValue?["reason"]?.stringValue, "export")
+                XCTAssertEqual(window.oracleViewModel.sessions.map(\.id), before)
                 do { _ = try await service.executeAskOracle(args: args.merging(["background": .string("true")]) { _, new in new }, invocationContext: invocation())
                     XCTFail("Wrong type must refuse")
                 } catch let MCPError.invalidParams(message) { XCTAssertEqual(message, "Invalid background; expected boolean.") }
@@ -480,7 +478,7 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
                 }
                 window.oracleViewModel.sessions = original
             }
-            let loaded = try await store.load(groupID: live.reference.groupID, owner: canonicalOwner)
+            let loaded = try await store.load(groupID: XCTUnwrap(live.reference.groupID), owner: canonicalOwner)
             let saved = try XCTUnwrap(loaded)
             XCTAssertEqual(saved.turns.last?.state, .terminal, "The drain includes canonical publication")
             // Deletion acquires the same group claim: success also proves runtime claim release.
@@ -642,8 +640,8 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         let canonicalOwner = try OracleViewModel.oracleGroupOwner(workspaceID: workspaceID, tabID: session.tabID)
         addTeardownBlock {
             let store = AppDomainRuntimeComposition.shared.oracleConversationStore
-            await registry.drainGroup(reference.groupID).value
-            if let saved = try await store.load(groupID: reference.groupID, owner: canonicalOwner) {
+            try await registry.drainGroup(XCTUnwrap(reference.groupID)).value
+            if let saved = try await store.load(groupID: XCTUnwrap(reference.groupID), owner: canonicalOwner) {
                 try await store.delete(groupID: saved.group.id, owner: canonicalOwner, expectedRevision: saved.revision)
             }
         }
@@ -671,7 +669,7 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         XCTAssertTrue(accepted)
         XCTAssertTrue(registry.isDrained(owner))
         XCTAssertNil(session.activeRunAttemptID)
-        let saved = try await AppDomainRuntimeComposition.shared.oracleConversationStore.load(groupID: reference.groupID, owner: canonicalOwner)
+        let saved = try await AppDomainRuntimeComposition.shared.oracleConversationStore.load(groupID: XCTUnwrap(reference.groupID), owner: canonicalOwner)
         XCTAssertEqual(saved?.turns.last?.results.map(\.status), [.completed, .cancelled])
         XCTAssertEqual(saved?.turns.last?.results.first?.response, "completed answer")
     }
@@ -790,8 +788,8 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         let canonicalOwner = try OracleViewModel.oracleGroupOwner(workspaceID: workspaceID, tabID: session.tabID)
         addTeardownBlock {
             let store = AppDomainRuntimeComposition.shared.oracleConversationStore
-            await registry.drainGroup(reference.groupID).value
-            if let saved = try await store.load(groupID: reference.groupID, owner: canonicalOwner) {
+            try await registry.drainGroup(XCTUnwrap(reference.groupID)).value
+            if let saved = try await store.load(groupID: XCTUnwrap(reference.groupID), owner: canonicalOwner) {
                 try await store.delete(groupID: saved.group.id, owner: canonicalOwner, expectedRevision: saved.revision)
             }
         }
@@ -887,7 +885,7 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
                 XCTAssertTrue(registry.isDrained(owner))
                 XCTAssertNil(viewModel.composerOracleBackgroundCancelTarget(tabID: session.tabID))
                 XCTAssertNil(viewModel.ui.composer.props.backgroundCancelTarget)
-                let document = try await AppDomainRuntimeComposition.shared.oracleConversationStore.load(groupID: reference.groupID, owner: canonicalOwner)
+                let document = try await AppDomainRuntimeComposition.shared.oracleConversationStore.load(groupID: XCTUnwrap(reference.groupID), owner: canonicalOwner)
                 XCTAssertEqual(document?.turns.last?.results.map(\.status), [.completed, .cancelled])
                 XCTAssertEqual(document?.turns.last?.results.first?.response, "before primary answer")
                 return
@@ -898,7 +896,7 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
             await switchProvider.cancelSwitchSessions()
             XCTAssertTrue(registry.admissionIsClosed(for: owner))
             XCTAssertTrue(registry.isDrained(owner), "Workspace cancellation must join the accepted group before replacing its catalog")
-            let saved = try await AppDomainRuntimeComposition.shared.oracleConversationStore.load(groupID: reference.groupID, owner: canonicalOwner)
+            let saved = try await AppDomainRuntimeComposition.shared.oracleConversationStore.load(groupID: XCTUnwrap(reference.groupID), owner: canonicalOwner)
             XCTAssertEqual(saved?.turns.last?.state, .terminal)
             XCTAssertEqual(saved?.turns.last?.results.map(\.status), [.cancelled, .cancelled])
             var successor = WorkspaceModel(name: "Catalog successor", repoPaths: [])
@@ -1026,7 +1024,7 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
             }, exportOracleResponse: { _ in throw CancellationError() }
         )
         let invocation = ToolInvocationContext.trustedLocal(toolName: "oracle_chat_log", metadata: .init(connectionID: connectionID, clientName: "oracle-catalog-fixture", windowID: window.windowID, invocationID: UUID()))
-        let handle: [String: Value] = ["op": .string("collect"), "oracle_group_id": .string(reference.groupID.rawValue.uuidString), "oracle_turn_id": .string(reference.turnID.rawValue.uuidString)]
+        let handle: [String: Value] = try ["op": .string("collect"), "oracle_group_id": .string(XCTUnwrap(reference.groupID).rawValue.uuidString), "oracle_turn_id": .string(reference.turnID.rawValue.uuidString)]
         // Failure inspection must remain non-blocking even when the strict waiter has no outcome.
         if !allFinalized {
             let stranded = try await service.executeOracleChatLog(args: handle, invocationContext: invocation)
@@ -1276,7 +1274,7 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
             awareness.reserve(session: session, providerID: ObjectIdentifier(provider), registry: registry)
         }
         let first = try XCTUnwrap(reserve())
-        XCTAssertEqual(first.text, "Oracle: 1 open, 0 answers ready [g:\(reference.groupID.rawValue.uuidString)/t:\(reference.turnID.rawValue.uuidString)]")
+        XCTAssertEqual(first.text, try "Oracle: 1 open, 0 answers ready [g:\(XCTUnwrap(reference.groupID).rawValue.uuidString)/t:\(reference.turnID.rawValue.uuidString)]")
         XCTAssertNil(reserve(), "Concurrent dispatch must not duplicate a generation")
         awareness.release(first)
         let retry = try XCTUnwrap(reserve())
@@ -1299,11 +1297,11 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         XCTAssertNil(reserve(), "Stop withdraws the old recipient")
         hold.release()
         await drain.value
-        let payload: Value = .object(["status": .string("running"), "oracle_group_id": .string(reference.groupID.rawValue.uuidString), "oracle_turn_id": .string(reference.turnID.rawValue.uuidString), "chat_id": .string(reference.members[0].publicChatID), "agent_session_id": .string(owner.binding.sessionID.uuidString), "agent_run_id": .string(reference.provenance.agentRunID.uuidString), "context_id": .string(owner.binding.tabID.uuidString), "backend": .string("app"), "lanes": .array([.object(["response": .string(String(repeating: "private answer", count: 1000))])])])
+        let payload: Value = try .object(["status": .string("running"), "oracle_group_id": .string(XCTUnwrap(reference.groupID).rawValue.uuidString), "oracle_turn_id": .string(reference.turnID.rawValue.uuidString), "chat_id": .string(reference.members[0].publicChatID), "agent_session_id": .string(owner.binding.sessionID.uuidString), "agent_run_id": .string(reference.provenance.agentRunID.uuidString), "context_id": .string(owner.binding.tabID.uuidString), "backend": .string("app"), "lanes": .array([.object(["response": .string(String(repeating: "private answer", count: 1000))])])])
         let formatted = ToolOutputFormatter.formatAskOracle(args: [:], value: payload, emitResources: false).compactMap { content -> String? in if case let .text(text, _, _) = content { return text }
             return nil
         }.joined()
-        XCTAssertTrue(formatted.contains(reference.groupID.rawValue.uuidString))
+        XCTAssertTrue(try formatted.contains(XCTUnwrap(reference.groupID).rawValue.uuidString))
         XCTAssertTrue(formatted.contains(reference.turnID.rawValue.uuidString))
         let raw = try String(decoding: JSONEncoder().encode(payload), as: UTF8.self)
         let row = AgentChatItem(kind: .toolResult, text: raw, toolName: "ask_oracle", toolInvocationID: UUID(), toolResultJSON: raw, sequenceIndex: 0)
@@ -1311,7 +1309,7 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         let retained = try XCTUnwrap(AgentToolResultPersistencePolicy.sanitizedToolResult(for: row))
         let summary = try XCTUnwrap(retained.resultJSON)
         XCTAssertLessThanOrEqual(summary.utf8.count, 2048)
-        for id in [reference.groupID.rawValue, reference.turnID.rawValue, owner.binding.sessionID, owner.binding.tabID, reference.provenance.agentRunID] {
+        for id in try [XCTUnwrap(reference.groupID).rawValue, reference.turnID.rawValue, owner.binding.sessionID, owner.binding.tabID, reference.provenance.agentRunID] {
             XCTAssertTrue(summary.contains(id.uuidString))
         }
         XCTAssertFalse(summary.contains("private answer"))
@@ -1356,7 +1354,7 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         XCTAssertEqual(sent.count, 2)
         for message in sent {
             XCTAssertEqual(message.userMessage.components(separatedBy: "Oracle: ").count, 2)
-            XCTAssertTrue(message.userMessage.contains(physicalReference.groupID.rawValue.uuidString))
+            XCTAssertTrue(try message.userMessage.contains(XCTUnwrap(physicalReference.groupID).rawValue.uuidString))
             XCTAssertTrue(message.userMessage.contains(physicalReference.turnID.rawValue.uuidString))
         }
         physicalHold.release()
@@ -1531,7 +1529,7 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
             XCTAssertEqual((empty?.text ?? "").utf8.count, 0)
             XCTAssertNil(registry.awarenessVersion(for: emptyOwner).epoch, "An empty lookup must not create an owner")
             let reference = try XCTUnwrap(registry.snapshot(for: target, includeFinished: false).invocations.last?.reference)
-            let text = "Oracle: 4 open, 0 answers ready [g:\(reference.groupID.rawValue.uuidString)/t:\(reference.turnID.rawValue.uuidString); +3]"
+            let text = try "Oracle: 4 open, 0 answers ready [g:\(XCTUnwrap(reference.groupID).rawValue.uuidString)/t:\(reference.turnID.rawValue.uuidString); +3]"
             let targetSession = session(for: target)
             let awareness = OracleBackgroundAwareness()
             let reservation = try XCTUnwrap(awareness.reserve(session: targetSession, providerID: providerID, registry: registry))
@@ -1660,5 +1658,265 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
                 provenance: .direct
             )
         )
+    }
+}
+
+@MainActor
+final class StandaloneOracleBackgroundTests: XCTestCase {
+    private typealias Registry = OracleBackgroundInvocationRegistry
+
+    func testHandoffRetainsExactReceiptAndRejectsCompetingChatReservation() async throws {
+        let registry = Registry()
+        let owner = Registry.Owner(workspaceID: UUID(), binding: .init(tabID: UUID(), sessionID: UUID()))
+        let foreign = Registry.Owner(workspaceID: owner.workspaceID, binding: .init(tabID: owner.binding.tabID, sessionID: UUID()))
+        let handle = Registry.SingleHandle(chatID: UUID(), turnID: UUID())
+        let successor = Registry.SingleHandle(chatID: handle.chatID, turnID: UUID())
+        let (work, release) = AsyncStream<Void>.makeStream()
+        defer { release.finish() }
+        let reference = try await registry.start(owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true }) { job in
+            try job.reserveSingle(handle, mode: "chat")
+            try await job.preparedSingle()
+            for await _ in work {}
+            job.recordSingleOutcome(.completed("exact answer", saved: true))
+        }
+        XCTAssertNil(reference.groupID)
+        XCTAssertTrue(reference.members.isEmpty)
+        XCTAssertEqual(registry.singleSnapshot(handle, owner: owner)?.phase, .running)
+        XCTAssertNil(registry.singleSnapshot(handle, owner: foreign))
+        do {
+            _ = try await registry.start(owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true }) { job in
+                try job.reserveSingle(successor, mode: "chat")
+                XCTFail("A successor must not reserve an active chat")
+            }
+            XCTFail("Expected a busy refusal")
+        } catch {
+            XCTAssertEqual(error as? Registry.RegistryError, .busy)
+        }
+        XCTAssertNil(registry.singleSnapshot(successor, owner: owner))
+        release.finish()
+        try await registry.join(owner: owner, reference: reference)
+        XCTAssertNil(registry.singleReservation(chatID: handle.chatID))
+        guard case let .completed(answer, saved)? = registry.singleSnapshot(handle, owner: owner)?.singleOutcome else {
+            return XCTFail("The exact receipt should retain the terminal result")
+        }
+        XCTAssertEqual(answer, "exact answer")
+        XCTAssertTrue(saved)
+        XCTAssertFalse(try registry.cancel(owner: owner, reference: reference))
+    }
+
+    func testAppServiceCollectsAndRecoversOnlyTheExactSavedTurn() async throws {
+        let fixture = try await AgentRunMCPControlledSessionContext.make(
+            workspaceNamePrefix: "Standalone Oracle", workspaceSwitchReason: "oracle fixture",
+            clientName: "oracle-fixture", unusedStartRunMessage: "No parent provider"
+        )
+        addTeardownBlock { await fixture.cleanup() }
+        let window = fixture.window, session = fixture.session, oracle = window.oracleViewModel
+        defer { oracle.setOraclePostPackagingTransportOverrideForTesting(nil) }
+        window.apiSettingsViewModel.openAIApiKey = "test-key"
+        window.apiSettingsViewModel.isOpenAIKeyValid = true
+        session.installRunID(UUID())
+        _ = session.beginRunAttempt(source: "oracle-fixture")
+        session.runState = .running
+        let workspaceID = try XCTUnwrap(window.workspaceManager.activeWorkspaceID)
+        let connectionID = UUID()
+        func snapshot() -> MCPTabContextSnapshot {
+            .init(tabID: session.tabID, windowID: window.windowID, workspaceID: workspaceID, promptText: "", selection: StoredSelection(), selectedMetaPromptIDs: [], tabName: "Oracle fixture", runID: session.runID, activeAgentSessionID: fixture.sessionID, frozenLookupContext: .visibleWorkspace, explicitlyBound: true)
+        }
+        let service = MCPOracleToolService(
+            askOracleToolName: "ask_oracle", oracleSendToolName: "oracle_send", oracleChatLogToolName: "oracle_chat_log",
+            promptVM: window.promptManager, oracleVM: oracle, liveRunPurpose: { _ in .agentModeRun },
+            resolveTabContextSnapshot: { _ in .init(snapshot: snapshot()) }, requireCurrentTabContext: { _ in snapshot() },
+            stabilizedVirtualContext: { $0 }, resolveDelegatedReviewPackaging: { _, _, _, _ in nil },
+            rebindChatSessionIfNeeded: { _, _ in XCTFail("Control must not rebind") }, resolveTabIDForAgentMode: { _, _ in session.tabID },
+            requireTargetWindow: { window }, rawExplicitTabID: { _ in nil }, sendStageProgress: { _, _, _, _ in },
+            withHeartbeat: { _, _, _, _, operation in try await operation() },
+            sendChat: { _, _, _ in XCTFail("Background must not use the blocking dispatch")
+                return [:]
+            },
+            exportOracleResponse: { _ in throw CancellationError() }
+        )
+        func invocation() -> ToolInvocationContext {
+            .trustedLocal(toolName: "ask_oracle", metadata: .init(connectionID: connectionID, clientName: "oracle-fixture", windowID: window.windowID, invocationID: UUID()))
+        }
+        let (stream, provider) = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
+        defer { provider.finish() }
+        let dispatched = expectation(description: "standalone provider dispatched")
+        oracle.setOraclePostPackagingTransportOverrideForTesting { _, _ in
+            dispatched.fulfill()
+            return (UUID(), stream)
+        }
+        let receipt = try await service.executeAskOracle(args: [
+            "message": .string("fixture"), "mode": .string("chat"), "new_chat": .bool(true),
+            "model": .string(AIModel.gpt54Mini.rawValue), "additional_oracles": .array([]), "background": .bool(true)
+        ], invocationContext: invocation())
+        XCTAssertEqual(receipt.objectValue?["status"], .string("running"))
+        XCTAssertNil(receipt.objectValue?["oracle_group_id"])
+        XCTAssertNil(receipt.objectValue?["lanes"])
+        let chatID = try XCTUnwrap(receipt.objectValue?["chat_id"]?.stringValue.flatMap(UUID.init(uuidString:)))
+        let turnID = try XCTUnwrap(receipt.objectValue?["oracle_turn_id"]?.stringValue.flatMap(UUID.init(uuidString:)))
+        let collect: [String: Value] = ["op": .string("collect"), "chat_id": .string(chatID.uuidString), "oracle_turn_id": .string(turnID.uuidString)]
+        let compact = ToolOutputFormatter.formatAskOracle(args: [:], value: receipt, emitResources: false).compactMap { content -> String? in
+            if case let .text(text, _, _) = content { return text }
+            return nil
+        }.joined()
+        let raw = try String(decoding: JSONEncoder().encode(receipt), as: UTF8.self)
+        let row = AgentChatItem(kind: .toolResult, text: raw, toolName: "ask_oracle", toolInvocationID: UUID(), toolResultJSON: raw, sequenceIndex: 0)
+        let retained = try XCTUnwrap(AgentToolResultPersistencePolicy.sanitizedToolResult(for: row))
+        let summary = try XCTUnwrap(retained.resultJSON)
+        for id in [chatID, turnID] {
+            XCTAssertTrue(compact.contains(id.uuidString))
+            XCTAssertTrue(summary.contains(id.uuidString))
+        }
+        await fulfillment(of: [dispatched], timeout: 3)
+        let running = try await service.executeOracleChatLog(args: collect, invocationContext: invocation())
+        XCTAssertEqual(running.objectValue?["status"], .string("running"))
+        let owner = try XCTUnwrap(session.oracleBackgroundOwner)
+        let registry = Registry.shared
+        let reference = try XCTUnwrap(registry.singleSnapshot(.init(chatID: chatID, turnID: turnID), owner: owner)?.reference)
+        provider.yield(.init(text: "exact answer", reasoning: nil, tokens: ChatTokenInfo(), terminalOutcome: .completed))
+        provider.finish()
+        try await registry.join(owner: owner, reference: reference)
+        let completed = try await service.executeOracleChatLog(args: collect, invocationContext: invocation())
+        XCTAssertEqual(completed.objectValue?["answer"], .string("exact answer"))
+        XCTAssertEqual(completed.objectValue?["answer_ready"], .bool(true))
+        let (nextStream, nextProvider) = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
+        defer { nextProvider.finish() }
+        let resumed = expectation(description: "standalone continuation dispatched")
+        oracle.setOraclePostPackagingTransportOverrideForTesting { _, _ in
+            resumed.fulfill()
+            return (UUID(), nextStream)
+        }
+        let continuation = try await service.executeAskOracle(args: [
+            "message": .string("continue"), "chat_id": .string(chatID.uuidString), "background": .bool(true)
+        ], invocationContext: invocation())
+        XCTAssertEqual(continuation.objectValue?["chat_id"], .string(chatID.uuidString))
+        let nextTurn = try XCTUnwrap(continuation.objectValue?["oracle_turn_id"]?.stringValue.flatMap(UUID.init(uuidString:)))
+        XCTAssertNotEqual(nextTurn, turnID)
+        await fulfillment(of: [resumed], timeout: 3)
+        let nextHandle = Registry.SingleHandle(chatID: chatID, turnID: nextTurn)
+        let nextReference = try XCTUnwrap(registry.singleSnapshot(nextHandle, owner: owner)?.reference)
+        let cancelled = try await service.executeAskOracle(args: [
+            "op": .string("cancel"), "chat_id": .string(chatID.uuidString), "oracle_turn_id": .string(nextTurn.uuidString)
+        ], invocationContext: invocation())
+        XCTAssertEqual(cancelled.objectValue?["status"], .string("cancelling"))
+        try await registry.join(owner: owner, reference: nextReference)
+        guard case .cancelled? = registry.singleSnapshot(nextHandle, owner: owner)?.singleOutcome else {
+            return XCTFail("Only the targeted continuation should be cancelled")
+        }
+        await registry.close(owner).value
+        try registry.remove(owner)
+        let recovered = try await service.executeOracleChatLog(args: collect, invocationContext: invocation())
+        XCTAssertEqual(recovered.objectValue?["status"], .string("recovered"))
+        XCTAssertEqual(recovered.objectValue?["saved_text"], .string("exact answer"))
+        XCTAssertEqual(recovered.objectValue?["answer_ready"], .bool(false))
+        let missing = try await service.executeOracleChatLog(
+            args: collect.merging(["oracle_turn_id": .string(OracleBackgroundContract.makeStandaloneTurnID().uuidString)]) { _, new in new }, invocationContext: invocation()
+        )
+        XCTAssertEqual(missing.objectValue?["status"], .string("interrupted"))
+        XCTAssertNil(missing.objectValue?["saved_text"])
+
+        let projection = try XCTUnwrap(oracle.sessions.first { $0.id == chatID })
+        let fileURL = try XCTUnwrap(projection.fileURL)
+        var savedChat = try await oracle.chatData.loadChatSession(from: fileURL)
+        let ordinary = StoredMessage(isUser: false, rawText: "legacy blocking reply")
+        savedChat.messages.append(ordinary)
+        let workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+        _ = try await oracle.chatData.saveChatSession(savedChat, for: workspace)
+        let blocking = try await service.executeOracleChatLog(
+            args: collect.merging(["oracle_turn_id": .string(ordinary.id.uuidString)]) { _, new in new }, invocationContext: invocation()
+        )
+        XCTAssertEqual(blocking.objectValue?["status"], .string("not_found"))
+        XCTAssertNil(blocking.objectValue?["saved_text"])
+    }
+
+    func testNetworkPublicationGatesProviderDispatch() async throws {
+        let registry = Registry()
+        let owner = Registry.Owner(workspaceID: UUID(), binding: .init(tabID: UUID(), sessionID: UUID()))
+        for publish in [false, true] {
+            let publication = MCPToolPublicationHandoff()
+            let handle = Registry.SingleHandle(chatID: UUID(), turnID: UUID())
+            var dispatched = false
+            var drainedSaves = false
+            let reference = try await registry.start(owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true }, publicationHandoff: publication) { job in
+                try job.reserveSingle(handle, mode: "chat") { drainedSaves = true }
+                try await job.preparedSingle()
+                dispatched = true
+                job.recordSingleOutcome(.completed("answer", saved: true))
+            }
+            XCTAssertFalse(dispatched)
+            XCTAssertNil(registry.singleSnapshot(handle, owner: owner))
+            if publish {
+                try await publication.publish()
+                try await registry.join(owner: owner, reference: reference)
+            } else {
+                publication.abort()
+                do {
+                    try await publication.publish()
+                    XCTFail("An aborted installed handoff must not publish a success receipt")
+                } catch is CancellationError {}
+                try? await registry.join(owner: owner, reference: reference)
+            }
+            XCTAssertEqual(dispatched, publish)
+            XCTAssertEqual(drainedSaves, publish, "Unpublished work does not own earlier writes")
+            XCTAssertNil(registry.singleReservation(chatID: handle.chatID))
+        }
+    }
+
+    func testChatStopCancelsOnlyTheReservationSelectedAtClick() async throws {
+        let registry = Registry()
+        let owner = Registry.Owner(workspaceID: UUID(), binding: .init(tabID: UUID(), sessionID: UUID()))
+        let first = Registry.SingleHandle(chatID: UUID(), turnID: UUID())
+        let other = Registry.SingleHandle(chatID: UUID(), turnID: UUID())
+        let successor = Registry.SingleHandle(chatID: first.chatID, turnID: UUID())
+        let (firstWork, finishFirst) = AsyncStream<Void>.makeStream()
+        let (otherWork, finishOther) = AsyncStream<Void>.makeStream()
+        let (successorWork, finishSuccessor) = AsyncStream<Void>.makeStream()
+        defer {
+            finishFirst.finish()
+            finishOther.finish()
+            finishSuccessor.finish()
+        }
+        func start(_ handle: Registry.SingleHandle, work: AsyncStream<Void>) async throws -> Registry.Reference {
+            try await registry.start(owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true }) { job in
+                try job.reserveSingle(handle, mode: "chat")
+                try await job.preparedSingle()
+                for await _ in work {}
+                job.recordSingleOutcome(job.isCancellationRequested ? .cancelled : .failed)
+            }
+        }
+        let selected = try await start(first, work: firstWork)
+        let otherReference = try await start(other, work: otherWork)
+        XCTAssertTrue(registry.cancelSingle(chatID: first.chatID))
+        try await registry.join(owner: owner, reference: selected)
+        let replacement = try await start(successor, work: successorWork)
+        XCTAssertEqual(registry.singleSnapshot(other, owner: owner)?.phase, .running)
+        XCTAssertEqual(registry.singleSnapshot(successor, owner: owner)?.phase, .running)
+        XCTAssertFalse(try registry.cancel(owner: owner, reference: selected))
+        finishOther.finish()
+        finishSuccessor.finish()
+        try await registry.join(owner: owner, reference: otherReference)
+        try await registry.join(owner: owner, reference: replacement)
+    }
+
+    func testRefusedHandoffReleasesReservationWithoutDispatch() async {
+        let registry = Registry()
+        let owner = Registry.Owner(workspaceID: UUID(), binding: .init(tabID: UUID(), sessionID: UUID()))
+        let handle = Registry.SingleHandle(chatID: UUID(), turnID: UUID())
+        var checks = 0
+        do {
+            _ = try await registry.start(owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: {
+                checks += 1
+                return checks == 1
+            }) { job in
+                try job.reserveSingle(handle, mode: "chat")
+                try await job.preparedSingle()
+                XCTFail("A refused handoff must not dispatch")
+            }
+            XCTFail("Expected cancelled handoff")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+        }
+        XCTAssertNil(registry.singleReservation(chatID: handle.chatID))
+        XCTAssertNil(registry.singleSnapshot(handle, owner: owner))
     }
 }

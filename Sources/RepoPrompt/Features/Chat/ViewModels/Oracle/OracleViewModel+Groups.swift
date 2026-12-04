@@ -185,8 +185,7 @@ extension OracleViewModel {
             route: route,
             promptVM: promptVM,
             tabContext: tabContext,
-            workspaceID: workspaceID,
-            requireGroup: freezeGroupLanes
+            workspaceID: workspaceID
         )
         guard oracleBackgroundHistoryAdmissionIsOpen(workspaceID: workspaceID, groupID: selection.group?.group.id) else { throw OracleGroupClaimError.conflict }
         if let group = selection.group, OracleBackgroundInvocationRegistry.shared.hasLiveGroup(group.group.id) { throw OracleGroupClaimError.conflict }
@@ -293,8 +292,7 @@ extension OracleViewModel {
         route: OracleConversationRoute,
         promptVM: PromptViewModel,
         tabContext: OracleSendTabContext?,
-        workspaceID: UUID?,
-        requireGroup: Bool = false
+        workspaceID: UUID?
     ) async throws -> AppOracleConfiguredRosterSelection {
         let tabID = tabContext?.tabID ?? promptVM.activeComposeTabID
         guard let tabID else { return .none }
@@ -309,7 +307,6 @@ extension OracleViewModel {
                 owner: owner
             )
             guard let group else {
-                if requireGroup { return .none }
                 if sessions.contains(where: { Self.isOracleProjection($0, addressedBy: chatID) }) {
                     throw ChatToolError.internalError("Canonical Oracle group was not found.")
                 }

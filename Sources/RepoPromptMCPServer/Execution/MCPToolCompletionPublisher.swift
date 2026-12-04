@@ -2,8 +2,64 @@
 // swiftformat:disable redundantSendable
 import Foundation
 import MCP
+import os
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
+
+/// One invocation can reserve work that may only start once its result passes publication checks.
+package final class MCPToolPublicationHandoff: Sendable {
+    private struct Hooks: Sendable {
+        let commit: @Sendable () async throws -> Void
+        let abort: @Sendable () -> Void
+    }
+
+    private struct State {
+        var hooks: Hooks?
+        var closed = false
+        var abortedInstalledHandoff = false
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    package init() {}
+
+    package func install(commit: @escaping @Sendable () async throws -> Void, abort: @escaping @Sendable () -> Void) throws {
+        let installed = state.withLock { state in
+            guard !state.closed, state.hooks == nil else { return false }
+            state.hooks = Hooks(commit: commit, abort: abort)
+            return true
+        }
+        guard installed else { throw CancellationError() }
+    }
+
+    func abort() {
+        let hooks = state.withLock { state in
+            state.closed = true
+            let hooks = state.hooks
+            state.hooks = nil
+            if hooks != nil { state.abortedInstalledHandoff = true }
+            return hooks
+        }
+        hooks?.abort()
+    }
+
+    func publish() async throws {
+        let hooks = try state.withLock { state in
+            guard !state.abortedInstalledHandoff else { throw CancellationError() }
+            state.closed = true
+            let hooks = state.hooks
+            state.hooks = nil
+            return hooks
+        }
+        guard let hooks else { return }
+        do {
+            try await hooks.commit()
+        } catch {
+            hooks.abort()
+            throw error
+        }
+    }
+}
 
 /// Owns provider-return -> format -> observer -> handler-result order. App callbacks
 /// supply presentation and live observer routing, not a second execution pipeline.
@@ -48,6 +104,21 @@ package struct MCPToolCompletionPublisher: Sendable {
     package func dispatchAndComplete(
         operation: @escaping @Sendable () async throws -> Value,
         windowScoped: Bool,
+        publicationHandoff: MCPToolPublicationHandoff? = nil,
+        release: @Sendable () -> Void
+    ) async throws -> CallTool.Result {
+        defer { publicationHandoff?.abort() }
+        return try await withTaskCancellationHandler {
+            try await complete(operation: operation, windowScoped: windowScoped, publicationHandoff: publicationHandoff, release: release)
+        } onCancel: {
+            publicationHandoff?.abort()
+        }
+    }
+
+    private func complete(
+        operation: @escaping @Sendable () async throws -> Value,
+        windowScoped: Bool,
+        publicationHandoff: MCPToolPublicationHandoff?,
         release: @Sendable () -> Void
     ) async throws -> CallTool.Result {
         let value = try await EditFlowPerf.measure(
@@ -78,6 +149,9 @@ package struct MCPToolCompletionPublisher: Sendable {
         }
         await beforeObservers()
         if windowScoped { try await gate.validate() }
+        // A standalone receipt must not reach success observers if its start fence lost.
+        // This commits at MCP publication, not socket delivery; a lost receipt can be listed by the same session.
+        try await publicationHandoff?.publish()
         await EditFlowPerf.measure(
             EditFlowPerf.Stage.MCPToolCall.completionObservers,
             EditFlowPerf.Dimensions(toolName: toolName)
