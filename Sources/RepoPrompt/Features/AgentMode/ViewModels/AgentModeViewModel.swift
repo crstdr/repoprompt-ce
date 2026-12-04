@@ -16070,11 +16070,15 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         displayText: String,
         turn: AgentNoncomposerTurn,
         route: AgentSessionLinkManagedSteerRoute,
-        workflow: AgentWorkflowDefinition? = nil
+        workflow: AgentWorkflowDefinition? = nil,
+        originatingCommand: AgentSessionRuntimeStore.Command? = nil,
+        routeIsCurrent: (@MainActor () -> Bool)? = nil
     ) -> Bool {
         linkExecutionRuntime.submitNoncomposerSteer(
             tabID: tabID, session: session, displayText: displayText,
-            turn: turn, route: route, workflow: workflow, environment: managedInputEnvironment()
+            turn: turn, route: route, workflow: workflow,
+            environment: routeIsCurrent.map { managedInputEnvironment().requiring($0) } ?? managedInputEnvironment(),
+            originatingCommand: originatingCommand
         )
     }
 

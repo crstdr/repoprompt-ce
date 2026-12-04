@@ -208,6 +208,15 @@ final actor ServerController: ObservableObject {
         } else {
             await bundledRepoPromptHelperIdentity(connectionID: connectionID)
         }
+        if clientName == AgentsMapDirectSend.clientName {
+            guard let verifiedPeer,
+                  await networkManager.recordAgentsMapApprovedPeer(verifiedPeer, connectionID: connectionID)
+            else {
+                return false
+            }
+            await mcpService?.clientConnectedSuccessfully(name: clientName)
+            return true
+        }
         let verifiedHelperPID = approvalOverride?.verifiedHelperPID ?? verifiedPeer.map { Int($0.pid) }
         let verifiedBundledCLI = verifiedHelperPID != nil
         let appManagedAgent = if let verifiedHelperPID {
@@ -380,8 +389,14 @@ final actor ServerController: ObservableObject {
 
     /// Only a kernel-observed peer matching the bundled helper can enter either automatic path.
     private func bundledRepoPromptHelperIdentity(connectionID: UUID) async -> MCPApprovalProcessIdentity? {
+        guard let peerPID = await networkManager.peerPID(for: connectionID).flatMap(Int32.init(exactly:)) else {
+            return nil
+        }
+        return Self.bundledRepoPromptHelperIdentity(peerPID: peerPID)
+    }
+
+    nonisolated static func bundledRepoPromptHelperIdentity(peerPID: Int32) -> MCPApprovalProcessIdentity? {
         guard let expectedURL = Bundle.main.url(forAuxiliaryExecutable: "repoprompt-mcp"),
-              let peerPID = await networkManager.peerPID(for: connectionID).flatMap(Int32.init(exactly:)),
               let peer = MCPApprovalProcessIdentity.read(pid: peerPID)
         else { return nil }
         let expected = expectedURL.resolvingSymlinksInPath().standardizedFileURL.path

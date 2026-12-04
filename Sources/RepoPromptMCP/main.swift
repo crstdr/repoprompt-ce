@@ -19,6 +19,10 @@ signal(SIGPIPE, SIG_IGN)
 /// Parse CLI mode
 let mode = parseCLIMode()
 
+if case let .agentsMapSend(validArguments) = mode {
+    await exit(AgentsMapDirectSendCLI.run(validArguments: validArguments))
+}
+
 if case let .policyAdministration(arguments) = mode {
     await exit(RuntimePolicyAdministration.run(arguments: arguments))
 }
@@ -126,8 +130,8 @@ case let .interactive(options):
     service = InteractiveMCPService(options: options, logger: log)
 case let .exec(options):
     service = ExecMCPService(options: options, logger: log)
-case .policyAdministration:
-    fatalError("Policy administration exits before service composition")
+case .policyAdministration, .agentsMapSend:
+    fatalError("Dedicated commands exit before service composition")
 }
 
 /// Use a quiet logger for ServiceLifecycle to suppress internal debug output

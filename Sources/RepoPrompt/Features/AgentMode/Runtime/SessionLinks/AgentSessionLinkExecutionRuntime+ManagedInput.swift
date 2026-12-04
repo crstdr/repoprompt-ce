@@ -40,7 +40,7 @@ extension AgentSessionLinkExecutionRuntime {
         }, ownsCleanup: { [weak session] in
             guard let session else { return false }
             return receipt.disposition(for: session) != .claimLost
-        })
+        }, externalInputFence: environment.externalInputFence)
         let wrapped = workflow?.wrapUserText(
             session.isCodexComputerUseArmed
                 ? CodexComputerUseWorkflow.renderProviderPrompt(userInstructions: turn.providerText) : turn.providerText,
@@ -265,7 +265,7 @@ extension AgentSessionLinkExecutionRuntime {
             let fallback = TabSession.CodexFallbackSubmissionContext(
                 queueID: UUID(), providerText: augmented, attachments: [], taggedFileAttachments: [], draftText: "",
                 optimisticUserItemID: row.id, origin: .mcp(attemptID: attemptID), dispatchTicket: ticket,
-                stopFence: stopFence, isLocalUserInput: false
+                stopFence: stopFence, isLocalUserInput: false, externalInputFence: environment.externalInputFence
             )
             var inputWasAttempted = false
             let outcome: CodexAgentModeCoordinator.NativeSendOutcome

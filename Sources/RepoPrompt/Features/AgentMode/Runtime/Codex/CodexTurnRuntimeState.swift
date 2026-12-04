@@ -45,6 +45,7 @@ final class CodexTurnRuntimeState {
         /// Accepted oversight claim from the original dispatch, retained so managed-auth replay can
         /// attach the byte-equivalent supplement without acknowledging it twice.
         var monitoringClaim: AgentSessionLinkOutboundPromptClaim?
+        var externalInputFence: AgentProviderLaunchInput.DispatchFence?
     }
 
     enum TurnKind: String {
@@ -169,6 +170,7 @@ final class CodexTurnRuntimeState {
         var stopFence: AgentRunStartStopFence?
         /// Explicit composer provenance; absent/internal contexts never inherit companion access.
         var isLocalUserInput: Bool = false
+        var externalInputFence: AgentProviderLaunchInput.DispatchFence?
     }
 
     struct FallbackBlockingTurn: Equatable {
@@ -216,6 +218,7 @@ final class CodexTurnRuntimeState {
         var state: FallbackQueueState
         var monitoringDispatchContext: AgentSessionLinkDispatchContext?
         var stopFence: AgentRunStartStopFence?
+        var externalInputFence: AgentProviderLaunchInput.DispatchFence?
     }
 
     var pendingTurnKind: TurnKind?

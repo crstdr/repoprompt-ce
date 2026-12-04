@@ -497,6 +497,12 @@ final class AgentModeRunService {
             recordNonCodexStartOutcome(startOutcome, session: session)
             return .completed(nil)
         }
+        // A generic headless stream can defer its actual prompt beyond this authority.
+        // Keep external submissions on the integrated runners with late input checks.
+        guard providerLaunchInput?.dispatchFence == nil else {
+            startOutcome?.recordStartFailure(message: nil)
+            return .completed(nil)
+        }
         candidateTransferred = true
         let resources = await headlessRunner.prepareRun(
             tabID: tabID,
@@ -1122,7 +1128,12 @@ final class AgentModeRunService {
             restoreLocalACPSteeringDrafts(instructions, tabID: tabID, session: session, stopFence: stopFence)
             return
         }
-        let current = currentACPSteeringInstructions(instructions, session: session)
+        let qualified = currentACPSteeringInstructions(instructions, session: session)
+        // The generic pending-instruction queue cannot retain an external route proof.
+        // Withdraw these producers instead of replaying their text on an unfenced successor.
+        let external = qualified.filter { $0.runtimeInputAdmission?.externalInputFence != nil }
+        withdrawManagedACPSteering(external, session: session, stopFence: stopFence)
+        let current = qualified.filter { $0.runtimeInputAdmission?.externalInputFence == nil }
         guard !current.isEmpty else { return }
         if let first = current.first, current.contains(where: { $0.skipsSlashExpansion != first.skipsSlashExpansion }) {
             var groups: [[AgentTabSession.ACPSteeringInstruction]] = []
