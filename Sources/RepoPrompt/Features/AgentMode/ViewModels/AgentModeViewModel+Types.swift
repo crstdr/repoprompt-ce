@@ -46,6 +46,28 @@ enum AgentPersistedLoadExit: Equatable {
     case persistenceSuppressed
 }
 
+struct AgentMissingPayloadOrigin: Equatable {
+    let writer: AgentSessionRuntimeStore.WriterIdentity
+    let directory: URL
+    let document: URL?
+
+    @MainActor
+    init(writer: AgentSessionRuntimeStore.WriterIdentity, workspace: WorkspaceModel) {
+        self.writer = writer
+        directory = WorkspaceSessionSidecarMigration.workspaceDirectory(
+            for: workspace, root: AgentSessionDataService.defaultWorkspaceRootURL()
+        ).standardizedFileURL
+        document = workspace.registeredDocumentURL?.standardizedFileURL
+    }
+}
+
+struct AgentUnavailableTabRemovalTarget: Equatable {
+    let carrier: ComposeTabState
+    let attempt: AgentPersistedLoadAttempt
+    let origin: AgentMissingPayloadOrigin
+    let activationGeneration: Int
+}
+
 struct AgentSessionPresentationRecord: Equatable {
     enum Origin: Equatable {
         case fresh
@@ -64,6 +86,7 @@ struct AgentSessionPresentationRecord: Equatable {
     let scope: AgentSessionPresentationScope
     let origin: Origin
     let phase: Phase
+    var missingOrigin: AgentMissingPayloadOrigin?
 }
 
 enum AgentSidebarThreadKey: Hashable, Equatable {

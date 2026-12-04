@@ -4353,6 +4353,65 @@ class PromptViewModel: ObservableObject {
         await removeComposeTabs(withIDs: idsToClose, preferredActiveID: id)
     }
 
+    enum UnavailableTabRemovalOutcome: Equatable {
+        case refused
+        case removed
+        case workspaceSaveUnconfirmed
+    }
+
+    /// Remove a carrier, not its sessions. This path must never call removal preflight or listeners:
+    /// those can save, cascade, or delete conversations (including history owned by this tab ID).
+    @MainActor
+    func removeUnavailableComposeTab(
+        _ carrier: ComposeTabState,
+        workspaceID: UUID,
+        validate: @escaping () -> Bool,
+        detach: @escaping () -> Bool
+    ) async -> UnavailableTabRemovalOutcome {
+        guard let manager = workspaceManager, manager.activeWorkspaceID == workspaceID,
+              activeComposeTabID == carrier.id, !isSwitchingComposeTab,
+              !manager.isSwitchingWorkspace, !manager.isPreparingForWindowClose,
+              !dirtyTabIDs.contains(carrier.id),
+              promptText.isEmpty, carrier.promptText.isEmpty, carrier.activeChatSessionID == nil,
+              carrier.contextBuilder.instructions.isEmpty, carrier.contextOverrides.overridePromptText.isEmpty,
+              let owner = manager.composeTabCarrierWorkspace(workspaceID: workspaceID),
+              owner.workspace.activeComposeTabID == carrier.id,
+              owner.workspace.composeTabs.filter({ $0.id == carrier.id }) == [carrier],
+              !owner.workspace.stashedTabs.contains(where: { $0.tab.id == carrier.id })
+        else { return .refused }
+
+        let workspace = owner.workspace
+        // Context Builder keeps an editor buffer before it writes back to the carrier. Flush
+        // that buffer while this tab still owns it, then refuse rather than discard the edit.
+        NotificationCenter.default.post(
+            name: .willSwitchComposeTab, object: nil, userInfo: ["windowID": windowID]
+        )
+        guard activeComposeTabID == carrier.id,
+              manager.activeWorkspaceID == workspaceID,
+              manager.composeTabCarrierWorkspace(workspaceID: workspaceID)?.workspace == workspace
+        else { return .refused }
+        let report = await removeComposeTabs(
+            withIDs: [carrier.id],
+            expandCascade: false,
+            isMutationContextCurrent: {
+                self.activeComposeTabID == carrier.id && !self.isSwitchingComposeTab
+                    && !manager.isSwitchingWorkspace && !manager.isPreparingForWindowClose
+            },
+            postPreflightValidation: {
+                guard !Task.isCancelled, validate(), manager.activeWorkspaceID == workspaceID,
+                      self.activeComposeTabID == carrier.id, !self.dirtyTabIDs.contains(carrier.id),
+                      manager.composeTabCarrierWorkspace(workspaceID: workspaceID)?.workspace == workspace
+                else { return false }
+                var live = manager.collectComposeTabSnapshot(name: carrier.name, base: carrier)
+                live.lastModified = carrier.lastModified
+                return live == carrier
+            },
+            detachProjectionOnly: detach
+        )
+        guard report.didMutateProjection else { return .refused }
+        return report.cleanupIssues.isEmpty ? .removed : .workspaceSaveUnconfirmed
+    }
+
     @MainActor
     private func removeComposeTabs(
         withIDs ids: Set<UUID>,
@@ -4363,7 +4422,8 @@ class PromptViewModel: ObservableObject {
         postPreflightValidation: (@MainActor () -> Bool)? = nil,
         validateBeforeRequiredSave: (@MainActor () async -> Bool)? = nil,
         validateOnly: Bool = false,
-        onProjectionRemovalCommitted: ComposeTabsProjectionRemovalCallback? = nil
+        onProjectionRemovalCommitted: ComposeTabsProjectionRemovalCallback? = nil,
+        detachProjectionOnly: (() -> Bool)? = nil
     ) async -> ComposeTabMutationReport {
         guard !ids.isEmpty else {
             return ComposeTabMutationReport(noOpReasons: [reason])
@@ -4467,21 +4527,23 @@ class PromptViewModel: ObservableObject {
         guard mutationContextIsCurrent() else {
             return rejection(.mutationContextChanged, message: "The workspace or selection changed before preflight.")
         }
-        let preflightProof: (@MainActor @Sendable () -> Bool)? = validateBeforeRequiredSave == nil ? nil : mutationContextIsCurrent
-        let preflight = await Self.$exactRemovalPreflightProof.withValue(preflightProof) {
-            await runComposeTabsRemovalPreflight(tabsBeingClosed, reason: reason, workspaceID: workspace.id)
-        }
-        switch preflight {
-        case .proceed:
-            break
-        case let .abort(failure):
-            logComposeTabRemovalAbort(failure)
-            return ComposeTabMutationReport(rejections: [ComposeTabMutationRejection(
-                kind: reason,
-                reason: .requiredSessionPreflight,
-                tabID: failure.tabID,
-                message: failure.message
-            )])
+        if detachProjectionOnly == nil {
+            let preflightProof: (@MainActor @Sendable () -> Bool)? = validateBeforeRequiredSave == nil ? nil : mutationContextIsCurrent
+            let preflight = await Self.$exactRemovalPreflightProof.withValue(preflightProof) {
+                await runComposeTabsRemovalPreflight(tabsBeingClosed, reason: reason, workspaceID: workspace.id)
+            }
+            switch preflight {
+            case .proceed:
+                break
+            case let .abort(failure):
+                logComposeTabRemovalAbort(failure)
+                return ComposeTabMutationReport(rejections: [ComposeTabMutationRejection(
+                    kind: reason,
+                    reason: .requiredSessionPreflight,
+                    tabID: failure.tabID,
+                    message: failure.message
+                )])
+            }
         }
         guard mutationContextIsCurrent() else {
             return rejection(.mutationContextChanged, message: "The workspace or selection changed during preflight.")
@@ -4575,6 +4637,12 @@ class PromptViewModel: ObservableObject {
             return rejection(.mutationContextChanged, message: "The workspace changed before tab removal.")
         }
         report.removedComposeTabIDs.formUnion(tabsBeingClosed)
+        if let detachProjectionOnly, !detachProjectionOnly() {
+            report.cleanupIssues.append(contentsOf: tabsBeingClosed.map {
+                ComposeTabPostRemovalIssue(tabID: $0, reason: reason, message: "The tab owner changed during removal.")
+            })
+            return report
+        }
         report.stashIDsByComposeTabID = newStashIDs
         dirtyTabIDs.subtract(resolvedIDs)
         // Detach the committed stash's runtime before listeners or activation can restore it.
@@ -4589,7 +4657,15 @@ class PromptViewModel: ObservableObject {
 
         func currentRemovalOwner() -> (index: Int, workspace: WorkspaceModel)? {
             guard manager.activeWorkspaceID == workspace.id else { return nil }
-            return manager.composeTabCarrierWorkspace(workspaceID: workspace.id)
+            guard let owner = manager.composeTabCarrierWorkspace(workspaceID: workspace.id) else { return nil }
+            if detachProjectionOnly != nil {
+                guard AgentSavedSessionTargetLoader.sameStorage(workspace, owner.workspace),
+                      workspace.registeredDocumentURL == owner.workspace.registeredDocumentURL,
+                      !owner.workspace.composeTabs.contains(where: { tabsBeingClosed.contains($0.id) }),
+                      !owner.workspace.stashedTabs.contains(where: { tabsBeingClosed.contains($0.tab.id) })
+                else { return nil }
+            }
+            return owner
         }
         func supersededContinuation() async -> ComposeTabMutationReport {
             if let settleExactStash { await report.cleanupIssues.append(contentsOf: settleExactStash()) }
@@ -4604,9 +4680,21 @@ class PromptViewModel: ObservableObject {
               published.workspace.composeTabs == tabs, published.workspace.stashedTabs == stashedTabs,
               published.workspace.activeComposeTabID == previousActiveID
         else { return await supersededContinuation() }
+        // A workspace subscriber can have edited the outgoing prompt during publication.
+        // The tab is already detached, but do not replace the editor or capture a successor save.
+        var activationBlockedByPrompt = false
+        func preservesOutgoingPrompt() -> Bool {
+            if detachProjectionOnly != nil, !promptText.isEmpty {
+                activationBlockedByPrompt = true
+            }
+            return !activationBlockedByPrompt
+        }
+        guard preservesOutgoingPrompt() else { return await supersededContinuation() }
         if tabs.isEmpty {
-            await appendReplacementBlankComposeTabIfNeeded(manager: manager, workspaceIndex: published.index)
-            guard let current = currentRemovalOwner() else { return await supersededContinuation() }
+            await appendReplacementBlankComposeTabIfNeeded(
+                manager: manager, workspaceIndex: published.index, shouldApplyLiveContext: preservesOutgoingPrompt
+            )
+            guard !activationBlockedByPrompt, let current = currentRemovalOwner() else { return await supersededContinuation() }
             loadComposeTabsFromWorkspace(current.workspace)
             onProjectionRemovalCommitted?(tabsBeingClosed)
             #if DEBUG
@@ -4620,6 +4708,7 @@ class PromptViewModel: ObservableObject {
             #endif
             manager.markWorkspaceDirty()
             manager.pollAndSaveState()
+            if detachProjectionOnly != nil { return report }
             await report.cleanupIssues.append(contentsOf: runPostProjectionComposeTabCleanup(
                 tabsBeingClosed,
                 reason: reason,
@@ -4656,12 +4745,14 @@ class PromptViewModel: ObservableObject {
         {
             await withComposeTabActivationSnapshotSuspended(targetTabID: newActiveID, manager: manager) {
                 guard manager.updateActiveComposeTabSelection(workspaceID: workspace.id, activeComposeTabID: newActiveID),
+                      preservesOutgoingPrompt(),
                       currentRemovalOwner()?.workspace.activeComposeTabID == newActiveID,
                       manager.modelRoutingTab(workspaceID: workspace.id, tabID: newActiveID) == tab
                 else { return }
                 activeComposeTabID = newActiveID
                 await withComposeTabSwitching(targetTabID: newActiveID) {
-                    guard currentRemovalOwner()?.workspace.activeComposeTabID == newActiveID,
+                    guard preservesOutgoingPrompt(),
+                          currentRemovalOwner()?.workspace.activeComposeTabID == newActiveID,
                           manager.modelRoutingTab(workspaceID: workspace.id, tabID: newActiveID) == tab
                     else { return }
                     await manager.applyComposeTabState(tab)
@@ -4673,7 +4764,7 @@ class PromptViewModel: ObservableObject {
             activeComposeTabID = newActiveID
         }
 
-        guard let current = currentRemovalOwner() else { return await supersededContinuation() }
+        guard !activationBlockedByPrompt, let current = currentRemovalOwner() else { return await supersededContinuation() }
         loadComposeTabsFromWorkspace(current.workspace)
         onProjectionRemovalCommitted?(tabsBeingClosed)
         #if DEBUG
@@ -4687,6 +4778,7 @@ class PromptViewModel: ObservableObject {
         #endif
         manager.markWorkspaceDirty()
         manager.pollAndSaveState()
+        if detachProjectionOnly != nil { return report }
         await report.cleanupIssues.append(contentsOf: runPostProjectionComposeTabCleanup(
             tabsBeingClosed,
             reason: reason,
@@ -4773,7 +4865,8 @@ class PromptViewModel: ObservableObject {
     private func appendReplacementBlankComposeTabIfNeeded(
         manager: WorkspaceManagerViewModel,
         workspaceIndex: Int,
-        applyLiveContext: Bool = true
+        applyLiveContext: Bool = true,
+        shouldApplyLiveContext: () -> Bool = { true }
     ) async -> ComposeTabState? {
         let workspaceID = manager.workspaces[workspaceIndex].id
         guard let blankTab = appendStoredReplacementBlankComposeTabIfNeeded(
@@ -4782,13 +4875,13 @@ class PromptViewModel: ObservableObject {
         ) else { return nil }
         guard applyLiveContext else { return blankTab }
         await withComposeTabActivationSnapshotSuspended(targetTabID: blankTab.id, manager: manager) {
-            guard manager.activeWorkspaceID == workspaceID,
+            guard shouldApplyLiveContext(), manager.activeWorkspaceID == workspaceID,
                   manager.composeTabCarrierWorkspace(workspaceID: workspaceID)?.workspace.activeComposeTabID == blankTab.id,
                   manager.modelRoutingTab(workspaceID: workspaceID, tabID: blankTab.id) == blankTab
             else { return }
             activeComposeTabID = blankTab.id
             await withComposeTabSwitching(targetTabID: blankTab.id) {
-                guard manager.activeWorkspaceID == workspaceID,
+                guard shouldApplyLiveContext(), manager.activeWorkspaceID == workspaceID,
                       manager.composeTabCarrierWorkspace(workspaceID: workspaceID)?.workspace.activeComposeTabID == blankTab.id,
                       manager.modelRoutingTab(workspaceID: workspaceID, tabID: blankTab.id) == blankTab
                 else { return }
