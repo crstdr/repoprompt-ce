@@ -9258,7 +9258,7 @@ extension AgentSessionLinkAutoWakeTests {
             let claim = try reserveQuietWake(fixture)
             XCTAssertFalse(fixture.viewModel.linkExecutionRuntime.selfNoopHintIsCurrent(for: fixture.session), "A family-ready fixture without the returned definition is not quiet support")
             XCTAssertFalse(claim.routineQuietCheckIn)
-            XCTAssertFalse(claim.fragment.contains("If this routine wake needs no action or reply, call self_noop and end the turn without text."))
+            XCTAssertFalse(claim.fragment.contains("If this routine wake needs no action or reply, call self_noop"))
             let owner = try beginAndAcquireQuietWake(fixture, claim: claim)
             XCTAssertNil(fixture.session.quietLedger.candidateStartKey(owner: owner))
             XCTAssertTrue(fixture.viewModel.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: claim.dispatchID))
@@ -9648,7 +9648,7 @@ extension AgentSessionLinkAutoWakeTests {
                 for: fixture.session, dispatchID: .autoWake(wakeID: wakeID)
             ))
             XCTAssertFalse(claim.routineQuietCheckIn)
-            XCTAssertFalse(claim.fragment.contains("If this routine wake needs no action or reply, call self_noop and end the turn without text."))
+            XCTAssertFalse(claim.fragment.contains("If this routine wake needs no action or reply, call self_noop"))
             XCTAssertFalse(
                 try XCTUnwrap(claim.passive).receipt.deliveredStatuses.isEmpty,
                 "negative control carries real pending content, not an absent claim"
@@ -10247,7 +10247,7 @@ extension AgentSessionLinkAutoWakeTests {
                         )
                         let sent = await fixture.nativeController.sentMessages
                         let physical = try XCTUnwrap(sent.last)
-                        XCTAssertFalse(physical.contains("If this routine wake needs no action or reply, call self_noop and end the turn without text."), "Missing proof preserves ordinary transport even for the routine basis")
+                        XCTAssertFalse(physical.contains("If this routine wake needs no action or reply, call self_noop"), "Missing proof preserves ordinary transport even for the routine basis")
                         XCTAssertTrue(physical.contains(claim.fragment), "measure the physical provider bytes, not only a render handed to the test")
                         texts.append(physical)
                         fragmentBytes.append(claim.fragment.utf8.count)

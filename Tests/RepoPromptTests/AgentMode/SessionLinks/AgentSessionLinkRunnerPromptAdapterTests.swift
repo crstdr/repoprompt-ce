@@ -308,7 +308,7 @@ final class AgentSessionLinkHeadlessRunnerPromptAdapterTests: XCTestCase {
                 linkSetRevision: 1, isEnabled: true, isDeliverable: true, entries: [],
                 unacknowledgedOverflowCount: 1, overflowProduced: 1
             )
-            let hint = "If this routine wake needs no action or reply, call self_noop and end the turn without text."
+            let hint = "If this routine wake needs no action or reply, call self_noop, then give a brief closing reply."
             var sawFrozenHint = false
             harness.beforeProviderInputProof = {
                 let frozen = harness.claimStore.pendingClaim(dispatchID: .autoWake(wakeID: wakeID), observerSessionID: harness.observerSessionID)
@@ -322,6 +322,7 @@ final class AgentSessionLinkHeadlessRunnerPromptAdapterTests: XCTestCase {
             XCTAssertTrue(sawFrozenHint, "The regression must start with already-frozen positive copy")
             XCTAssertEqual(messages.count, 1, "No extra provider/RPCE turn or discovery retry")
             XCTAssertEqual(sent.userMessage.contains(hint), !withdrawSupport)
+            XCTAssertEqual(sent.userMessage.components(separatedBy: "If this routine wake needs no action or reply, call self_noop").count, withdrawSupport ? 1 : 2)
             XCTAssertTrue(sent.userMessage.contains("routine overflow"))
             XCTAssertEqual(harness.acceptedClaims.last?.routineQuietCheckIn, !withdrawSupport)
         }
