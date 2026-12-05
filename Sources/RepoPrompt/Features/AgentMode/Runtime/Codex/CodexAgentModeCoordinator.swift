@@ -3322,7 +3322,8 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
               let ready = firstUsableCodexFallback(session: session, blockedBy: nil),
               let head = claimCodexFallbackHead(
                   session: session, expectedQueueID: ready.id, beginsSuccessorAttempt: beginsSuccessorAttempt
-              ) else {
+              )
+        else {
             return false
         }
         dispatched = await dispatchClaimedCodexFallback(head, session: session)
@@ -7944,7 +7945,10 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             ?? session.pendingTurnRuntimeAnchors.first?.userItemID
         let wasRunAlreadyActive = session.runState.isActive
         var attemptedPhysicalSend = false {
-            didSet { inputAttemptChanged?(attemptedPhysicalSend) }
+            didSet {
+                inputAttemptChanged?(attemptedPhysicalSend)
+                if attemptedPhysicalSend { providerLaunchInput?.dispatchObservation?.beginAttempt() }
+            }
         }
         let priorAuthRetryTurn = session.codexPendingAuthRetryTurn
         var preparedSteerAuthRetryTurn: AgentTabSession.CodexPendingAuthRetryTurn?

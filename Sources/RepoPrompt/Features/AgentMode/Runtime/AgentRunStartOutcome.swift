@@ -205,17 +205,24 @@ final class AgentRunDispatchObservation {
     private let sink = AgentSessionLinkManagedSteerSink()
     private var attempted = false
 
-    func beginAttempt() { attempted = true }
+    func beginAttempt() {
+        attempted = true
+    }
 
     func confirmDispatch() {
         sink.resolve(.delivered(.runStarted))
+    }
+
+    /// Use only when the transport guarantees that this input did not reach its write boundary.
+    func confirmNotAttempted() {
+        sink.resolve(.notAccepted(message: "Initial provider dispatch was not attempted."))
     }
 
     func finish() {
         if attempted {
             sink.resolve(.unconfirmed(message: "Initial provider dispatch was not confirmed."))
         } else {
-            sink.resolve(.notAccepted(message: "Initial provider dispatch was not attempted."))
+            confirmNotAttempted()
         }
     }
 

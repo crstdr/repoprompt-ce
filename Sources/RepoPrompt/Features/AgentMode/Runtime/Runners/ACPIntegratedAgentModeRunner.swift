@@ -1615,6 +1615,8 @@ final class ACPIntegratedAgentModeRunner {
             testPromptConsumerCreated?()
         #endif
         let consumeTask = makeEventConsumer(events, session: session, runID: runID, runAttemptID: runAttemptID)
+        let dispatchObservation = providerLaunchInput?.dispatchObservation
+        let writeReceipt = dispatchObservation.map { _ in ACPAgentSessionController.PromptWriteReceipt() }
         do {
             let oracle = carry.exactNote ? nil : session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
             defer { session.oracleBackgroundAwareness.release(oracle) }
@@ -1624,13 +1626,13 @@ final class ACPIntegratedAgentModeRunner {
             let maximumTextBytes = runRequest.agentKind == .antigravity && carriesSwitchHandover
                 ? AgentProviderHandover.antigravityMaximumPromptBytes : nil
             phase = .providerDispatch
-            providerLaunchInput?.dispatchObservation?.beginAttempt()
+            dispatchObservation?.beginAttempt()
             let acknowledge = reserveWakeMarkerAcknowledgment(session: session, monitoring: monitoring, claim: released?.claim)
             try await controller.prompt(
-                oracle?.decorating(outbound) ?? outbound, request: runRequest, maximumTextBytes: maximumTextBytes,
-                acknowledgeBeforeTerminal: acknowledge
+                oracle?.decorating(outbound) ?? outbound, request: runRequest, writeReceipt: writeReceipt,
+                maximumTextBytes: maximumTextBytes, acknowledgeBeforeTerminal: acknowledge
             )
-            providerLaunchInput?.dispatchObservation?.confirmDispatch()
+            dispatchObservation?.confirmDispatch()
             session.oracleBackgroundAwareness.accept(oracle)
             // A non-throwing `controller.prompt` return is ACP's acceptance signal.
             session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
@@ -1639,6 +1641,7 @@ final class ACPIntegratedAgentModeRunner {
             applyProviderSessionIdentity(identity, session: session)
             log("controller.prompt returned; awaiting event consumer", runID: runID)
         } catch is ACPAgentSessionController.PromptTextBudgetExceeded {
+            dispatchObservation?.confirmNotAttempted()
             consumeTask.cancel()
             // An empty session loaded on retry would omit Antigravity's inline first-turn instructions.
             // Clear only the identity installed by this exact fresh attempt, before saving ready.
@@ -1663,6 +1666,8 @@ final class ACPIntegratedAgentModeRunner {
             }
             return .unwrittenProviderSwitch(errorText: "Too long to send with the handover.")
         } catch {
+            if writeReceipt?.mayHaveBeenWritten == false { dispatchObservation?.confirmNotAttempted() }
+            else { dispatchObservation?.finish() }
             await recordPromptFailure(session: session, controller: controller, carry: carry, oversightDispatch: oversightDispatch)
             let normalizedError = await controller.normalizeError(error)
             let normalizedText = displayText(for: normalizedError)

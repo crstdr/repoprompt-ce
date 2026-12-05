@@ -387,7 +387,6 @@ final class ClaudeIntegratedAgentModeRunner {
                         await lease.providerInitializationCompleted(provider: providerName, outcome: "superseded")
                         return .superseded
                     }
-                    dispatchObservation?.beginAttempt()
                     let sendOutcome = await self.claudeCoordinator.sendClaudeNativeMessage(
                         session: session,
                         text: initialMessageForRun,
@@ -407,7 +406,6 @@ final class ClaudeIntegratedAgentModeRunner {
                         overflowEvidence: (receipt, { overflowInput = $0 })
                     )
                     if sendOutcome == .sent {
-                        dispatchObservation?.confirmDispatch()
                         session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
                     } else {
                         dispatchObservation?.finish()
