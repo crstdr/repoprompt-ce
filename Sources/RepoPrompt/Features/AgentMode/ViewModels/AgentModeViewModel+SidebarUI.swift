@@ -205,55 +205,86 @@ extension AgentModeViewModel {
             #endif
             let report = await AgentSessionDeletionOrigin.currentTaskLocal.withValue(.userUI) {
                 var report = PromptViewModel.ComposeTabMutationReport()
+                guard let workspace = workspaceManager?.activeWorkspace else { return report }
+                let foregroundID = promptManager.activeComposeTabID
+                let foregroundIsCurrent: @MainActor () -> Bool = {
+                    contextIsCurrent() && promptManager.activeComposeTabID == foregroundID
+                }
+                func rejectChangedContext() {
+                    report.rejections.append(.init(kind: .close, reason: .mutationContextChanged, tabID: nil, message: "The workspace or selection changed before removal."))
+                }
                 var ordinaryIDs = targets.activeDeleteTabIDs
+                var missingSessions: [TabSession] = []
+                var protectedIDs = Set<UUID>()
                 let originalCarriers = Dictionary(
-                    (workspaceManager?.activeWorkspace?.composeTabs ?? [])
-                        .filter { targets.activeDeleteTabIDs.contains($0.id) }.map { ($0.id, $0) },
+                    workspace.composeTabs.filter { targets.activeDeleteTabIDs.contains($0.id) }.map { ($0.id, $0) },
                     uniquingKeysWith: { first, _ in first }
                 )
+                // Classify first so an active ghost never selects another admitted deletion target.
                 for tabID in targets.activeDeleteTabIDs.sorted(by: { $0.uuidString < $1.uuidString }) {
-                    guard contextIsCurrent() else { break }
-                    guard let carrier = originalCarriers[tabID],
-                          let sessionID = carrier.activeAgentSessionID
-                    else { continue }
-                    guard workspaceManager?.composeTab(with: tabID)?.activeAgentSessionID == sessionID else {
-                        ordinaryIDs.remove(tabID)
-                        report.rejections.append(.init(kind: .close, reason: .mutationContextChanged, tabID: tabID, message: "The requested chat changed before removal."))
-                        continue
+                    guard foregroundIsCurrent() else { rejectChangedContext()
+                        return report
                     }
-                    let session = await prepareSidebarDeleteSession(tabID: tabID)
-                    guard contextIsCurrent() else { break }
-                    guard workspaceManager?.activeWorkspace?.composeTabs.first(where: { $0.id == tabID })?.activeAgentSessionID == sessionID,
-                          sessions[tabID] === session, session.activeAgentSessionID == sessionID
+                    guard let carrier = originalCarriers[tabID], let sessionID = carrier.activeAgentSessionID else { continue }
+                    let admission = await prepareSidebarDeleteSession(tabID: tabID, sessionID: sessionID, workspace: workspace)
+                    guard foregroundIsCurrent() else { rejectChangedContext()
+                        return report
+                    }
+                    switch admission {
+                    case .ordinary:
+                        break
+                    case let .missing(session):
+                        ordinaryIDs.remove(tabID)
+                        protectedIDs.insert(tabID)
+                        missingSessions.append(session)
+                    case let .refused(message):
+                        ordinaryIDs.remove(tabID)
+                        protectedIDs.insert(tabID)
+                        report.rejections.append(.init(kind: .close, reason: .requiredSessionPreflight, tabID: tabID, message: message))
+                    }
+                }
+
+                // One read-only Chat catalog proof per batch, refreshed only if storage changes.
+                var chatProof: ChatDataService.SavedChatAbsenceProof?
+                @MainActor
+                func removeMissing(_ session: TabSession) async {
+                    let tabID = session.tabID
+                    guard let target = captureUnavailableTabRemoval(for: session),
+                          target.carrier.activeAgentSessionID == originalCarriers[tabID]?.activeAgentSessionID,
+                          foregroundIsCurrent()
                     else {
-                        ordinaryIDs.remove(tabID)
-                        report.rejections.append(.init(kind: .close, reason: .mutationContextChanged, tabID: tabID, message: "The requested chat changed before removal."))
-                        continue
+                        report.rejections.append(.init(kind: .close, reason: .requiredSessionPreflight, tabID: tabID, message: "The tab changed or has work that would be lost. Review it before removing it."))
+                        return
                     }
-                    if session.qualifiedRestorationReadiness.isAuthoritative { continue }
-                    // Never send a refused unavailable projection through destructive cleanup.
-                    ordinaryIDs.remove(tabID)
-                    let outcome: PromptViewModel.UnavailableTabRemovalOutcome = if let target = captureUnavailableTabRemoval(for: session) {
-                        await removeUnavailableTab(target, isMutationContextCurrent: contextIsCurrent, onProjectionRemovalCommitted: onProjectionRemovalCommitted)
-                    } else {
-                        .refused
+                    if chatProof.map({ ChatDataService.isSavedChatAbsenceProofCurrent($0, workspace: workspace) }) != true {
+                        chatProof = await ChatDataService.savedChatAbsenceProof(workspace: workspace)
                     }
+                    guard let chatProof, foregroundIsCurrent() else { rejectChangedContext()
+                        return
+                    }
+                    let outcome = await removeUnavailableTab(target, savedChatProof: chatProof, isMutationContextCurrent: foregroundIsCurrent, onProjectionRemovalCommitted: onProjectionRemovalCommitted)
                     switch outcome {
                     case .refused:
-                        let message = session.qualifiedRestorationReadiness.terminalFailure == .missingPayload
-                            ? "The tab changed or has work that would be lost. Review it before removing it."
-                            : session.operationAdmissionFailureMessage ?? "The unavailable chat could not be safely removed."
-                        report.rejections.append(.init(kind: .close, reason: .requiredSessionPreflight, tabID: tabID, message: message))
+                        report.rejections.append(.init(kind: .close, reason: .requiredSessionPreflight, tabID: tabID, message: "The tab changed or has work that would be lost. Review it before removing it."))
                     case .removed:
+                        protectedIDs.remove(tabID)
                         report.removedComposeTabIDs.insert(tabID)
                     case .workspaceSaveUnconfirmed:
                         report.removedComposeTabIDs.insert(tabID)
                         report.cleanupIssues.append(.init(tabID: tabID, reason: .close, message: "Workspace persistence could not be confirmed."))
                     }
                 }
+                for session in missingSessions where session.tabID != foregroundID {
+                    guard foregroundIsCurrent() else { rejectChangedContext()
+                        return report
+                    }
+                    await removeMissing(session)
+                }
+                guard foregroundIsCurrent() else { rejectChangedContext()
+                    return report
+                }
                 if !ordinaryIDs.isEmpty || !targets.archivedDeleteTargets.isEmpty {
                     let ordinaryTargets = ordinaryIDs
-                    let protectedIDs = targets.activeDeleteTabIDs.subtracting(ordinaryTargets)
                     await report.merge(promptManager.deleteComposeAndStashedTabs(
                         composeTabIDs: ordinaryTargets,
                         archivedTargets: targets.archivedDeleteTargets,
@@ -267,6 +298,9 @@ extension AgentModeViewModel {
                         },
                         onProjectionRemovalCommitted: onProjectionRemovalCommitted
                     ))
+                }
+                if let foregroundGhost = missingSessions.first(where: { $0.tabID == foregroundID }) {
+                    await removeMissing(foregroundGhost)
                 }
                 return report
             }

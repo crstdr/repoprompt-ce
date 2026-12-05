@@ -509,8 +509,10 @@ class OracleViewModel: ObservableObject {
     /// Guard against tab-change reentry while switching sessions.
     private var isSwitchingTabsForSession: Bool = false
 
-    // Sessions pinned in memory (e.g. MCP tool calls building a reply).
+    /// Sessions pinned in memory (e.g. MCP tool calls building a reply).
     private var pinnedSessionRefCounts: [UUID: Int] = [:]
+    // Unlike the stream registry, this covers headless preparation through final persistence.
+    private var headlessOperationCountsByTabID: [UUID: Int] = [:]
     private var recentDisplayedSessionIDs: [UUID] = []
     private let recentDisplayedSessionLimit = 2
     private var sessionSwitchGeneration: Int = 0
@@ -715,17 +717,37 @@ class OracleViewModel: ObservableObject {
         workspaceManager.setActiveChatTabs(tabs)
     }
 
+    @MainActor
+    func beginHeadlessOperation(for tabID: UUID) {
+        headlessOperationCountsByTabID[tabID, default: 0] += 1
+    }
+
+    @MainActor
+    func endHeadlessOperation(for tabID: UUID) {
+        if headlessOperationCountsByTabID[tabID, default: 0] <= 1 {
+            headlessOperationCountsByTabID.removeValue(forKey: tabID)
+        } else {
+            headlessOperationCountsByTabID[tabID, default: 0] -= 1
+        }
+    }
+
+    @MainActor
+    func hasHeadlessWork(for tabID: UUID) -> Bool {
+        headlessOperationCountsByTabID[tabID] != nil
+    }
+
     /// An empty UUID assigned on tab visit is not Chat work. Preserve any resident,
     /// saved, draft, or in-flight conversation associated with this carrier.
     @MainActor
     func confirmsNoResidentChat(for carrier: ComposeTabState, workspaceID: UUID) -> Bool {
+        guard !hasHeadlessWork(for: carrier.id) else { return false }
         let associatedSessions = sessions.filter { $0.composeTabID == carrier.id || $0.id == carrier.activeChatSessionID }
         guard associatedSessions.allSatisfy({
             $0.composeTabID == carrier.id && $0.workspaceID == workspaceID && $0.fileURL == nil && $0.effectiveMessageCount == 0
         }) else { return false }
         var ids = Set(associatedSessions.map(\.id))
         if let id = carrier.activeChatSessionID { ids.insert(id) }
-        if promptViewModel.activeComposeTabID == carrier.id {
+        if promptViewModel.activeComposeTabID == carrier.id || currentSessionID.map(ids.contains) == true {
             guard messages.isEmpty, inputText.isEmpty else { return false }
             if let id = currentSessionID { ids.insert(id) }
         }
@@ -738,7 +760,7 @@ class OracleViewModel: ObservableObject {
                 && runStateBySession[id]?.pendingAttachmentPreparationID == nil
                 && pinnedSessionRefCounts[id, default: 0] == 0
                 && sessionSwitchInProgressID != id
-                && autosaveTasksByWorkspaceID[workspaceID]?[id] == nil
+                && !autosaveTasksByWorkspaceID.values.contains(where: { $0[id] != nil })
                 && OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: id) == nil
         }
     }

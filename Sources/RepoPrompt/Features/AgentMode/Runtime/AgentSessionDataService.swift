@@ -1462,6 +1462,11 @@ actor AgentSessionDataService {
         }
     }
 
+    /// Point read for explicit removal classification, using the same qualified sidecar location.
+    func readSavedConversation(id: UUID, for workspace: WorkspaceModel) throws -> AgentSession? {
+        try readSavedConversation(id: id, workspaceID: workspace.id, directory: resolvedWorkspaceFolderURL(for: workspace))
+    }
+
     /// Read-only history presentation. Unlike runtime restoration this must not repair the
     /// payload/index, reconcile worktrees, allocate a writer, or create missing storage.
     func readSavedConversation(id: UUID, workspaceID: UUID, directory: URL) throws -> AgentSession? {

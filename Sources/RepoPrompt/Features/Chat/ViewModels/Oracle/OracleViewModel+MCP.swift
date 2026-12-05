@@ -1475,6 +1475,8 @@ extension OracleViewModel {
     ) async throws -> ChatSendReply {
         // Check cancellation at entry
         try Task.checkCancellation()
+        beginHeadlessOperation(for: tabID)
+        defer { endHeadlessOperation(for: tabID) }
 
         let activationLease: WorkspaceActivityCoordinator.ActivationLease?
         if let workspaceID {
@@ -2025,7 +2027,7 @@ extension MCPOracleToolService {
             }
             if cancel { return Self.backgroundEnvelope(.notFound, caller: caller) }
             if let owner = registry.singleReservation(chatID: handle.chatID) {
-				return Self.backgroundEnvelope(owner == caller.owner ? .unavailable : .notFound, caller: caller)
+                return Self.backgroundEnvelope(owner == caller.owner ? .unavailable : .notFound, caller: caller)
             }
             return nil
         }
