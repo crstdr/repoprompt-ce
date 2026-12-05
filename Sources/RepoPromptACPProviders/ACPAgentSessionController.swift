@@ -911,7 +911,8 @@ package actor ACPAgentSessionController {
         request overrideRunRequest: ACPRunRequest? = nil,
         writeReceipt: PromptWriteReceipt? = nil,
         maximumTextBytes: Int? = nil,
-        steeringActivePrompt: Bool = false
+        steeringActivePrompt: Bool = false,
+        acknowledgeBeforeTerminal: (@MainActor @Sendable () async -> Void)? = nil
     ) async throws {
         if steeringActivePrompt {
             try Task.checkCancellation()
@@ -932,7 +933,7 @@ package actor ACPAgentSessionController {
         try await submitPromptTurn(
             .message(message), sessionID: sessionID, overrideRunRequest: overrideRunRequest,
             writeReceipt: writeReceipt, maximumTextBytes: maximumTextBytes,
-            steeringActivePrompt: steeringActivePrompt
+            steeringActivePrompt: steeringActivePrompt, acknowledgeBeforeTerminal: acknowledgeBeforeTerminal
         )
     }
 
@@ -991,7 +992,8 @@ package actor ACPAgentSessionController {
         overrideRunRequest: ACPRunRequest?,
         writeReceipt: PromptWriteReceipt? = nil,
         maximumTextBytes: Int? = nil,
-        steeringActivePrompt: Bool = false
+        steeringActivePrompt: Bool = false,
+        acknowledgeBeforeTerminal: (@MainActor @Sendable () async -> Void)? = nil
     ) async throws {
         let promptTurnID = UUID()
         if provider.providerID == .antigravity {
@@ -1127,6 +1129,14 @@ package actor ACPAgentSessionController {
         // actor drain pending stderr so openCodeEmptyPromptDiagnosticMessage
         // sees the error line.
         await Task.yield()
+        // The matching RPC response confirms input; publish its host provenance before sealing.
+        if let acknowledgeBeforeTerminal {
+            await acknowledgeBeforeTerminal()
+            guard activePromptTurnID == promptTurnID, state == .promptRunning else {
+                settlePromptTurn(promptTurnID, result: .success(()))
+                return
+            }
+        }
         if steersWithoutCancellingPrompt, activePromptTurnID != promptTurnID {
             settlePromptTurn(promptTurnID, result: .success(()))
             return

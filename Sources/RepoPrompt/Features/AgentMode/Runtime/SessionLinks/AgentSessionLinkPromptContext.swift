@@ -814,6 +814,7 @@ enum AgentSessionLinkPromptClaimOutcome: Equatable {
 struct AgentSessionLinkDispatchContext: Equatable {
     let dispatchID: AgentSessionLinkPromptDispatchID
     let isPeriodic: Bool
+    var markerSequenceIndex: Int?
 
     @MainActor
     init(session: AgentTabSession, dispatchID: AgentSessionLinkPromptDispatchID) {

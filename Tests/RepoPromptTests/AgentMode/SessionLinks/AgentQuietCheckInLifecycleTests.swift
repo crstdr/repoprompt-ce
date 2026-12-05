@@ -713,34 +713,69 @@ extension AgentQuietCheckInLifecycleTests {
             let hostID = f.context.invocationID
             let request = ACPRunRequest(agentKind: .antigravity, modelString: nil, workspacePath: nil, resumeSessionID: nil, attachments: [], taskLabelKind: nil)
             let controller = try ACPAgentSessionController(provider: antigravityReplayProvider(), runRequest: request)
+            let shouldCertify = variant == "native-first" || variant == "host-first"
+            let markerKey = f.session.reserveHostMarkerSequence()
+            let input = ["toolSummary": "Close routine wake"]
             let start: [String: Any] = [
                 "sessionUpdate": "tool_call", "toolCallId": "call_7", "name": "mcp_RepoPromptCE_self_noop",
-                "status": "in_progress", "rawInput": ["toolSummary": "Close routine wake"]
+                "status": "in_progress", "rawInput": input, "args": input
             ]
+            let pending = start.merging(["sessionUpdate": "tool_call_update", "status": "pending"]) { _, new in new }
+            let progress = pending.merging(["status": "in_progress"]) { _, new in new }
             let done = start.merging([
                 "sessionUpdate": "tool_call_update", "status": variant == "error" ? "failed" : "completed",
-                "rawOutput": #"{"result":"done"}"#
+                "rawOutput": #"{"result":"done"}"#,
+                "content": [["type": "content", "content": ["type": "text", "text": #"{"result":"done"}"#]]]
             ]) { _, new in new }
             let events = await controller.test_replayQuietNotifications(
-                [start, done].map { ("session/update", ["sessionId": "live", "update": $0]) },
+                [start, pending, progress, done].map { ("session/update", ["sessionId": "live", "update": $0]) },
                 sessionID: "live", loadReplay: false
             )
             _ = try await f.body()
             XCTAssertEqual(f.session.quietLedger.acceptedDeclarationInvocationID(owner: f.owner), hostID)
+            if shouldCertify {
+                f.session.test_observeQuietSealEligibility = { XCTAssertTrue($0, "Terminal observation cut rejected") }
+                f.session.test_beforeQuietMetadataSeal = { [weak session = f.session] in
+                    guard let session else { return }
+                    let rows = session.items.filter { $0.sequenceIndex >= markerKey }
+                    XCTAssertEqual(session.quietLedger.baseline(owner: f.owner)?.turnID, session.transcript.turns.last?.id)
+                    XCTAssertEqual(session.quietLedger.candidateStartKey(owner: f.owner), markerKey, "Terminal range or occurrence changed")
+                    XCTAssertTrue(session.quietLedger.canCertify(owner: f.owner, terminalState: .completed, normal: true, hasSuccessor: false, endKey: session.nextSequenceIndex - 1, rangeIsComplete: true, rows: rows), "Terminal source no longer qualifies")
+                }
+            }
             await runner.testSettleQuietReplay(session: f.session, runID: runID, owner: f.owner, controller: controller) {
                 @MainActor func host() {
                     runner.testHandleTrackerToolCall(invocationID: hostID, toolName: "self_noop", args: [:], session: f.session)
                     runner.testHandleTrackerToolResult(invocationID: hostID, toolName: "self_noop", args: [:], resultJSON: #"{"result":"done"}"#, isError: false, session: f.session)
                 }
-                if variant == "host-first" { host() }
+                if variant == "host-first" {
+                    host()
+                }
                 for event in events {
                     guard case let .stream(result) = event else { continue }
                     f.session.noteAcceptedStream(result, owner: f.owner)
+                    if shouldCertify {
+                        XCTAssertFalse(f.session.quietLedger.hasOrdinaryOccurrence(owner: f.owner), "Unexpected ingress: \(result.type) \(String(describing: result.antigravityQuietEvidence))")
+                    }
                     if let tool = AgentToolStreamEvent.from(result) {
                         XCTAssertTrue(runner.handleToolStreamEvent(tool, session: f.session))
                     }
                 }
-                if variant != "host-first" { host() }
+                if variant != "host-first" {
+                    host()
+                }
+                f.session.noteAcceptedStream(AIStreamResult(type: "content", text: "."), owner: f.owner)
+                let stream = f.window.agentModeViewModel.runtimeSessionStore.stream
+                stream.enqueueAssistantDelta(".", session: f.session)
+                XCTAssertTrue(f.session.appendAcceptedHostMarker(
+                    .laneUpdateAutoWake(wakeID: f.wakeID, acceptedAt: Date(), sequenceIndex: markerKey),
+                    fillsReservedSequence: true
+                ))
+                stream.flushPendingAssistantDelta(f.session)
+                stream.endActiveAssistantSegment(f.session)
+                if shouldCertify {
+                    XCTAssertFalse(f.session.quietLedger.hasOrdinaryOccurrence(owner: f.owner), "Closing reply and accepted marker should remain eligible")
+                }
                 if variant == "extra-tool" {
                     runner.testHandleTrackerToolCall(invocationID: UUID(), toolName: "file_search", args: [:], session: f.session)
                 }
@@ -750,13 +785,43 @@ extension AgentQuietCheckInLifecycleTests {
                     stop.antigravityQuietEvidence = .idleStartEndTurn
                     f.session.noteAcceptedStream(stop, owner: f.owner)
                 }
+                if shouldCertify {
+                    let rows = f.session.items.filter { $0.sequenceIndex >= markerKey }
+                    XCTAssertEqual(f.session.quietLedger.candidateStartKey(owner: f.owner), markerKey)
+                    XCTAssertTrue(f.session.quietLedger.declarationMaySeal(owner: f.owner, canonicalInvocations: rows.compactMap(\.toolInvocationID)))
+                    XCTAssertTrue(f.session.quietLedger.canCertify(owner: f.owner, terminalState: .completed, normal: true, hasSuccessor: false, endKey: f.session.nextSequenceIndex - 1, rangeIsComplete: true, rows: rows))
+                }
             }
             let quiet = variant == "native-first" || variant == "host-first"
             XCTAssertEqual(f.session.quietLedger.facts, .init(settledThrough: 1, ordinaryThrough: quiet ? 0 : 1), variant)
             let declarations = f.session.items.filter { $0.toolName == "self_noop" }
             XCTAssertEqual(declarations.count, 1, variant)
             XCTAssertEqual(declarations.first?.quietCheckInWakeID, quiet ? f.wakeID : nil, variant)
+            let wakeRows = f.session.items.filter { $0.sequenceIndex >= markerKey }
+            XCTAssertEqual(Array(wakeRows.prefix(3)).map(\.id), try [f.wakeID, XCTUnwrap(declarations.first).id, XCTUnwrap(wakeRows.first { $0.text == "." }).id])
+            XCTAssertEqual(wakeRows.first?.quietCheckInWakeID, quiet ? f.wakeID : nil, variant)
+            XCTAssertEqual(wakeRows.first { $0.text == "." }?.quietCheckInWakeID, quiet ? f.wakeID : nil, variant)
+            f.window.agentModeViewModel.refreshDerivedTranscriptState(for: f.session, publishActivePresentation: false)
+            let local = AgentTranscriptProjectionBuilder.build(from: f.session.transcript, excludingQuiet: true)
+            XCTAssertEqual(local.workingRows.contains { $0.id == f.wakeID }, !quiet, variant)
+            XCTAssertEqual(local.workingRows.contains { $0.text == "." }, !quiet, variant)
         }
+    }
+
+    func testAcknowledgedLaneMarkerDoesNotSplitBufferedAssistantURL() throws {
+        let f = try AgentSelfNoopTests.Fixture(agent: .antigravity)
+        let stream = f.window.agentModeViewModel.runtimeSessionStore.stream
+        let key = f.session.reserveHostMarkerSequence()
+        stream.enqueueAssistantDelta("Open http://127.0.0.1", session: f.session)
+        stream.flushPendingAssistantDelta(f.session)
+        stream.enqueueAssistantDelta(":47613/", session: f.session)
+        XCTAssertTrue(f.session.appendAcceptedHostMarker(
+            .laneUpdateAutoWake(wakeID: f.wakeID, acceptedAt: Date(), sequenceIndex: key), fillsReservedSequence: true
+        ))
+        stream.flushPendingAssistantDelta(f.session)
+        let rows = f.session.items.filter { $0.sequenceIndex >= key }
+        XCTAssertEqual(rows.map(\.kind), [.system, .assistant])
+        XCTAssertEqual(rows.last?.text, "Open http://127.0.0.1:47613/")
     }
 
     func testDevinRawUnknownPlanEchoAndControllerForeignLoadFencesRemainDisabledTogether() async throws {
