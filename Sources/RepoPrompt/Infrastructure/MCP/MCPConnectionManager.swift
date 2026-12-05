@@ -316,7 +316,7 @@ typealias MCPConnectionCallLimiterWatchdogDiagnostics = MCPDomainConnectionCallL
 typealias AsyncLimiter = MCPDomainAsyncLimiter
 
 /// Inputs that can change a returned advertisement, independently of route renewal.
-/// Stored only with the existing observation; never a reconstructed or expected catalog.
+/// Captured from an actual returned catalog; never a reconstructed or expected catalog.
 struct MCPRunCatalogOfferInputs: Equatable {
     let advertisementRevision: UInt64
     let registryID: UUID
@@ -329,11 +329,11 @@ struct MCPRunCatalogOfferInputs: Equatable {
     let connectionIdentity: ObjectIdentifier?
     let clientIdentifier: String?
 
-    func matchesExceptRegistryAndLinks(_ other: Self) -> Bool {
+    func matchesSelfNoopIdentity(_ other: Self) -> Bool {
         advertisementRevision == other.advertisementRevision && registryID == other.registryID
             && selfNoopRegistration != nil && selfNoopRegistration == other.selfNoopRegistration
-            && policyRevision == other.policyRevision && connectionPolicyRevision == other.connectionPolicyRevision
-            && connectionIdentity == other.connectionIdentity && clientIdentifier == other.clientIdentifier
+            && connectionIdentity != nil && connectionIdentity == other.connectionIdentity
+            && clientIdentifier == other.clientIdentifier
     }
 }
 
@@ -1332,6 +1332,15 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         let peer: MCPApprovalProcessIdentity
     }
 
+    /// Wire evidence belongs to the live socket, not the turn. It cannot confer routing authority.
+    private struct PhysicalWarmSelfNoopEvidence: Equatable {
+        let route: AgentSessionLinkRunCatalogRouteToken
+        let tool: MCP.Tool
+        let inputs: MCPRunCatalogOfferInputs
+        let expiresAt: Date?
+    }
+
+    private var physicalWarmSelfNoopEvidence: [UUID: PhysicalWarmSelfNoopEvidence] = [:]
     private var physicalWarmTransports: [UUID: PhysicalWarmTransport] = [:]
     private var lastPhysicalWarmGeneration: UInt64 = 0
     private var physicalWarmCleanupCounts: [UUID: Int] = [:]
@@ -3682,7 +3691,10 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         catalogStartRevision: UInt64? = nil
     ) async {
         let runID = initialRouteToken?.runID ?? runIDByConnectionID[connectionID]
-        guard let runID else { return }
+        guard let runID else {
+            physicalWarmSelfNoopEvidence.removeValue(forKey: connectionID)
+            return
+        }
 
         let initialRevision = runCatalogObservationByRunID[runID]?.projectionRevision ?? 0
         // Advertisement crossed other owners above. This fresh read is intentional: reusing its
@@ -3732,6 +3744,16 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         // An overlapping older list cannot retract the same live wrapper offer.
         let preservesNewerCompactOffer = hasNewerObservation && currentRouteToken == initialRouteToken
             && wantsCompactToolCatalog(connectionID) && currentObservation?.returnedSurface == returnedSurface
+        // A subsequent uncertain or ambiguous list cannot carry an earlier offer into another turn.
+        if let transport = physicalWarmTransports[connectionID],
+           offerIsCurrent, ownsObservation, !preservesNewerCompactOffer,
+           let route = finalSnapshot?.routeToken, transport.route.hasSameClientIncarnation(as: route),
+           let offerInputs, let tool = exactSelfNoopOffer(returnedCatalog, inputs: offerInputs, expiresAt: offerExpiresAt, connectionID: connectionID)
+        {
+            physicalWarmSelfNoopEvidence[connectionID] = .init(route: route, tool: tool, inputs: offerInputs, expiresAt: offerExpiresAt)
+        } else {
+            physicalWarmSelfNoopEvidence.removeValue(forKey: connectionID)
+        }
         if ownsObservation, !preservesNewerCompactOffer {
             _ = await publishRunCatalogObservation(
                 runID: runID,
@@ -3758,7 +3780,50 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         }
     }
 
-    /// Reads only the existing run observation; never waits for catalog convergence or requests a
+    private func exactSelfNoopOffer(
+        _ catalog: [String: [MCP.Tool]]?, inputs: MCPRunCatalogOfferInputs,
+        expiresAt: Date?, connectionID: UUID
+    ) -> MCP.Tool? {
+        guard isEnabledState, let connection = connections[connectionID],
+              inputs.connectionIdentity == ObjectIdentifier(connection), inputs.selfNoopRegistration != nil,
+              inputs.clientIdentifier == clientIdentifier(forConnection: connectionID),
+              inputs.advertisementRevision == Self.catalogAdvertisementRevision,
+              expiresAt.map({ Date() < $0 }) ?? true,
+              let matches = catalog?[MCPWindowToolName.selfNoop], matches.count == 1
+        else { return nil }
+        return matches.first
+    }
+
+    private func rehydrateWarmSelfNoopObservation(runID: UUID, connectionID: UUID, transport: PhysicalWarmTransport) async {
+        guard !Task.isCancelled, let evidence = physicalWarmSelfNoopEvidence[connectionID],
+              let route = await authoritativeRunCatalogRouteToken(for: runID),
+              evidence.route.hasSameClientIncarnation(as: route),
+              transport.route.hasSameClientIncarnation(as: route),
+              physicalWarmTransports[connectionID] == transport,
+              runCatalogObservationByRunID[runID]?.routeToken != route,
+              let inputs = await runCatalogOfferInputs(route: route),
+              evidence.inputs.matchesSelfNoopIdentity(inputs),
+              let live = await liveSelfNoopDefinition(route: route), live.tool == evidence.tool,
+              await runCatalogOfferInputs(route: route) == inputs,
+              !Task.isCancelled, isEnabledState, isCurrentCatalogRouteToken(route),
+              physicalWarmTransports[connectionID] == transport,
+              physicalWarmSelfNoopEvidence[connectionID] == evidence,
+              runCatalogObservationByRunID[runID]?.routeToken != route,
+              inputs.advertisementRevision == Self.catalogAdvertisementRevision,
+              evidence.expiresAt.map({ Date() < $0 }) ?? true,
+              live.expiresAt.map({ Date() < $0 }) ?? true
+        else { return }
+        // This is only wire evidence for the direct declaration. Never reconstruct wrapper
+        // readiness or make a dormant socket authoritative from a previous list.
+        await publishRunCatalogObservation(
+            runID: runID, routeToken: route, hasAgentSessionLink: nil,
+            hasAnyActiveLink: nil, hasActiveOutboundLink: nil,
+            returnedCatalog: [MCPWindowToolName.selfNoop: [evidence.tool]],
+            offerInputs: evidence.inputs, offerExpiresAt: evidence.expiresAt, supersedesWaiters: false
+        )
+    }
+
+    /// Reads the existing run observation and its retained wire evidence; never waits for catalog convergence or requests a
     /// relist. Callers still own routine-role, exact attempt and final binding qualification.
     func hasCurrentReturnedTool(
         _ definition: MCP.Tool,
@@ -3781,13 +3846,21 @@ actor ServerNetworkManager: MCPServerConnectionHost {
 
         // Persistent clients can keep a direct self_noop offer across unrelated catalog churn.
         // Reprove only that definition against current admission, without treating the old list as current.
-        guard offered.matchesExceptRegistryAndLinks(inputs),
+        guard offered.matchesSelfNoopIdentity(inputs),
               let current = await liveSelfNoopDefinition(route: currentRoute), current.tool == definition,
               await runCatalogOfferInputs(route: currentRoute) == inputs,
               isEnabledState, isCurrentCatalogRouteToken(currentRoute),
               inputs.advertisementRevision == Self.catalogAdvertisementRevision,
               runCatalogObservationByRunID[routeToken.runID]?.projection == projection
         else { return false }
+        // A rehydrated direct offer has no family fingerprint. An intervening uncertain list
+        // may withdraw its connection-local evidence even if a newer run projection is retained.
+        if projection.returnedSurface == nil {
+            guard let evidence = physicalWarmSelfNoopEvidence[currentRoute.connectionID],
+                  evidence.route.hasSameClientIncarnation(as: currentRoute),
+                  evidence.tool == definition, evidence.inputs == offered,
+                  evidence.expiresAt == projection.offerExpiresAt else { return false }
+        }
         let now = Date()
         return projection.hasUnchangedOffer(at: now) && (current.expiresAt.map { now < $0 } ?? true)
     }
@@ -4207,9 +4280,15 @@ actor ServerNetworkManager: MCPServerConnectionHost {
             {
                 continue
             }
-            let returnedPresence = observation?.routeToken == routeToken
-                ? observation?.hasAgentSessionLink
-                : nil
+            let sameRoute = routeToken != nil && observation?.routeToken == routeToken
+            let returnedPresence = sameRoute ? observation?.hasAgentSessionLink : nil
+            // Scope refreshes can change other tool definitions without changing the sampled
+            // inputs. Preserve only the direct tool whose full live definition is re-proved.
+            let preservedTool: MCP.Tool? = if sameRoute, let inputs = observation?.offerInputs {
+                exactSelfNoopOffer(observation?.returnedCatalog, inputs: inputs, expiresAt: observation?.offerExpiresAt, connectionID: connectionID)
+            } else {
+                nil
+            }
             _ = await publishRunCatalogObservation(
                 runID: runID,
                 routeToken: routeToken,
@@ -4217,7 +4296,10 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                 hasAnyActiveLink: hasAnyActiveLink,
                 hasActiveOutboundLink: hasActiveOutboundLink,
                 expectedSurface: expectedSurface,
-                returnedSurface: observation?.routeToken == routeToken ? observation?.returnedSurface : nil,
+                returnedSurface: sameRoute ? observation?.returnedSurface : nil,
+                returnedCatalog: preservedTool.map { [MCPWindowToolName.selfNoop: [$0]] },
+                offerInputs: preservedTool == nil ? nil : observation?.offerInputs,
+                offerExpiresAt: preservedTool == nil ? nil : observation?.offerExpiresAt,
                 supersedesWaiters: false
             )
             await notifyToolListChanged(connectionID: connectionID)
@@ -7952,6 +8034,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
             agentsMapApprovedPeers.removeValue(forKey: id)
             automaticAgentAdmissions.removeValue(forKey: id)
             physicalWarmTransports.removeValue(forKey: id)
+            physicalWarmSelfNoopEvidence.removeValue(forKey: id)
             #if DEBUG
                 debugDomainPeerIdentityByConnectionID.removeValue(forKey: id)
             #endif
@@ -9023,6 +9106,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         agentsMapApprovedPeers.removeValue(forKey: id)
         automaticAgentAdmissions.removeValue(forKey: id)
         physicalWarmTransports.removeValue(forKey: id)
+        physicalWarmSelfNoopEvidence.removeValue(forKey: id)
         connectionTasks.removeValue(forKey: id)
         pendingConnections.removeValue(forKey: id)
         connectionStats.removeValue(forKey: id)
@@ -9550,6 +9634,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                    automaticAdmission, connectionID: connectionID, clientName: clientName, requiresPendingPolicy: false
                ), connectionLifecycleState.isLive(connectionID: connectionID, generation: expectedLifecycleGeneration)
             {
+                physicalWarmSelfNoopEvidence.removeValue(forKey: connectionID)
                 physicalWarmTransports[connectionID] = .init(route: route, peer: peer)
                 lastPhysicalWarmGeneration = max(lastPhysicalWarmGeneration, route.routingAuthorityGeneration)
             }
@@ -13992,6 +14077,9 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         if let receipt = policy.cleanupReceipt, receipt.routeOwner != nil, !ownsRunRegistration(receipt) {
             return .rejected(runID: policy.runID, reason: "stale_connection")
         }
+        if let warmTransport, let runID = policy.runID {
+            await rehydrateWarmSelfNoopObservation(runID: runID, connectionID: connectionID, transport: warmTransport)
+        }
         await notifyToolListChanged(connectionID: connectionID)
         if let receipt = policy.cleanupReceipt, receipt.routeOwner != nil, !ownsRunRegistration(receipt) {
             return .rejected(runID: policy.runID, reason: "stale_connection")
@@ -16503,6 +16591,9 @@ actor ServerNetworkManager: MCPServerConnectionHost {
 
         Self.catalogAdvertisementDidChange()
         isEnabledState = enabled
+        if !enabled {
+            physicalWarmSelfNoopEvidence.removeAll()
+        }
         log.notice("RepoPrompt MCP enabled state changed to: \(enabled)")
 
         // Compact readiness must change even for clients that do not relist.

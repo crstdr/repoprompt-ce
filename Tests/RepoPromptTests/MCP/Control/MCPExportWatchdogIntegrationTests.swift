@@ -1671,7 +1671,7 @@ import XCTest
                 var link: DomainAgentSessionLinkReference?
                 var failure: Error?
                 do {
-                    let observer = try await Self.prepareQueuedSessionAdminAgent(fixture, context: fixture.contextA, antigravity: true)
+                    let observer = try await Self.prepareQueuedSessionAdminAgent(fixture, context: fixture.contextA, antigravity: true, verifyHelper: true)
                     agent = observer
                     let target = try await Self.prepareRestoredSession(fixture, context: fixture.contextB)
                     targetFileURL = target.fileURL
@@ -1775,6 +1775,7 @@ import XCTest
                         XCTAssertNotEqual(removedInputs?.outboundRevision, inputs?.outboundRevision)
                         let retained = await manager.debugRunCatalogProjection(for: observer.runID)
                         XCTAssertEqual(retained, offer)
+                        await assertWarmSelfNoopProofDeniedAfterCleanup(manager: manager, agent: observer, original: route) {}
                     case .expiry:
                         let deadline = try XCTUnwrap(approved.grant.guardrails.expiresAt)
                         XCTAssertEqual(offer.offerExpiresAt, deadline)
@@ -1782,10 +1783,11 @@ import XCTest
                         XCTAssertFalse(offer.hasUnchangedOffer(at: deadline))
                         scopes.linkConsent.replace([])
                         let after = await supports()
-                        scopes.linkConsent.replace([approved.grant])
                         XCTAssertFalse(after, "The literal offer cannot outlive its live consent")
                         let retained = await manager.debugRunCatalogProjection(for: observer.runID)
                         XCTAssertEqual(retained, offer)
+                        await assertWarmSelfNoopProofDeniedAfterCleanup(manager: manager, agent: observer, original: route) {}
+                        scopes.linkConsent.replace([approved.grant])
                     }
                 } catch {
                     failure = error
@@ -1869,6 +1871,10 @@ import XCTest
                 let socket = agent.endpoint
                 let window = agent.context.window
                 let tabID = agent.context.tabID
+                let definition = AgentSessionLinkExecutionRuntime.selfNoopCatalogDefinition
+                let initialProjection = await manager.debugRunCatalogProjection(for: agent.runID)
+                let initialOffer = try XCTUnwrap(initialProjection)
+                XCTAssertTrue(initialOffer.containsReturnedTool(definition))
                 let first = try await socket.callTool(name: "self_noop", arguments: [:])
                 let firstResult = try XCTUnwrap(Self.responseObject(from: first)["result"] as? [String: Any])
                 guard firstResult["isError"] as? Bool != true else {
@@ -1893,6 +1899,21 @@ import XCTest
                 let armed = await manager.requireExpectedAgentPIDForPendingPolicy(for: socket.clientName, runID: agent.runID)
                 XCTAssertTrue(armed)
                 let next = await manager.authoritativeRunCatalogRouteToken(runID: agent.runID, windowID: window.windowID, tabID: tabID)
+                if verifyHelper {
+                    let nextProjection = await manager.debugRunCatalogProjection(for: agent.runID)
+                    let offer = try XCTUnwrap(nextProjection, "Arming must publish the retained wire offer before provider input qualification")
+                    XCTAssertEqual(offer.routeToken, next)
+                    XCTAssertTrue(offer.containsReturnedTool(definition))
+                    XCTAssertEqual(offer.offerInputs, initialOffer.offerInputs)
+                    XCTAssertEqual(offer.offerExpiresAt, initialOffer.offerExpiresAt)
+                    let supports = try await manager.hasCurrentReturnedTool(
+                        definition, routeToken: XCTUnwrap(next), projectionRevision: offer.projectionRevision
+                    )
+                    XCTAssertTrue(supports, "The next turn must prove the returned tool without another tools/list")
+                    let session = try XCTUnwrap(window.agentModeViewModel.sessions[tabID])
+                    XCTAssertTrue(window.agentModeViewModel.linkExecutionRuntime.selfNoopHintIsCurrent(for: session))
+                    XCTAssertFalse(offer.isReady, "A direct returned tool is not proof of wrapper readiness")
+                }
                 let second = try await socket.callTool(name: "self_noop", arguments: [:])
                 let secondResult = try XCTUnwrap(Self.responseObject(from: second)["result"] as? [String: Any])
                 let queue = await manager.debugPendingPolicySnapshot(for: socket.clientName)
@@ -1908,6 +1929,148 @@ import XCTest
                     XCTAssertEqual(queue.count, 1)
                     XCTAssertEqual(secondResult["isError"] as? Bool, true)
                 }
+            }
+        }
+
+        func testAntigravityWarmTurnRejectsDisabledSelfNoop() async throws {
+            try await withReadyCompactSocket(verifyHelper: true) { manager, agent, original in
+                await assertWarmSelfNoopProofDeniedAfterCleanup(manager: manager, agent: agent, original: original) {
+                    await ToolAvailabilityStore.shared.toggle(MCPWindowToolName.selfNoop, enabled: false)
+                }
+                await ToolAvailabilityStore.shared.toggle(MCPWindowToolName.selfNoop, enabled: true)
+            }
+        }
+
+        func testAntigravityWarmTurnRejectsDifferentReturnedDefinition() async throws {
+            try await withReadyCompactSocket(verifyHelper: true) { manager, agent, original in
+                await manager.debugSetReturnedCatalogToolsForTesting { tools, _ in
+                    tools.map { tool in
+                        guard tool.name == MCPWindowToolName.selfNoop else { return tool }
+                        return MCP.Tool(name: tool.name, description: "Different returned definition", inputSchema: tool.inputSchema)
+                    }
+                }
+                do {
+                    _ = try await agent.endpoint.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                } catch {
+                    await manager.debugSetReturnedCatalogToolsForTesting(nil)
+                    throw error
+                }
+                await manager.debugSetReturnedCatalogToolsForTesting(nil)
+                await assertWarmSelfNoopProofDeniedAfterCleanup(manager: manager, agent: agent, original: original) {}
+            }
+        }
+
+        private func assertWarmSelfNoopProofDeniedAfterCleanup(
+            manager: ServerNetworkManager, agent: QueuedSessionAdminAgent, original: AgentSessionLinkRunCatalogRouteToken,
+            change: @MainActor () async -> Void
+        ) async {
+            let window = agent.context.window.windowID
+            let tab = agent.context.tabID
+            let client = agent.endpoint.clientName
+            let definition = AgentSessionLinkExecutionRuntime.selfNoopCatalogDefinition
+            let initial = await manager.debugRunCatalogProjection(for: agent.runID)
+            await manager.revokeClientConnectionPolicy(for: client, windowID: window, runID: agent.runID)
+            await change()
+            await manager.installClientConnectionPolicy(
+                for: client, windowID: window, restrictedTools: [MCPWindowToolName.agentManage],
+                tabID: tab, runID: agent.runID, additionalTools: [], purpose: .agentModeRun,
+                allowsAgentExternalControlTools: true, requiresExpectedAgentPID: true
+            )
+            let armed = await manager.requireExpectedAgentPIDForPendingPolicy(for: client, runID: agent.runID, windowID: window)
+            XCTAssertTrue(armed)
+            let next = await manager.authoritativeRunCatalogRouteToken(runID: agent.runID, windowID: window, tabID: tab)
+            XCTAssertEqual(next?.connectionID, original.connectionID, "The negative case must still commit the same socket")
+            XCTAssertNotEqual(next?.routingAuthorityGeneration, original.routingAuthorityGeneration)
+            let current = await manager.debugRunCatalogProjection(for: agent.runID)
+            if let next {
+                let supported = await manager.hasCurrentReturnedTool(
+                    definition, routeToken: next, projectionRevision: current?.projectionRevision ?? initial?.projectionRevision ?? 0
+                )
+                XCTAssertFalse(supported)
+            }
+        }
+
+        func testNoncompactUnchangedRouteRefreshPreservesDirectSelfNoopEvidence() async throws {
+            try await MCPSharedServerTestLease.shared.withLease { lease in
+                let fixture = try await PersistentMCPTestFixture.make(lease: lease, domainRuntime: AppDomainRuntimeComposition.shared.runtime)
+                let manager = fixture.networkManager
+                var agent: QueuedSessionAdminAgent?
+                var failure: Error?
+                do {
+                    let observer = try await Self.prepareQueuedSessionAdminAgent(fixture, context: fixture.contextA)
+                    agent = observer
+                    let candidate = await manager.authoritativeRunCatalogRouteToken(
+                        runID: observer.runID, windowID: observer.context.window.windowID, tabID: observer.context.tabID
+                    )
+                    let route = try XCTUnwrap(candidate)
+                    await manager.debugSetActiveSessionLinkEndpointsForTesting([route.observerEndpoint])
+                    _ = try await observer.endpoint.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    let before = await manager.debugRunCatalogProjection(for: observer.runID)
+                    let initial = try XCTUnwrap(before)
+                    let definition = AgentSessionLinkExecutionRuntime.selfNoopCatalogDefinition
+                    XCTAssertTrue(initial.containsReturnedTool(definition))
+                    await manager.notifyToolListChangedForAgentSession(observer.sessionID, forceRelist: true)
+                    let after = await manager.debugRunCatalogProjection(for: observer.runID)
+                    let refreshed = try XCTUnwrap(after)
+                    XCTAssertGreaterThan(refreshed.projectionRevision, initial.projectionRevision)
+                    XCTAssertEqual(refreshed.routeToken, route)
+                    XCTAssertEqual(refreshed.offerInputs, initial.offerInputs)
+                    XCTAssertEqual(refreshed.offerExpiresAt, initial.offerExpiresAt)
+                    let proof = await manager.hasCurrentReturnedTool(definition, routeToken: route, projectionRevision: refreshed.projectionRevision)
+                    XCTAssertTrue(proof)
+                    XCTAssertEqual(Set(refreshed.returnedCatalog?.keys ?? [:].keys), [definition.name])
+                } catch { failure = error }
+                await manager.debugSetActiveSessionLinkEndpointsForTesting(nil)
+                if let agent {
+                    await Self.cleanupEndpoint(agent.endpoint, manager: manager)
+                    await manager.cleanupRunRoutingState(for: agent.runID, windowID: agent.context.window.windowID)
+                }
+                await fixture.cleanup()
+                if let agent {
+                    try await AgentSessionDataService.shared.deleteAgentSessionFile(agent.fileURL)
+                }
+                try await fixture.assertCleanedUp()
+                if let failure {
+                    throw failure
+                }
+            }
+        }
+
+        func testAntigravityWarmTurnRejectsReplacementWithoutList() async throws {
+            try await withReadyCompactSocket(verifyHelper: true) { manager, agent, original in
+                let client = agent.endpoint.clientName
+                let window = agent.context.window.windowID
+                let tab = agent.context.tabID
+                let initial = await manager.debugRunCatalogProjection(for: agent.runID)
+                let initialOffer = try XCTUnwrap(initial)
+                await manager.revokeClientConnectionPolicy(for: client, windowID: window, runID: agent.runID)
+                await Self.cleanupEndpoint(agent.endpoint, manager: manager)
+                await manager.installClientConnectionPolicy(
+                    for: client, windowID: window, restrictedTools: [MCPWindowToolName.agentManage],
+                    tabID: tab, runID: agent.runID, additionalTools: [], purpose: .agentModeRun,
+                    allowsAgentExternalControlTools: true, requiresExpectedAgentPID: true
+                )
+                await manager.registerExpectedAgentPID(getpid(), for: client, runID: agent.runID)
+                let replacement = try await PersistentMCPTestEndpoint.make(
+                    label: "warm-replacement", networkManager: manager, clientName: client,
+                    useProductionAgentAdmission: true, verifyHelper: true, listTools: false
+                )
+                do {
+                    let next = await manager.authoritativeRunCatalogRouteToken(runID: agent.runID, windowID: window, tabID: tab)
+                    let route = try XCTUnwrap(next)
+                    XCTAssertEqual(route.connectionID, replacement.connectionID)
+                    XCTAssertNotEqual(route.connectionID, original.connectionID)
+                    let current = await manager.debugRunCatalogProjection(for: agent.runID)
+                    let supported = await manager.hasCurrentReturnedTool(
+                        AgentSessionLinkExecutionRuntime.selfNoopCatalogDefinition,
+                        routeToken: route, projectionRevision: current?.projectionRevision ?? initialOffer.projectionRevision
+                    )
+                    XCTAssertFalse(supported)
+                } catch {
+                    await Self.cleanupEndpoint(replacement, manager: manager)
+                    throw error
+                }
+                await Self.cleanupEndpoint(replacement, manager: manager)
             }
         }
 
@@ -6401,6 +6564,7 @@ import XCTest
             useProductionAgentAdmission: Bool = false,
             verifyHelper: Bool = false,
             sessionToken overrideSessionToken: String? = nil,
+            listTools: Bool = true,
             requiredToolNames: Set<String> = [
                 MCPWindowToolName.readFile,
                 MCPWindowToolName.search,
@@ -6505,6 +6669,7 @@ import XCTest
                 _ = try MCPExportWatchdogIntegrationTests.responseObject(from: initialize)
                 try await startTask.value
                 try client.sendNotification(method: "notifications/initialized", params: [:])
+                guard listTools else { return endpoint }
                 let tools = try await client.request(method: "tools/list", params: [:])
                 let names = try Set(Self.toolNames(from: tools))
                 let missing = requiredToolNames.subtracting(names)
