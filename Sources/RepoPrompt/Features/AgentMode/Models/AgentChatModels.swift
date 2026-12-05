@@ -626,7 +626,7 @@ public enum AgentUserInputOrigin: String, Codable, Sendable, Equatable {
 /// App-owned provenance for noncomposer local client input. Labels are display data, not caller identity.
 public struct AgentExternalInputMetadata: Codable, Sendable, Equatable, Hashable {
     public enum Origin: String, Codable, Sendable {
-        case externalClient, agentsMap, mcpResident
+        case externalClient, agentsMap, mcpResident, unknownExternal
     }
 
     public let origin: Origin
@@ -644,7 +644,7 @@ public struct AgentExternalInputMetadata: Codable, Sendable, Equatable, Hashable
     public init(from decoder: any Decoder) throws {
         let box = try decoder.container(keyedBy: CodingKeys.self)
         self.init(
-            origin: (try? box.decode(Origin.self, forKey: .origin)) ?? .externalClient,
+            origin: (try? box.decode(Origin.self, forKey: .origin)) ?? .unknownExternal,
             clientLabel: try? box.decode(String.self, forKey: .clientLabel),
             context: try? box.decode(String.self, forKey: .context)
         )
@@ -653,7 +653,7 @@ public struct AgentExternalInputMetadata: Codable, Sendable, Equatable, Hashable
     static func decode<Key: CodingKey>(from box: KeyedDecodingContainer<Key>, forKey key: Key) -> Self? {
         guard box.contains(key) else { return nil }
         // A present but malformed value (including explicit null) must not erase provenance.
-        return (try? box.decode(Self.self, forKey: key)) ?? Self(origin: .externalClient)
+        return (try? box.decode(Self.self, forKey: key)) ?? Self(origin: .unknownExternal)
     }
 }
 

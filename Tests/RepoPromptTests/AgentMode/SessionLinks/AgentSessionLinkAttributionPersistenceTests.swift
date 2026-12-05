@@ -139,12 +139,46 @@ final class AgentSessionLinkAttributionPersistenceTests: XCTestCase {
         }
     }
 
+    func testExternalReadProvenanceSurvivesCanonicalRetentionAndReload() throws {
+        let cases: [(AgentExternalInputMetadata, String, String?)] = [
+            (.init(origin: .externalClient, clientLabel: "Unverified label", context: "password=fixture ~/note"), "local_client", "password=[redacted] ~/note"),
+            (.init(origin: .externalClient), "local_client", nil),
+            (.init(origin: .agentsMap, clientLabel: "Agents Map"), "local_client", nil),
+            (.init(origin: .mcpResident, clientLabel: "MCP client"), "mcp_client", nil),
+            (.init(origin: .unknownExternal), "external_client", nil)
+        ]
+        for (metadata, source, context) in cases {
+            let user = AgentChatItem.user("body", sequenceIndex: 0, externalInputMetadata: metadata)
+            let transcript = AgentTranscriptIO.buildTranscript(from: [user, .assistant("done", sequenceIndex: 1)])
+            var rows = [user]
+            for tier in [AgentTranscriptRetentionTier.full, .condensed, .summary, .archived] {
+                var retained = transcript
+                retained.turns[0].retentionTier = tier
+                let compacted = AgentTranscriptCompactor.compact(retained)
+                let restored = try JSONDecoder().decode(AgentTranscript.self, from: JSONEncoder().encode(compacted))
+                let canonical = AgentSessionLinkExecutionRuntime.canonicalTranscript(from: restored, sourceItemsRevision: 1)
+                try rows.append(XCTUnwrap(canonical.rows.first { $0.kind == .user }))
+            }
+            for row in rows {
+                let item = try XCTUnwrap(AgentSessionLinkTranscriptSanitizer.sanitize(row: row))
+                let payload = try XCTUnwrap(AgentSessionLinkResponseRenderer.transcriptItemValue(item).objectValue)
+                XCTAssertEqual(payload["role"]?.stringValue, "user")
+                XCTAssertEqual(payload["text"]?.stringValue, "body")
+                XCTAssertEqual(payload["external_source"]?.stringValue, source)
+                XCTAssertEqual(payload["external_verified"], .bool(false))
+                XCTAssertEqual(payload["external_context"]?.stringValue, context)
+                XCTAssertNil(payload["client_label"])
+                XCTAssertNil(payload["cross_session_origin"])
+            }
+        }
+    }
+
     func testMalformedExternalMetadataNeverFallsBackToLocalInput() throws {
         let json = """
         {"id":"\(UUID().uuidString)","timestamp":0,"kind":"user","text":"hello","sequenceIndex":1,"externalInputMetadata":{"origin":77,"clientLabel":"bad\\nlabel","context":"valid <ref>"}}
         """
         let row = try JSONDecoder().decode(AgentChatItem.self, from: Data(json.utf8))
-        XCTAssertEqual(row.externalInputMetadata, .init(origin: .externalClient, context: "valid <ref>"))
+        XCTAssertEqual(row.externalInputMetadata, .init(origin: .unknownExternal, context: "valid <ref>"))
         XCTAssertTrue(row.hasNonLocalProvenance)
         XCTAssertNil(row.userInputOrigin)
     }
