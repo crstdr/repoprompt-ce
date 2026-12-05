@@ -117,6 +117,43 @@ final class AgentSessionTranscriptRuntimeTests: XCTestCase {
         }
     }
 
+    func testRestoredCompletedAntigravityTurnSuppliesFirstQuietBaseline() async throws {
+        try await assertRestoredAntigravityQuietBaseline(preparedWithPendingQuestion: false)
+    }
+
+    func testHydrationWithStalePendingQuestionImportPolicyCannotSupplyQuietBaseline() async throws {
+        try await assertRestoredAntigravityQuietBaseline(preparedWithPendingQuestion: true)
+    }
+
+    private func assertRestoredAntigravityQuietBaseline(preparedWithPendingQuestion: Bool) async throws {
+        try await withPayload(agent: .antigravity, hasPendingQuestionUI: preparedWithPendingQuestion) { payload in
+            let session = AgentTabSession(tabID: payload.restoredIndexEntry.tabID)
+            session.installPersistentSessionBinding(.init(
+                tabID: session.tabID, sessionID: payload.sessionID, workspaceID: payload.sourceWorkspaceID
+            ))
+            let policy = AgentCodexSelectionPolicy(options: [.low, .high], defaultEffort: .low, lastUsed: nil)
+            let selection = AgentSessionHydrationRuntime.Selection(agent: .antigravity, modelRaw: payload.normalizedSelection.modelRaw, explicitReasoningEffortRaw: nil)
+            let applied = try XCTUnwrap(try AgentSessionHydrationRuntime.apply(
+                payload, attempt: hydrationAttempt(for: session), selection: selection, codexPolicy: policy,
+                indexedPlacement: nil, usage: AgentSessionUsageRuntime()
+            ))
+            XCTAssertTrue(applied.commitReadiness())
+            XCTAssertFalse(session.hasPendingQuestionUI)
+            let sync = AgentSessionTranscriptRuntime.syncState(for: session, projectionProtection: session.transcriptProjectionProtection)
+            XCTAssertEqual(session.derivedTranscriptSyncState == sync, !preparedWithPendingQuestion)
+            let turn = try XCTUnwrap(session.transcript.turns.last)
+            XCTAssertEqual(turn.retentionTier, .full)
+            XCTAssertNotNil(turn.completedAt)
+            let owner = session.beginRunAttempt(source: "restored quiet wake")
+            if preparedWithPendingQuestion {
+                XCTAssertNil(session.quietLedger.baseline(owner: owner), "The prepared import policy no longer matches the live session")
+            } else {
+                XCTAssertEqual(session.quietLedger.baseline(owner: owner)?.turnID, turn.id)
+                XCTAssertEqual(session.quietLedger.baseline(owner: owner)?.sourceRevision, session.sourceItemsRevision)
+            }
+        }
+    }
+
     func testFullHydrationRejectsStaleIncarnationBeforeAnyPayloadMutation() async throws {
         try await withPayload { payload in
             let session = AgentTabSession(tabID: payload.restoredIndexEntry.tabID)
@@ -291,7 +328,7 @@ final class AgentSessionTranscriptRuntimeTests: XCTestCase {
         }
     }
 
-    private func withPayload(legacyWorkspace: Bool = false, keepAlive: Bool = false, _ body: (AgentSessionHydrationPayload) throws -> Void) async throws {
+    private func withPayload(legacyWorkspace: Bool = false, keepAlive: Bool = false, agent: AgentProviderKind? = nil, hasPendingQuestionUI: Bool = false, _ body: (AgentSessionHydrationPayload) throws -> Void) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("M9TranscriptRuntime-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let workspace = WorkspaceModel(name: "Window-free transcript", repoPaths: [], customStoragePath: root)
@@ -305,6 +342,7 @@ final class AgentSessionTranscriptRuntimeTests: XCTestCase {
             ].map { AgentChatItemPersist(from: $0) },
             lastRunState: "completed"
         )
+        if let agent { saved.agentKind = agent.rawValue }
         saved.parentSessionID = UUID()
         saved.createdByOverseerSessionID = UUID()
         saved.isMCPOriginated = true
@@ -317,7 +355,7 @@ final class AgentSessionTranscriptRuntimeTests: XCTestCase {
         _ = try await service.saveAgentSession(saved, for: workspace)
         let payload = try await service.preparePersistedHydration(.init(
             workspace: workspace, tabID: tabID, sessionID: sessionID, resolvedDisplayName: "Saved transcript",
-            hasPendingQuestionUI: false, transcriptViewportState: .init(isDetachedFromLiveBottom: false), isCompressedHistoryRevealed: false,
+            hasPendingQuestionUI: hasPendingQuestionUI, transcriptViewportState: .init(isDetachedFromLiveBottom: false), isCompressedHistoryRevealed: false,
             initialPerformanceSnapshot: .empty
         ))
         try body(XCTUnwrap(payload))

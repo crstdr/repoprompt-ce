@@ -184,10 +184,10 @@
             let window: WindowState
             var workspace: WorkspaceManagerViewModel
             let session: AgentTabSession
-            let owner: AgentRunOwnership
+            private(set) var owner: AgentRunOwnership
             let endpoint: DomainAgentSessionLinkEndpointIdentity
-            let context: ToolInvocationContext
-            let wakeID = UUID()
+            private(set) var context: ToolInvocationContext
+            private(set) var wakeID = UUID()
             var origin: AgentSelfMCPCallOrigin
             var returnedEndpoint: DomainAgentSessionLinkEndpointIdentity?
             var beforeMetadata: () async -> Void = {}
@@ -248,6 +248,16 @@
                 vm.test_setCurrentTabIDOverride(tabID)
                 XCTAssertEqual(vm.currentPaneOwner?.workspaceID, model.id)
                 return try Fixture(preparedWindow: window, preparedTabID: tabID)
+            }
+
+            func beginNextAttempt() throws {
+                XCTAssertFalse(session.runState.isActive)
+                session.installRunID(UUID())
+                owner = session.beginRunAttempt(source: "self-noop-body-test")
+                session.runState = .running
+                wakeID = UUID()
+                context = .trustedLocal(toolName: MCPWindowToolName.selfNoop, metadata: .init(connectionID: UUID(), clientName: "self-noop-test", windowID: window.windowID))
+                origin = try .init(endpoint: endpoint, runID: XCTUnwrap(session.runID), runAttemptID: owner.attemptID)
             }
 
             func body() async throws -> Value {

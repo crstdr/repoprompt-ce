@@ -102,6 +102,10 @@ final class AgentModeRunService {
 
     #if DEBUG
         var testBeforeCancellationCommit: (@MainActor (AgentTabSession) async -> Void)?
+        var testACPRunner: ACPIntegratedAgentModeRunner {
+            acpRunner
+        }
+
         var testAfterACPExistingControllerProbe: ((ACPIntegratedAgentModeRunner.ExistingControllerProbe) -> Void)? {
             get { acpRunner.testAfterExistingControllerProbe }
             set { acpRunner.testAfterExistingControllerProbe = newValue }

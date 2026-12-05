@@ -132,6 +132,10 @@ struct AgentRunQuietLedger {
     private mutating func noteAntigravityNative(
         _ result: AIStreamResult, evidence: AIStreamResult.AntigravityQuietEvidence, owner: AgentRunOwnership
     ) {
+        if case .sessionInfo = evidence {
+            if result.type != "status" { noteOccurrence(owner: owner) }
+            return
+        }
         if case .idleStartEndTurn = evidence {
             attempt?.antigravity.idleStartEndTurn = true
             return

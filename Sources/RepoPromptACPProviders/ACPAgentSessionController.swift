@@ -2312,7 +2312,7 @@ package actor ACPAgentSessionController {
         #endif
         guard let update = params["update"] as? [String: Any] else {
             if provider.providerID == .antigravity,
-               params["sessionId"] == nil || params["sessionId"] as? String == sessionID
+               sessionID == nil || params["sessionId"] as? String == nil || params["sessionId"] as? String == sessionID
             {
                 antigravityToolInventoryUncertain = true
             }
@@ -2356,7 +2356,13 @@ package actor ACPAgentSessionController {
         if antigravityToolUpdate {
             noteAntigravityToolInventory(update, incomingSessionID: params["sessionId"] as? String)
         }
-        if shouldSuppressSessionLoadReplayUpdate(update) {
+        let suppressReplay = shouldSuppressSessionLoadReplayUpdate(update)
+        if provider.providerID == .antigravity, suppressSessionLoadReplayUpdates, !suppressReplay {
+            // Configuration updates were handled above. An unclassifiable replay may be an
+            // incomplete tool update, so dropping it cannot establish an empty inventory.
+            antigravityToolInventoryUncertain = true
+        }
+        if suppressReplay {
             #if DEBUG
                 captureRawACPEvent(
                     kind: "session.update.suppressed",
@@ -2415,6 +2421,15 @@ package actor ACPAgentSessionController {
                 normalizedEvents.insert(.stream(AIStreamResult(type: "event", text: nil)), at: 0)
             }
         }
+        if provider.providerID == .antigravity, activePromptTurnID != nil, !antigravityToolUpdate,
+           params["sessionId"] as? String == self.sessionID,
+           update["sessionUpdate"] as? String == "session_info_update",
+           normalizedEvents.count == 1, case var .stream(result) = normalizedEvents[0], result.type == "status"
+        {
+            // An attributed session title update is administrative, not a new task or tool.
+            result.antigravityQuietEvidence = .sessionInfo
+            normalizedEvents[0] = .stream(result)
+        }
         #if DEBUG
             captureNormalizedACPEvents(normalizedEvents, sessionID: sessionID, sourceUpdate: update)
         #endif
@@ -2432,13 +2447,21 @@ package actor ACPAgentSessionController {
 
     private func noteAntigravityToolInventory(_ update: [String: Any], incomingSessionID: String?) {
         let status = update["status"] as? String
-        if sessionID == nil {
-            // session/load can replay before the controller learns its session ID. Never mistake
-            // a dropped, potentially open replay for an empty inventory.
-            if !["completed", "failed", "cancelled"].contains(status ?? "") { antigravityToolInventoryUncertain = true }
+        // session/load already names its target, even before bootstrap publishes the live ID.
+        // Preserve the live identity fence for configuration and other session-scoped events.
+        let loadingSessionID: String? = if suppressSessionLoadReplayUpdates, case let .load(existingSessionID) = sessionConfiguration.mode {
+            existingSessionID
+        } else {
+            nil
+        }
+        guard let inventorySessionID = sessionID ?? loadingSessionID else {
+            antigravityToolInventoryUncertain = true
             return
         }
-        guard incomingSessionID == nil || incomingSessionID == sessionID else { return }
+        if let incomingSessionID, incomingSessionID != inventorySessionID {
+            if loadingSessionID != nil { antigravityToolInventoryUncertain = true }
+            return
+        }
         guard incomingSessionID != nil, let id = update["toolCallId"] as? String,
               ["tool_call", "tool_call_update"].contains(update["sessionUpdate"] as? String ?? ""),
               !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -2773,6 +2796,9 @@ package actor ACPAgentSessionController {
                 suppressSessionLoadReplayUpdates = false
                 log("ACP session/load failed for \(existingSessionID): \(error.localizedDescription)")
                 if shouldFallbackToNewSessionAfterLoadFailure(error, existingSessionID: existingSessionID) {
+                    // The failed load and fresh session are different inventory authorities.
+                    antigravityOpenToolIDs.removeAll()
+                    antigravityToolInventoryUncertain = false
                     fallbackResumeSessionIDForPromptClearing = existingSessionID
                     log("Falling back to ACP session/new after missing \(provider.providerID.rawValue) session \(existingSessionID)")
                     diagnose(.info("ACP session/load could not find \(provider.providerID.rawValue) session \(existingSessionID); opening a fresh session."))
