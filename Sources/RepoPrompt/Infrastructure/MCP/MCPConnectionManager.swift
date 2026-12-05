@@ -3796,8 +3796,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         let connectionID = route.connectionID
         let expiresAt = await AppDomainRuntimeComposition.shared.runtime.agentSessionLinkAuthority.catalogConsentExpiresAt(endpoint: route.observerEndpoint)
         guard let grants = await liveSessionLinkGrantSnapshot(connectionID: connectionID),
-              grants.routeToken == route, grants.hasActiveOutboundLink,
-              !wantsCompactToolCatalog(connectionID) else { return nil }
+              grants.routeToken == route, grants.hasActiveOutboundLink else { return nil }
         let policy = effectivePolicyState(for: connectionID)
         let disabled = await MainActor.run { ToolAvailabilityStore.shared.effectiveDisabledTools }
         let domainPolicy = MCPToolAdmissionPolicy.clientPolicySnapshot(
@@ -3822,7 +3821,10 @@ actor ServerNetworkManager: MCPServerConnectionHost {
             inputSchema: schema,
             annotations: CodexMCPToolAnnotationProjection.project(current.annotations.mcpAnnotations, clientIdentifier: clientIdentifier(forConnection: connectionID))
         )
-        return (tool, expiresAt)
+        // Reprove the native definition as advertised, including compact clients' projection.
+        let projected = MCPCompactToolCatalog.project([tool], compact: wantsCompactToolCatalog(connectionID), enabled: isEnabledState)
+        guard let live = projected.first(where: { $0.name == MCPWindowToolName.selfNoop }) else { return nil }
+        return (live, expiresAt)
     }
 
     /// Two bounded revision collections establish a coherent sample across the input owners.
