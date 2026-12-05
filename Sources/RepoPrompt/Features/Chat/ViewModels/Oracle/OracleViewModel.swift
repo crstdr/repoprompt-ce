@@ -715,6 +715,34 @@ class OracleViewModel: ObservableObject {
         workspaceManager.setActiveChatTabs(tabs)
     }
 
+    /// An empty UUID assigned on tab visit is not Chat work. Preserve any resident,
+    /// saved, draft, or in-flight conversation associated with this carrier.
+    @MainActor
+    func confirmsNoResidentChat(for carrier: ComposeTabState, workspaceID: UUID) -> Bool {
+        let associatedSessions = sessions.filter { $0.composeTabID == carrier.id || $0.id == carrier.activeChatSessionID }
+        guard associatedSessions.allSatisfy({
+            $0.composeTabID == carrier.id && $0.workspaceID == workspaceID && $0.fileURL == nil && $0.effectiveMessageCount == 0
+        }) else { return false }
+        var ids = Set(associatedSessions.map(\.id))
+        if let id = carrier.activeChatSessionID { ids.insert(id) }
+        if promptViewModel.activeComposeTabID == carrier.id {
+            guard messages.isEmpty, inputText.isEmpty else { return false }
+            if let id = currentSessionID { ids.insert(id) }
+        }
+        return ids.allSatisfy { id in
+            messageStore[id]?.isEmpty != false
+                && ephemeralDrafts[id, default: ""].isEmpty
+                && !streamingSessions.contains(id)
+                && runStateBySession[id]?.activeQueryId == nil
+                && runStateBySession[id]?.activeStreamId == nil
+                && runStateBySession[id]?.pendingAttachmentPreparationID == nil
+                && pinnedSessionRefCounts[id, default: 0] == 0
+                && sessionSwitchInProgressID != id
+                && autosaveTasksByWorkspaceID[workspaceID]?[id] == nil
+                && OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: id) == nil
+        }
+    }
+
     @MainActor
     func sessions(forTabID tabID: UUID?) -> [ChatSession] {
         guard let tabID else { return sessions }

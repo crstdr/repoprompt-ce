@@ -511,6 +511,36 @@ actor ChatDataService {
         }
     }
 
+    /// Strict, read-only absence proof for an explicit unavailable-tab removal commit.
+    /// The normal catalog listing may prune history and skip unreadable headers.
+    nonisolated static func confirmsNoSavedChat(for carrier: ComposeTabState, workspace: WorkspaceModel) -> Bool {
+        do {
+            let root = try resolvedWorkspaceFolderURL(for: workspace)
+            let folder = root.appendingPathComponent("Chats")
+            try AppProfileLocations.current.validateMetadataFile(folder)
+            let files = FileManager.default
+            // A missing Chats directory is valid only under a readable, qualified workspace.
+            let children = try files.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+            guard children.contains(where: { $0.lastPathComponent.caseInsensitiveCompare("Chats") == .orderedSame }) else { return true }
+            for url in try files.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) {
+                guard url.lastPathComponent.hasPrefix("ChatSession-"), url.pathExtension.lowercased() == "json" else { continue }
+                try AppProfileLocations.current.validateMetadataFile(url)
+                if let activeID = carrier.activeChatSessionID,
+                   url.lastPathComponent.caseInsensitiveCompare("ChatSession-\(activeID.uuidString).json") == .orderedSame
+                {
+                    return false
+                }
+                let session = try loadChatSessionStubFromDisk(from: url)
+                if session.composeTabID == carrier.id || session.id == carrier.activeChatSessionID {
+                    return false
+                }
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
     /// Returns a list of "ChatSession-xxx.json" files in the workspace’s Chats folder, sorted by mod date desc.
     func listChatSessions(for workspace: WorkspaceModel) async throws -> [URL] {
         let chatsFolder = try Self.resolvedWorkspaceFolderURL(for: workspace).appendingPathComponent("Chats")

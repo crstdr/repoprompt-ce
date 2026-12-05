@@ -1061,6 +1061,153 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         XCTAssertFalse(reopened.prompt.currentComposeTabs.contains(where: { $0.id == tabID }))
     }
 
+    func testRemoveUnavailableTabWithEmptyChatPlaceholder() async throws {
+        let root = try makeRoot()
+        let tabID = UUID()
+        let workspace = makeWorkspace(root: root, tabID: tabID, sessionID: UUID())
+        let fixture = try await makeUnavailableTabFixture(root: root, workspace: workspace, withOracle: true)
+        let oracle = try XCTUnwrap(fixture.oracle)
+        let placeholder = await oracle.startNewChatSession(tabID: tabID)
+        let chatID = try XCTUnwrap(placeholder)
+        XCTAssertEqual(fixture.manager.composeTab(with: tabID)?.activeChatSessionID, chatID)
+        let missing = await fixture.vm.ensureSessionReady(tabID: tabID)
+        let target = try XCTUnwrap(fixture.vm.captureUnavailableTabRemoval(for: missing))
+
+        oracle.storeDraftText(for: chatID, "Unsaved Chat draft")
+        let draftRefusal = await fixture.vm.removeUnavailableTab(target)
+        XCTAssertEqual(draftRefusal, .refused)
+        oracle.storeDraftText(for: chatID, "")
+        let sessionIndex = try XCTUnwrap(oracle.sessions.firstIndex(where: { $0.id == chatID }))
+        oracle.sessions[sessionIndex].messageCount = 1
+        let residentRefusal = await fixture.vm.removeUnavailableTab(target)
+        XCTAssertEqual(residentRefusal, .refused)
+        oracle.sessions[sessionIndex].messageCount = nil
+        oracle.pinSession(chatID)
+        let inFlightRefusal = await fixture.vm.removeUnavailableTab(target)
+        XCTAssertEqual(inFlightRefusal, .refused)
+        oracle.unpinSession(chatID)
+
+        let saved = ChatSession(id: chatID, workspaceID: workspace.id, composeTabID: tabID)
+        let file = try await ChatDataService().saveChatSession(saved, for: workspace)
+        let bytes = try Data(contentsOf: file)
+        let diskRefusal = await fixture.vm.removeUnavailableTab(target)
+        XCTAssertEqual(diskRefusal, .refused)
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
+        try FileManager.default.removeItem(at: file)
+        let unrelated = ChatSession(workspaceID: workspace.id, composeTabID: UUID())
+        let unrelatedFile = try await ChatDataService().saveChatSession(unrelated, for: workspace)
+        let unrelatedBytes = try Data(contentsOf: unrelatedFile)
+        try Data("Unreadable chat header".utf8).write(to: unrelatedFile)
+        let lookupRefusal = await fixture.vm.removeUnavailableTab(target)
+        XCTAssertEqual(lookupRefusal, .refused)
+        try unrelatedBytes.write(to: unrelatedFile)
+
+        let result = await fixture.vm.removeUnavailableTab(target)
+        XCTAssertEqual(result, .removed)
+        XCTAssertFalse(fixture.prompt.currentComposeTabs.contains(where: { $0.id == tabID }))
+        let savedWorkspace = try await persistCarrier(fixture)
+        XCTAssertFalse(savedWorkspace.composeTabs.contains(where: { $0.id == tabID }))
+        XCTAssertEqual(try Data(contentsOf: unrelatedFile), unrelatedBytes)
+    }
+
+    func testSidebarDeleteUnvisitedMissingPayload() async throws {
+        let root = try makeRoot()
+        var workspace = makeWorkspace(root: root)
+        let ghost = ComposeTabState(name: "Missing", activeAgentSessionID: UUID())
+        workspace.composeTabs.append(ghost)
+        let fixture = try await makeUnavailableTabFixture(root: root, workspace: workspace)
+        let preflight = fixture.prompt.setComposeTabsRemovalPreflight { [weak vm = fixture.vm] ids, reason, workspaceID in
+            await vm?.preflightComposeTabsRemoval(ids, reason: reason, workspaceID: workspaceID) ?? .proceed
+        }
+        defer { fixture.prompt.removeComposeTabsRemovalPreflight(preflight) }
+        XCTAssertNil(fixture.vm.sessions[ghost.id])
+        fixture.prompt.promptText = "Keep the foreground draft"
+        await fixture.vm.performSidebarBulkAction(
+            .delete, origin: .command, commandProgressPlacement: .row,
+            targets: .init(workspaceID: workspace.id, activeDeleteTabIDs: [ghost.id], archivedDeleteTargets: [], stashTabIDs: [], pinTabIDs: [], unpinTabIDs: []),
+            promptManager: fixture.prompt
+        )
+        XCTAssertFalse(fixture.prompt.currentComposeTabs.contains(where: { $0.id == ghost.id }))
+        XCTAssertEqual(fixture.prompt.activeComposeTabID, workspace.activeComposeTabID)
+        XCTAssertEqual(fixture.prompt.promptText, "Keep the foreground draft")
+        XCTAssertNil(fixture.vm.sessions[ghost.id])
+    }
+
+    func testSidebarDeleteRefusesMissingPayloadOwnedByAnotherWindow() async throws {
+        let root = try makeRoot()
+        var workspace = makeWorkspace(root: root)
+        let ghost = ComposeTabState(name: "Shared missing", activeAgentSessionID: UUID())
+        workspace.composeTabs.append(ghost)
+        let fixture = try await makeUnavailableTabFixture(root: root, workspace: workspace, windowID: -1)
+        let missing = await fixture.vm.ensureSessionReady(tabID: ghost.id)
+        XCTAssertNotNil(fixture.vm.captureUnavailableTabRemoval(for: missing))
+
+        let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+        GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+        let other = WindowState(automaticProviderModelDiscoveryEnabled: false)
+        WindowStatesManager.shared.registerWindowState(other)
+        GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false)
+        addTeardownBlock { @MainActor in
+            other.beginClose()
+            await other.tearDown()
+            WindowStatesManager.shared.unregisterWindowState(other)
+        }
+        await other.workspaceManager.awaitInitialized()
+        other.workspaceManager.workspaces = [workspace]
+        other.workspaceManager.activeWorkspace = workspace
+        other.promptManager.loadComposeTabsFromWorkspace(workspace)
+        XCTAssertNotNil(other.workspaceManager.composeTab(with: ghost.id))
+        XCTAssertNil(fixture.vm.captureUnavailableTabRemoval(for: missing))
+        await fixture.vm.performSidebarBulkAction(
+            .delete, origin: .command, commandProgressPlacement: .row,
+            targets: .init(workspaceID: workspace.id, activeDeleteTabIDs: [ghost.id], archivedDeleteTargets: [], stashTabIDs: [], pinTabIDs: [], unpinTabIDs: []),
+            promptManager: fixture.prompt
+        )
+        XCTAssertTrue(fixture.prompt.currentComposeTabs.contains(where: { $0.id == ghost.id }))
+        XCTAssertNotNil(other.workspaceManager.composeTab(with: ghost.id))
+    }
+
+    func testSidebarBulkDeleteRemovesOnlyAdmittedProjectionsAndHealthyTabs() async throws {
+        let root = try makeRoot()
+        var workspace = makeWorkspace(root: root)
+        let opened = ComposeTabState(name: "Opened missing", activeAgentSessionID: UUID())
+        let unopened = ComposeTabState(name: "Unopened missing", activeAgentSessionID: UUID())
+        let corrupt = ComposeTabState(name: "Corrupt", activeAgentSessionID: UUID())
+        var dirty = ComposeTabState(name: "Dirty missing", activeAgentSessionID: UUID())
+        dirty.promptText = "Keep this work"
+        let healthy = ComposeTabState(name: "Healthy")
+        let chatGhost = ComposeTabState(name: "Missing with Chat", activeChatSessionID: UUID(), activeAgentSessionID: UUID())
+        workspace.composeTabs.append(contentsOf: [opened, unopened, corrupt, dirty, healthy, chatGhost])
+        let fixture = try await makeUnavailableTabFixture(root: root, workspace: workspace)
+        let corruptFile = try sessionFile(root: root, sessionID: XCTUnwrap(corrupt.activeAgentSessionID))
+        try FileManager.default.createDirectory(at: corruptFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let corruptBytes = Data("malformed agent data".utf8)
+        try corruptBytes.write(to: corruptFile)
+        let chat = try ChatSession(id: XCTUnwrap(chatGhost.activeChatSessionID), workspaceID: workspace.id, composeTabID: chatGhost.id)
+        let chatFile = try await ChatDataService().saveChatSession(chat, for: workspace)
+        let chatBytes = try Data(contentsOf: chatFile)
+        _ = await fixture.vm.ensureSessionReady(tabID: opened.id)
+        let preflight = fixture.prompt.setComposeTabsRemovalPreflight { [weak vm = fixture.vm] ids, reason, workspaceID in
+            await vm?.preflightComposeTabsRemoval(ids, reason: reason, workspaceID: workspaceID) ?? .proceed
+        }
+        defer { fixture.prompt.removeComposeTabsRemovalPreflight(preflight) }
+        fixture.prompt.agentSessionCascadeSnapshotResolver = { _, _, _ in .init() }
+        let ids = Set([opened.id, unopened.id, corrupt.id, dirty.id, healthy.id, chatGhost.id])
+        fixture.vm.ui.sessionSidebar.selectAll(renderedOrder: ids.map { .active(tabID: $0) }, workspaceID: workspace.id)
+        await fixture.vm.performSidebarBulkAction(
+            .delete, origin: .selection, commandProgressPlacement: nil,
+            targets: .init(workspaceID: workspace.id, activeDeleteTabIDs: ids, archivedDeleteTargets: [], stashTabIDs: [], pinTabIDs: [], unpinTabIDs: []),
+            promptManager: fixture.prompt
+        )
+        XCTAssertEqual(Set(fixture.prompt.currentComposeTabs.map(\.id)), try Set([XCTUnwrap(workspace.activeComposeTabID), corrupt.id, dirty.id, chatGhost.id]))
+        XCTAssertEqual(try Data(contentsOf: chatFile), chatBytes)
+        XCTAssertEqual(fixture.prompt.activeComposeTabID, workspace.activeComposeTabID)
+        XCTAssertEqual(try Data(contentsOf: corruptFile), corruptBytes)
+        XCTAssertEqual(fixture.manager.composeTab(with: dirty.id)?.promptText, dirty.promptText)
+        let saved = try await persistCarrier(fixture)
+        XCTAssertEqual(Set(saved.composeTabs.map(\.id)), Set(fixture.prompt.currentComposeTabs.map(\.id)))
+    }
+
     func testRemoveUnavailableLastTabSelectsBlankAndRefusesUnsavedWork() async throws {
         let root = try makeRoot()
         let tabID = UUID(), sessionID = UUID()
@@ -1296,8 +1443,8 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         XCTAssertTrue(missing.qualifiedRestorationReadiness.isAuthoritative)
     }
 
-    private func makeUnavailableTabFixture(root: URL, workspace: WorkspaceModel) async throws -> Fixture {
-        let fixture = try await makeFixture(root: root, workspace: workspace)
+    private func makeUnavailableTabFixture(root: URL, workspace: WorkspaceModel, withOracle: Bool = false, windowID: Int = 1) async throws -> Fixture {
+        let fixture = try await makeFixture(root: root, workspace: workspace, withOracle: withOracle, windowID: windowID)
         // The lightweight fixture has no window to adopt the sidebar index owner. The real
         // loader still owns and settles the saved attempt under the installed workspace owner.
         let owner = AgentModeViewModel.SessionIndexOwner(workspaceID: workspace.id, activationEpoch: 1)
@@ -2338,6 +2485,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         let manager: WorkspaceManagerViewModel
         let prompt: PromptViewModel
         let providerRequests: LifecycleRecorder
+        let oracle: OracleViewModel?
     }
 
     private func makeRoot() throws -> URL {
@@ -2357,22 +2505,24 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
 
     private func makeFixture(
         root suppliedRoot: URL? = nil, workspace suppliedWorkspace: WorkspaceModel? = nil,
-        computerUsePreflight: (() async -> String?)? = nil
+        computerUsePreflight: (() async -> String?)? = nil, withOracle: Bool = false, windowID: Int = 1
     ) async throws -> Fixture {
         let root = try suppliedRoot ?? makeRoot()
         let workspace = suppliedWorkspace ?? makeWorkspace(root: root)
         let files = WorkspaceFilesViewModel()
         let keys = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
-        let api = APISettingsViewModel(aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false)
+        let queries = AIQueriesService(keyManager: keys)
+        let api = APISettingsViewModel(aiQueriesService: queries, keyManager: keys, loadStoredDataOnInit: false)
         let prompt = PromptViewModel(fileManager: files, apiSettingsViewModel: api, windowID: -1, settingsManager: WindowSettingsManager(windowID: -1))
         let manager = WorkspaceManagerViewModel(fileManager: files, promptViewModel: prompt, performInitialWorkspaceActivation: false)
         await manager.awaitInitialized()
         manager.workspaces = [workspace]
         manager.activeWorkspace = workspace
         prompt.loadComposeTabsFromWorkspace(workspace)
+        let oracle = withOracle ? OracleViewModel(aiQueriesService: queries, promptViewModel: prompt, workspaceManager: manager, chatData: ChatDataService()) : nil
         let requests = LifecycleRecorder()
         let vm = AgentModeViewModel(
-            testWorkspacePath: root.path,
+            testWindowID: windowID, testWorkspacePath: root.path,
             codexControllerFactory: { _, _, _, _, _, _ in
                 requests.record("codex")
                 return LifecycleNoopCodexController(recorder: LifecycleRecorder())
@@ -2392,7 +2542,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
                 throw CocoaError(.featureUnsupported)
             },
             connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
-            mcpServerEnabler: { false }, testCodexComputerUseRuntimePreflight: computerUsePreflight,
+            mcpServerEnabler: { false }, testOracleViewModel: oracle, testCodexComputerUseRuntimePreflight: computerUsePreflight,
             testCodexComputerUseCompanionReady: { computerUsePreflight != nil }, testCodexComputerUseReservedEntryExists: { false }
         )
         vm.workspaceManager = manager
@@ -2405,7 +2555,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
             )
         }
         vm.completeAgentSessionLinkDiscoveryEpoch(vm.beginAgentSessionLinkDiscoveryEpoch(workspaceID: workspace.id))
-        let fixture = Fixture(root: root, workspaceID: workspace.id, writer: writer, vm: vm, manager: manager, prompt: prompt, providerRequests: requests)
+        let fixture = Fixture(root: root, workspaceID: workspace.id, writer: writer, vm: vm, manager: manager, prompt: prompt, providerRequests: requests, oracle: oracle)
         addTeardownBlock { @MainActor in
             vm.test_afterFreshForegroundSessionCreation = nil
             vm.test_afterConfiguredCreationAcknowledgement = nil

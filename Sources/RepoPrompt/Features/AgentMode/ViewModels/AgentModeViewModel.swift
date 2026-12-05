@@ -2868,6 +2868,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             testWorkspaceFileContextStore: WorkspaceFileContextStore? = nil,
             testPromptManager: PromptViewModel? = nil,
             testWorkspaceManager: WorkspaceManagerViewModel? = nil,
+            testOracleViewModel: OracleViewModel? = nil,
             testCodexActiveToolQuery: CodexActiveToolQuery? = nil,
             testCodexManagedAuthRecovery: (any CodexManagedAuthRecovering)? = nil,
             testCodexHookApprovalSettingsProvider: (any CodexHookApprovalSettingsProviding)? = nil,
@@ -2897,6 +2898,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             promptManager = testPromptManager
             workspaceFileContextStore = testWorkspaceFileContextStore
             workspaceManager = testWorkspaceManager
+            oracleViewModel = testOracleViewModel
             mcpServer = testMCPServer
             self.attachmentPersistenceIsSuppressed = attachmentPersistenceIsSuppressed
             modelRouterSettingsStore = testModelRouterSettingsStore
@@ -19482,16 +19484,30 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         await persistenceRuntime.commitConfiguredCreation(handle)
     }
 
+    /// The explicit sidebar command may hydrate an untouched saved binding without visiting it.
+    /// Never join an already-running restore or retry a terminal failure on a Delete action.
+    func prepareSidebarDeleteSession(tabID: UUID) async -> TabSession {
+        if let session = sessions[tabID] {
+            guard case .notStarted? = transcriptPresentationRecordsByTabID[tabID]?.phase,
+                  session.persistedLoadTask == nil, persistedLoadProducerByTabID[tabID] == nil
+            else { return session }
+        }
+        return await ensureSessionReady(tabID: tabID)
+    }
+
     func captureUnavailableTabRemoval(for session: TabSession) -> AgentUnavailableTabRemovalTarget? {
         let tabID = session.tabID
         guard let manager = workspaceManager, let promptManager,
               let workspace = manager.activeWorkspace, workspace.hasQualifiedSidecarLocation,
-              !manager.isSwitchingWorkspace, !hasPreparedForWindowClose, currentTabID == tabID,
-              promptManager.activeComposeTabID == tabID, workspace.activeComposeTabID == tabID,
+              !manager.isSwitchingWorkspace, !hasPreparedForWindowClose,
+              currentTabID == workspace.activeComposeTabID,
+              promptManager.activeComposeTabID == workspace.activeComposeTabID,
               sessions[tabID] === session,
               let carrier = manager.modelRoutingTab(workspaceID: workspace.id, tabID: tabID),
-              !promptManager.dirtyTabIDs.contains(tabID), promptManager.promptText.isEmpty,
-              carrier.promptText.isEmpty, carrier.activeChatSessionID == nil,
+              !promptManager.dirtyTabIDs.contains(tabID),
+              currentTabID != tabID || promptManager.promptText.isEmpty,
+              carrier.promptText.isEmpty,
+              oracleViewModel?.confirmsNoResidentChat(for: carrier, workspaceID: workspace.id) != false,
               let record = transcriptPresentationRecordsByTabID[tabID], record.origin == .saved,
               case let .settled(attempt, .missingPayload) = record.phase,
               attempt.scope == transcriptPresentationScope(for: session),
@@ -19527,7 +19543,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
               !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: origin.writer.sessionID),
               !session.bindingTransitionInProgress, !session.isAwaitingWorkspaceAdoption,
               !session.blocksOwnedSubagentCleanup, !session.isInstallingHandoffWorktreeBindings,
-              session.mcpControlContext == nil, session.runID == nil,
+              session.mcpControlContext == nil, session.runID == nil, !session.runState.isActive,
+              session.worktreeBindings.isEmpty,
+              let binding = session.persistentSessionBindingIdentity,
+              !OracleBackgroundInvocationRegistry.shared.hasLiveOwner(.init(workspaceID: workspace.id, binding: binding)),
               !session.isDirty, session.items.isEmpty, session.transcript.turns.isEmpty,
               session.draftText.isEmpty, tabDraftText[tabID, default: ""].isEmpty,
               draftRestorationLedger.tabs[tabID]?.pendingFragments.isEmpty != false,
@@ -19540,7 +19559,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         return true
     }
 
-    func removeUnavailableTab(_ target: AgentUnavailableTabRemovalTarget) async -> PromptViewModel.UnavailableTabRemovalOutcome {
+    func removeUnavailableTab(
+        _ target: AgentUnavailableTabRemovalTarget,
+        isMutationContextCurrent: @escaping @MainActor () -> Bool = { true },
+        onProjectionRemovalCommitted: PromptViewModel.ComposeTabsProjectionRemovalCallback? = nil
+    ) async -> PromptViewModel.UnavailableTabRemovalOutcome {
         let tabID = target.carrier.id
         let workspaceID = target.origin.writer.workspaceID
         guard let session = sessions[tabID], let promptManager,
@@ -19548,10 +19571,15 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         else { return .refused }
         return await promptManager.removeUnavailableComposeTab(
             target.carrier, workspaceID: workspaceID,
+            isMutationContextCurrent: isMutationContextCurrent,
+            onProjectionRemovalCommitted: onProjectionRemovalCommitted,
             validate: {
                 // Deliver will-change before the final admission check, not after carrier commit.
                 self.objectWillChange.send()
-                return self.captureUnavailableTabRemoval(for: session) == target
+                guard self.captureUnavailableTabRemoval(for: session) == target,
+                      let workspace = self.workspaceManager?.activeWorkspace
+                else { return false }
+                return ChatDataService.confirmsNoSavedChat(for: target.carrier, workspace: workspace)
             },
             detach: {
                 guard self.sessions[tabID] === session else { return true }

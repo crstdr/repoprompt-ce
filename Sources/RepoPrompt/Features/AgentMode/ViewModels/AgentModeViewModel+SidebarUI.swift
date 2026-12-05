@@ -204,12 +204,71 @@ extension AgentModeViewModel {
                 }
             #endif
             let report = await AgentSessionDeletionOrigin.currentTaskLocal.withValue(.userUI) {
-                await promptManager.deleteComposeAndStashedTabs(
-                    composeTabIDs: targets.activeDeleteTabIDs,
-                    archivedTargets: targets.archivedDeleteTargets,
-                    isMutationContextCurrent: contextIsCurrent,
-                    onProjectionRemovalCommitted: onProjectionRemovalCommitted
+                var report = PromptViewModel.ComposeTabMutationReport()
+                var ordinaryIDs = targets.activeDeleteTabIDs
+                let originalCarriers = Dictionary(
+                    (workspaceManager?.activeWorkspace?.composeTabs ?? [])
+                        .filter { targets.activeDeleteTabIDs.contains($0.id) }.map { ($0.id, $0) },
+                    uniquingKeysWith: { first, _ in first }
                 )
+                for tabID in targets.activeDeleteTabIDs.sorted(by: { $0.uuidString < $1.uuidString }) {
+                    guard contextIsCurrent() else { break }
+                    guard let carrier = originalCarriers[tabID],
+                          let sessionID = carrier.activeAgentSessionID
+                    else { continue }
+                    guard workspaceManager?.composeTab(with: tabID)?.activeAgentSessionID == sessionID else {
+                        ordinaryIDs.remove(tabID)
+                        report.rejections.append(.init(kind: .close, reason: .mutationContextChanged, tabID: tabID, message: "The requested chat changed before removal."))
+                        continue
+                    }
+                    let session = await prepareSidebarDeleteSession(tabID: tabID)
+                    guard contextIsCurrent() else { break }
+                    guard workspaceManager?.activeWorkspace?.composeTabs.first(where: { $0.id == tabID })?.activeAgentSessionID == sessionID,
+                          sessions[tabID] === session, session.activeAgentSessionID == sessionID
+                    else {
+                        ordinaryIDs.remove(tabID)
+                        report.rejections.append(.init(kind: .close, reason: .mutationContextChanged, tabID: tabID, message: "The requested chat changed before removal."))
+                        continue
+                    }
+                    if session.qualifiedRestorationReadiness.isAuthoritative { continue }
+                    // Never send a refused unavailable projection through destructive cleanup.
+                    ordinaryIDs.remove(tabID)
+                    let outcome: PromptViewModel.UnavailableTabRemovalOutcome = if let target = captureUnavailableTabRemoval(for: session) {
+                        await removeUnavailableTab(target, isMutationContextCurrent: contextIsCurrent, onProjectionRemovalCommitted: onProjectionRemovalCommitted)
+                    } else {
+                        .refused
+                    }
+                    switch outcome {
+                    case .refused:
+                        let message = session.qualifiedRestorationReadiness.terminalFailure == .missingPayload
+                            ? "The tab changed or has work that would be lost. Review it before removing it."
+                            : session.operationAdmissionFailureMessage ?? "The unavailable chat could not be safely removed."
+                        report.rejections.append(.init(kind: .close, reason: .requiredSessionPreflight, tabID: tabID, message: message))
+                    case .removed:
+                        report.removedComposeTabIDs.insert(tabID)
+                    case .workspaceSaveUnconfirmed:
+                        report.removedComposeTabIDs.insert(tabID)
+                        report.cleanupIssues.append(.init(tabID: tabID, reason: .close, message: "Workspace persistence could not be confirmed."))
+                    }
+                }
+                if !ordinaryIDs.isEmpty || !targets.archivedDeleteTargets.isEmpty {
+                    let ordinaryTargets = ordinaryIDs
+                    let protectedIDs = targets.activeDeleteTabIDs.subtracting(ordinaryTargets)
+                    await report.merge(promptManager.deleteComposeAndStashedTabs(
+                        composeTabIDs: ordinaryTargets,
+                        archivedTargets: targets.archivedDeleteTargets,
+                        protectedComposeTabIDs: protectedIDs,
+                        isMutationContextCurrent: {
+                            contextIsCurrent() && ordinaryTargets.allSatisfy { tabID in
+                                guard let current = self.workspaceManager?.composeTab(with: tabID) else { return true }
+                                guard let original = originalCarriers[tabID] else { return false }
+                                return current.activeAgentSessionID == original.activeAgentSessionID
+                            }
+                        },
+                        onProjectionRemovalCommitted: onProjectionRemovalCommitted
+                    ))
+                }
+                return report
             }
             notice = sidebarBulkActionNotice(for: report, action: action, origin: origin)
         // Pin/unpin/stash share one mutation path with `session_admin` (design §3.4); delete stays
