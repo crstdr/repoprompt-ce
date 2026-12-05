@@ -870,7 +870,7 @@ struct ToolCallCard: View {
             subtitle: subtitle,
             status: status,
             timestamp: item.timestamp,
-            showsTimestamp: !showsCancelButton,
+            showsTimestamp: !showsCancelButton && sessionLinkTarget == nil,
             headerTrailingView: headerTrailingView,
             onTap: agentOraclePopoverAction(userInfo: oracleToolCallPopoverUserInfo(item: item, openContext: oracleOpenContext))
         ) {

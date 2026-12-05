@@ -29,7 +29,7 @@ struct AgentSessionLinkCardPresentation: Equatable {
 
     static func build(argsJSON: String?, resultJSON: String? = nil, toolIsError: Bool? = nil) -> Self? {
         guard let args = ToolJSON.rawObject(from: argsJSON),
-              let operation = nonempty(args["op"] as? String)
+              let operation = nonempty(args["op"] as? String)?.lowercased()
         else { return nil }
 
         let targetOps: Set = [
@@ -46,30 +46,25 @@ struct AgentSessionLinkCardPresentation: Equatable {
             count = firstID == nil ? 0 : 1
         } else if isCreate {
             laneName = nonempty(args["session_name"] as? String)
-        } else if isTargetOp {
-            if let single = args["session_id"], !(single is NSNull) {
-                firstID = uuid(single)
-                count = 1
-                if let many = args["session_ids"] as? [Any], !many.isEmpty {
-                    // Conflicting explicit selectors cannot identify a single target.
-                    count += many.count
-                }
-            } else if let many = args["session_ids"] as? [Any] {
-                firstID = many.first.flatMap(uuid)
-                count = many.count
-            } else if let cursors = args["cursors"] as? [Any] {
-                firstID = (cursors.first as? [String: Any]).flatMap { uuid($0["session_id"]) }
-                count = cursors.count
-            }
         }
 
-        // Only a top-level receipt may supply a missing target; nested transcript text or
-        // a multi-lane result is not evidence of a single destination.
-        if isCreate || isTargetOp, firstID == nil, count <= 1,
-           toolIsError != true, resultJSON != nil,
-           ToolResultStatusResolver.resolve(toolIsError: toolIsError, raw: resultJSON, fallback: .neutral) != .failure,
+        var allowsReceiptTarget = isCreate
+        if isTargetOp {
+            let targets = targetReferences(in: args)
+            firstID = targets.first ?? nil
+            count = targets.count
+            // A cursor-only wait can identify its target in the completed receipt. For a
+            // non-fan-out operation, the receipt can also restore an omitted explicit ID.
+            allowsReceiptTarget = (
+                operation == "wait" && count == 1 && firstID == nil
+                    && (args["cursors"] as? [String])?.first.flatMap(nonempty) != nil
+            )
+                || (operation != "wait" && operation != "poll" && count == 0)
+        }
+
+        if allowsReceiptTarget, toolIsError != true,
            let result = ToolJSON.structuredResultObject(from: resultJSON),
-           let resultID = uuid(result["session_id"])
+           let resultID = receiptTargetID(operation: operation, result: result, resultJSON: resultJSON, toolIsError: toolIsError)
         {
             firstID = resultID
             count = 1
@@ -79,6 +74,50 @@ struct AgentSessionLinkCardPresentation: Equatable {
         }
 
         return Self(operation: operation, firstSessionID: firstID, targetCount: count, laneName: laneName)
+    }
+
+    private static func targetReferences(in args: [String: Any]) -> [UUID?] {
+        var explicit: [UUID?] = []
+        if let single = args["session_id"], !(single is NSNull), (single as? String).map({ nonempty($0) != nil }) ?? true {
+            explicit.append(uuid(single))
+        }
+        explicit.append(contentsOf: selectorEntries(args["session_ids"]).map(uuid))
+        let explicitIDs = Set(explicit.compactMap(\.self))
+        let cursors = selectorEntries(args["cursors"]).map { entry in
+            uuid((entry as? [String: Any])?["session_id"])
+        }
+        // Explicit cursor objects can accompany an explicit selector. Matching IDs add no
+        // target; conflicting or opaque entries count as additional unresolved references.
+        return explicit + cursors.filter { id in
+            guard let id else { return true }
+            return !explicitIDs.contains(id)
+        }
+    }
+
+    private static func selectorEntries(_ value: Any?) -> [Any] {
+        guard let value, !(value is NSNull) else { return [] }
+        return value as? [Any] ?? [NSNull()]
+    }
+
+    private static func receiptTargetID(operation: String, result: [String: Any], resultJSON: String?, toolIsError: Bool?) -> UUID? {
+        let status = ToolResultStatusResolver.resolve(toolIsError: toolIsError, raw: resultJSON, fallback: .neutral)
+        let receiptStatus = ToolResultStatusResolver.resolve(
+            toolIsError: toolIsError,
+            raw: ToolJSON.preferredStructuredResultJSON(from: resultJSON),
+            fallback: .neutral
+        )
+        let isFailure = status == .failure || receiptStatus == .failure
+        if operation == "wait", let rows = result["targets"] as? [[String: Any]] {
+            // Cursor-only waits use the array receipt even for one target. A timeout can
+            // carry a valid row; neither the trigger ID nor nested transcript data is a target.
+            guard rows.count == 1,
+                  result["unavailable_session_ids"] == nil || (result["unavailable_session_ids"] as? [Any])?.isEmpty == true,
+                  !isFailure || result["result"] as? String == "timeout"
+            else { return nil }
+            return uuid(rows[0]["session_id"])
+        }
+        guard result["targets"] == nil, !isFailure else { return nil }
+        return uuid(result["session_id"])
     }
 
     private static func uuid(_ value: Any?) -> UUID? {
@@ -101,6 +140,7 @@ struct AgentSessionLinkToolCard: View {
     var cancelActiveToolsAction: (() -> Void)?
 
     @Environment(\.agentSessionLinkPresentationVM) private var viewModel
+    // Preserve the disclosure identity of the previous generic result card.
     @AgentTranscriptDisclosure("UnknownToolResultCard") private var isExpanded = false
     @State private var nameSnapshot: NameSnapshot?
 
@@ -116,7 +156,9 @@ struct AgentSessionLinkToolCard: View {
             toolIsError: item.toolIsError
         )
         let firstID = presentation?.firstSessionID
-        let name = nameSnapshot?.sessionID == firstID ? nameSnapshot?.name : lookupName(firstID)
+        // The observed snapshot invalidates this card; always display the settled name.
+        let _ = nameSnapshot
+        let name = lookupName(firstID)
         let subtitle = presentation?.subtitle(displayName: name)
         let target = presentation?.jumpSessionID
         let title = toolDisplayName(for: normalizedToolCardName(item.toolName) ?? item.toolName)
@@ -132,12 +174,12 @@ struct AgentSessionLinkToolCard: View {
                     cancelActiveToolsAction: cancelActiveToolsAction,
                     sessionLinkTarget: target
                 )
-            } else if let presentation {
+            } else if presentation != nil {
                 ToolCardContainer(
                     iconName: toolIcon(for: item.toolName),
                     iconColor: ToolCardAccentResolver.color(for: item.toolName),
                     title: title,
-                    subtitle: presentation.subtitle(displayName: name),
+                    subtitle: subtitle,
                     status: ToolResultStatusResolver.resolve(toolIsError: item.toolIsError, raw: item.toolResultJSON, fallback: .neutral),
                     item: item,
                     headerTrailingView: target.map { target in
@@ -158,6 +200,7 @@ struct AgentSessionLinkToolCard: View {
             refreshName(id)
         }
         .onReceive(NotificationCenter.default.publisher(for: .agentSessionLinkOverseerProjectionDidChange, object: viewModel)) { _ in
+            guard viewModel != nil else { return }
             refreshName(firstID)
         }
     }
@@ -193,6 +236,7 @@ struct AgentSessionLinkJumpButton: View {
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(Color.accentColor)
                 .fixedSize()
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .hoverTooltip("Open session \(sessionID.uuidString)")

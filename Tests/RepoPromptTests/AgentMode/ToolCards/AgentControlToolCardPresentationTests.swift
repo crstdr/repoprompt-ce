@@ -129,15 +129,51 @@ final class AgentSessionLinkToolCardPresentationTests: XCTestCase {
         let running = try XCTUnwrap(AgentSessionLinkCardPresentation.build(argsJSON: single))
         XCTAssertNil(running.jumpSessionID)
         XCTAssertEqual(running.subtitle(), "wait")
-        let completed = try XCTUnwrap(AgentSessionLinkCardPresentation.build(argsJSON: single, resultJSON: #"{"session_id":"\#(firstID)"}"#))
-        XCTAssertEqual(completed.jumpSessionID, firstID)
-        let multi = try XCTUnwrap(AgentSessionLinkCardPresentation.build(argsJSON: #"{"op":"wait","cursors":["w_first","w_second"]}"#, resultJSON: #"{"session_id":"\#(firstID)"}"#))
+        let receipt = #"{"result":"timeout","triggered_session_id":null,"targets":[{"session_id":"\#(firstID)","snapshot":{"session_id":"\#(firstID)"}}]}"#
+        for result in [receipt, #"{"structuredContent":\#(receipt)}"#] {
+            let completed = try XCTUnwrap(AgentSessionLinkCardPresentation.build(argsJSON: single, resultJSON: result))
+            XCTAssertEqual(completed.jumpSessionID, firstID)
+            XCTAssertEqual(completed.subtitle(displayName: "Lane A"), "wait · Lane A")
+        }
+        let multi = try XCTUnwrap(AgentSessionLinkCardPresentation.build(argsJSON: #"{"op":"wait","cursors":["w_first","w_second"]}"#, resultJSON: receipt))
         XCTAssertNil(multi.jumpSessionID)
         XCTAssertEqual(multi.subtitle(), "wait · 2 lanes")
+
+        for result in [
+            #"{"result":"changed","triggered_session_id":"\#(firstID)","targets":[]}"#,
+            #"{"result":"changed","targets":[{"session_id":"\#(firstID)"},{"session_id":"\#(secondID)"}]}"#,
+            #"{"result":"changed","targets":[{"session_id":"\#(firstID)"}],"unavailable_session_ids":["\#(secondID)"]}"#,
+            #"{"result":"changed","snapshot":{"session_id":"\#(firstID)"}}"#
+        ] {
+            XCTAssertNil(AgentSessionLinkCardPresentation.build(argsJSON: single, resultJSON: result)?.jumpSessionID, result)
+        }
+    }
+
+    func testConflictingSelectorsCannotProduceSingleTargetJump() throws {
+        let result = #"{"session_id":"\#(firstID)"}"#
+        for args in [
+            #"{"op":"wait","session_id":"\#(firstID)","session_ids":["\#(secondID)"]}"#,
+            #"{"op":"wait","session_id":"\#(firstID)","cursors":["w_other"]}"#,
+            #"{"op":"wait","session_ids":["\#(firstID)"],"cursors":[{"session_id":"\#(secondID)","cursor":"w_other"}]}"#,
+            #"{"op":"wait","session_ids":[],"cursors":["w_first","w_second"]}"#,
+            #"{"op":"wait","session_id":" ","cursors":["w_first","w_second"]}"#
+        ] {
+            for receipt in [nil, result] {
+                let presentation = try XCTUnwrap(AgentSessionLinkCardPresentation.build(argsJSON: args, resultJSON: receipt))
+                XCTAssertNil(presentation.jumpSessionID, args)
+                XCTAssertEqual(presentation.targetCount, 2, args)
+            }
+        }
+        let matching = try XCTUnwrap(AgentSessionLinkCardPresentation.build(argsJSON: #"{"op":"WAIT","session_ids":["\#(firstID)"],"cursors":[{"session_id":"\#(firstID)","cursor":"w_first"}]}"#))
+        XCTAssertEqual(matching.jumpSessionID, firstID)
+        XCTAssertEqual(matching.subtitle(displayName: "Lane A"), "wait · Lane A")
+        for args in [#"{"op":"wait"}"#, #"{"op":"poll","session_ids":[]}"#] {
+            XCTAssertNil(AgentSessionLinkCardPresentation.build(argsJSON: args, resultJSON: result)?.jumpSessionID, args)
+        }
     }
 
     func testCreateLaneUsesProposedNameThenReturnedIdentityAndSettledName() throws {
-        let args = #"{"op":"create_lane","session_name":"Proposed"}"#
+        let args = #"{"op":"CREATE_LANE","session_name":"Proposed"}"#
         let running = try XCTUnwrap(AgentSessionLinkCardPresentation.build(argsJSON: args))
         XCTAssertNil(running.jumpSessionID)
         XCTAssertEqual(running.subtitle(), "create_lane · Proposed")
@@ -150,6 +186,12 @@ final class AgentSessionLinkToolCardPresentationTests: XCTestCase {
         XCTAssertEqual(completed.subtitle(displayName: "Renamed"), "create_lane · Renamed")
         let rejected = try XCTUnwrap(AgentSessionLinkCardPresentation.build(argsJSON: args, resultJSON: #"{"session_id":"\#(firstID)"}"#, toolIsError: true))
         XCTAssertNil(rejected.jumpSessionID)
+        let failedReceipt = #"{"status":"failed","session_id":"\#(firstID)"}"#
+        for result in [failedReceipt, #"{"structuredContent":\#(failedReceipt)}"#] {
+            XCTAssertNil(AgentSessionLinkCardPresentation.build(argsJSON: args, resultJSON: result)?.jumpSessionID)
+        }
+        let oldRead = AgentSessionLinkCardPresentation.build(argsJSON: #"{"op":"read"}"#, resultJSON: #"{"session_id":"\#(firstID)"}"#)
+        XCTAssertEqual(oldRead?.jumpSessionID, firstID)
     }
 
     func testAttentionAndTargetlessOperations() throws {
