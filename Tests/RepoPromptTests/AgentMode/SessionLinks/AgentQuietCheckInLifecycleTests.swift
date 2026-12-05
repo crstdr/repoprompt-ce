@@ -676,6 +676,9 @@ extension AgentQuietCheckInLifecycleTests {
             ("session", rawStart.merging(["rawInput": ["unexpected": "argument"]]) { _, new in new }, false),
             ("session", rawSuccess.merging(["status": "failed"]) { _, new in new }, false),
             ("session", rawSuccess.merging(["rawOutput": "{}"]) { _, new in new }, false),
+            ("session", rawSuccess.merging(["rawOutput": "```json\n{\"result\":\"done\"}\n``` "]) { _, new in new }, false),
+            ("session", rawSuccess.merging(["rawOutput": #"{"result":"done","extra":"unexpected"}"#]) { _, new in new }, false),
+            ("session", rawSuccess.merging(["isError": true]) { _, new in new }, false),
             ("foreign", rawStart, false)
         ]
         for (sessionID, update, expected) in inputs {
@@ -695,6 +698,27 @@ extension AgentQuietCheckInLifecycleTests {
                         && ["event", "tool_call", "tool_result"].contains(result.type)
                 }, "Invalid wire tool activity must reach the quiet veto")
             }
+        }
+    }
+
+    func testAntigravityOnlyAttributedSessionInfoStatusIsNeutral() async throws {
+        let request = ACPRunRequest(agentKind: .antigravity, modelString: nil, workspacePath: nil, resumeSessionID: nil, attachments: [], taskLabelKind: nil)
+        let variants: [(String?, Bool, Bool)] = [("current", false, true), ("foreign", false, false), (nil, false, false), ("current", true, false)]
+        for (sessionID, hasToolID, neutral) in variants {
+            let controller = try ACPAgentSessionController(provider: antigravityReplayProvider(), runRequest: request)
+            var update: [String: Any] = ["sessionUpdate": "session_info_update", "title": "Routine check-in"]
+            if hasToolID { update["toolCallId"] = "unexpected-tool" }
+            var params: [String: Any] = ["update": update]
+            if let sessionID { params["sessionId"] = sessionID }
+            let events = await controller.test_replayQuietNotifications(
+                [("session/update", params)], sessionID: "current", loadReplay: false
+            )
+            let (_, session, owner, _) = fixture(.antigravity)
+            for event in events {
+                guard case let .stream(result) = event else { continue }
+                session.noteAcceptedStream(result, owner: owner)
+            }
+            XCTAssertEqual(session.quietLedger.hasOrdinaryOccurrence(owner: owner), !neutral)
         }
     }
 
@@ -722,16 +746,21 @@ extension AgentQuietCheckInLifecycleTests {
             ]
             let pending = start.merging(["sessionUpdate": "tool_call_update", "status": "pending"]) { _, new in new }
             let progress = pending.merging(["status": "in_progress"]) { _, new in new }
+            let acknowledgement = try await f.body()
+            let blocks = ToolOutputFormatter.buildContentBlocks(toolName: "self_noop", args: [:], result: acknowledgement, emitResources: false)
+            XCTAssertEqual(blocks.count, 1)
+            guard case let .text(rawOutput, _, _) = try XCTUnwrap(blocks.first) else {
+                return XCTFail("Expected a single text acknowledgement")
+            }
             let done = start.merging([
                 "sessionUpdate": "tool_call_update", "status": variant == "error" ? "failed" : "completed",
-                "rawOutput": #"{"result":"done"}"#,
-                "content": [["type": "content", "content": ["type": "text", "text": #"{"result":"done"}"#]]]
+                "rawOutput": rawOutput,
+                "content": [["type": "content", "content": ["type": "text", "text": rawOutput]]]
             ]) { _, new in new }
             let events = await controller.test_replayQuietNotifications(
                 [start, pending, progress, done].map { ("session/update", ["sessionId": "live", "update": $0]) },
                 sessionID: "live", loadReplay: false
             )
-            _ = try await f.body()
             XCTAssertEqual(f.session.quietLedger.acceptedDeclarationInvocationID(owner: f.owner), hostID)
             if shouldCertify {
                 f.session.test_observeQuietSealEligibility = { XCTAssertTrue($0, "Terminal observation cut rejected") }
@@ -764,9 +793,9 @@ extension AgentQuietCheckInLifecycleTests {
                 if variant != "host-first" {
                     host()
                 }
-                f.session.noteAcceptedStream(AIStreamResult(type: "content", text: "."), owner: f.owner)
+                f.session.noteAcceptedStream(AIStreamResult(type: "content", text: "No action needed."), owner: f.owner)
                 let stream = f.window.agentModeViewModel.runtimeSessionStore.stream
-                stream.enqueueAssistantDelta(".", session: f.session)
+                stream.enqueueAssistantDelta("No action needed.", session: f.session)
                 XCTAssertTrue(f.session.appendAcceptedHostMarker(
                     .laneUpdateAutoWake(wakeID: f.wakeID, acceptedAt: Date(), sequenceIndex: markerKey),
                     fillsReservedSequence: true
@@ -798,14 +827,118 @@ extension AgentQuietCheckInLifecycleTests {
             XCTAssertEqual(declarations.count, 1, variant)
             XCTAssertEqual(declarations.first?.quietCheckInWakeID, quiet ? f.wakeID : nil, variant)
             let wakeRows = f.session.items.filter { $0.sequenceIndex >= markerKey }
-            XCTAssertEqual(Array(wakeRows.prefix(3)).map(\.id), try [f.wakeID, XCTUnwrap(declarations.first).id, XCTUnwrap(wakeRows.first { $0.text == "." }).id])
+            XCTAssertEqual(Array(wakeRows.prefix(3)).map(\.id), try [f.wakeID, XCTUnwrap(declarations.first).id, XCTUnwrap(wakeRows.first { $0.text == "No action needed." }).id])
             XCTAssertEqual(wakeRows.first?.quietCheckInWakeID, quiet ? f.wakeID : nil, variant)
-            XCTAssertEqual(wakeRows.first { $0.text == "." }?.quietCheckInWakeID, quiet ? f.wakeID : nil, variant)
+            XCTAssertEqual(wakeRows.first { $0.text == "No action needed." }?.quietCheckInWakeID, quiet ? f.wakeID : nil, variant)
             f.window.agentModeViewModel.refreshDerivedTranscriptState(for: f.session, publishActivePresentation: false)
             let local = AgentTranscriptProjectionBuilder.build(from: f.session.transcript, excludingQuiet: true)
             XCTAssertEqual(local.workingRows.contains { $0.id == f.wakeID }, !quiet, variant)
-            XCTAssertEqual(local.workingRows.contains { $0.text == "." }, !quiet, variant)
+            XCTAssertEqual(local.workingRows.contains { $0.text == "No action needed." }, !quiet, variant)
         }
+    }
+
+    func testRestoredAntigravityControllerCertifiesTwoConsecutiveRoutineWakes() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("QuietACP-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let script = directory.appendingPathComponent("server.py")
+        let output = directory.appendingPathComponent("noop-result")
+        try #"""
+        #!/usr/bin/python3
+        import json, sys
+        from pathlib import Path
+        def send(**frame):
+            print(json.dumps({"jsonrpc": "2.0", **frame}), flush=True)
+        def update(kind, **fields):
+            send(method="session/update", params={"sessionId": "restored", "update": {"sessionUpdate": kind, **fields}})
+        turn = 0
+        for line in sys.stdin:
+            request = json.loads(line)
+            if "id" not in request:
+                continue
+            id = request["id"]
+            method = request.get("method")
+            if method == "initialize":
+                send(id=id, result={"agentCapabilities": {"loadSession": True}})
+            elif method == "session/load":
+                update("tool_call", toolCallId="historical", status="in_progress")
+                update("tool_call_update", toolCallId="historical", status="completed")
+                send(id=id, result={})
+            elif method == "session/prompt":
+                turn += 1
+                noop = {"toolCallId": str(turn), "name": "mcp_RepoPromptCE_self_noop", "rawInput": {"toolSummary": "Close routine wake"}}
+                update("session_info_update", title="Routine check-in")
+                update("available_commands_update", availableCommands=[])
+                update("usage_update", used=100, size=1000)
+                update("config_option_update", configOptions=[])
+                update("tool_call", status="in_progress", **noop)
+                result = Path(__file__).with_name("noop-result").read_text()
+                update("tool_call_update", status="completed", rawOutput=result, content=[{"type": "content", "content": {"type": "text", "text": result}}], **noop)
+                update("agent_message_chunk", content={"type": "text", "text": "No action needed."})
+                send(id=id, result={"stopReason": "end_turn"})
+            else:
+                send(id=id, result={})
+        """#.write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+        let provider = AgentSessionLinkCapturingACPProvider(providerID: .antigravity, commandPath: script.path, environment: ["ACP_LOAD": "1"])
+        provider.usesDefaultNormalizer = true
+        let request = ACPRunRequest(agentKind: .antigravity, modelString: nil, workspacePath: directory.path, resumeSessionID: "restored", attachments: [], taskLabelKind: nil)
+        let controller = try ACPAgentSessionController(provider: provider, runRequest: request, allowsProviderProcessLaunchForTesting: true)
+        addTeardownBlock { await controller.shutdown() }
+        _ = try await controller.bootstrap()
+        let f = try AgentSelfNoopTests.Fixture(routine: false, agent: .antigravity)
+        let runner = f.window.agentModeViewModel.runService.testACPRunner
+        let ordinaryTurn = try XCTUnwrap(f.session.transcript.turns.last)
+        let initialCompletedAt = try XCTUnwrap(f.session.quietLedger.baseline(owner: f.owner)?.local.completedAt)
+        var previousWakeIDs: Set<UUID> = []
+        for wake in 1 ... 2 {
+            if wake > 1 {
+                try f.beginNextAttempt()
+                let prepared = await controller.prepareForNextTurn()
+                XCTAssertTrue(prepared)
+            }
+            let owner = f.owner
+            let revision = f.session.sourceItemsRevision
+            let baseline = try XCTUnwrap(f.session.quietLedger.baseline(owner: owner))
+            XCTAssertEqual(baseline.turnID, ordinaryTurn.id)
+            XCTAssertEqual(baseline.sourceRevision, revision)
+            XCTAssertEqual(baseline.local.completedAt, initialCompletedAt)
+            f.session.quietLedger.recordPhysicalDispatch(owner: owner, wakeID: f.wakeID, routineQuietCheckIn: true, alreadyAcquired: false, sourceRevision: revision)
+            let marker = f.session.reserveHostMarkerSequence()
+            let ack = try await f.body()
+            let blocks = ToolOutputFormatter.buildContentBlocks(toolName: "self_noop", args: [:], result: ack, emitResources: false)
+            guard case let .text(raw, _, _) = try XCTUnwrap(blocks.first) else { return XCTFail("Expected text acknowledgement") }
+            try raw.write(to: output, atomically: true, encoding: .utf8)
+            let events = await controller.currentEventsStream()
+            try await controller.prompt(AgentMessage(systemPrompt: "", userMessage: "[lane-update]"), acknowledgeBeforeTerminal: {
+                XCTAssertTrue(f.session.appendAcceptedHostMarker(
+                    .laneUpdateAutoWake(wakeID: f.wakeID, acceptedAt: Date(), sequenceIndex: marker), fillsReservedSequence: true
+                ))
+            })
+            var streamed: [NormalizedAgentRuntimeEvent] = []
+            for await event in events {
+                streamed.append(event)
+                if case .terminal = event { break }
+            }
+            XCTAssertTrue(streamed.contains { event in
+                guard case let .stream(result) = event else { return false }
+                return result.antigravityQuietEvidence == .idleStartEndTurn
+            })
+            let runID = try XCTUnwrap(f.session.runID)
+            await runner.testSettleQuietReplay(session: f.session, runID: runID, owner: owner, controller: controller) {
+                runner.testHandleTrackerToolCall(invocationID: f.context.invocationID, toolName: "self_noop", args: [:], session: f.session)
+                runner.testHandleTrackerToolResult(invocationID: f.context.invocationID, toolName: "self_noop", args: [:], resultJSON: ToolOutputFormatter.rawJSONString(ack), isError: false, session: f.session)
+                await runner.testConsumeQuietEvents(streamed, session: f.session, runID: runID, owner: owner)
+            }
+            XCTAssertEqual(f.session.quietLedger.facts, .init(settledThrough: UInt64(wake), ordinaryThrough: 0))
+            XCTAssertEqual(f.session.derivedTranscriptSyncState, AgentSessionTranscriptRuntime.syncState(for: f.session, projectionProtection: f.session.transcriptProjectionProtection))
+            XCTAssertEqual(f.session.transcript.turns.last?.retentionTier, .full)
+            XCTAssertEqual(f.session.transcript.turns.last?.quietLocal?.completedAt, initialCompletedAt)
+            previousWakeIDs.insert(f.wakeID)
+            XCTAssertEqual(Set(f.session.items.compactMap(\.quietCheckInWakeID)), previousWakeIDs)
+            XCTAssertEqual(f.session.items.filter { $0.quietCheckInWakeID == f.wakeID }.map(\.kind), [.system, .toolResult, .assistant])
+        }
+        await controller.shutdown()
     }
 
     func testAcknowledgedLaneMarkerDoesNotSplitBufferedAssistantURL() throws {

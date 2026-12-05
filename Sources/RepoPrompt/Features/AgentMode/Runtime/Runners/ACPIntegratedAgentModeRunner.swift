@@ -2944,10 +2944,10 @@ final class ACPIntegratedAgentModeRunner {
 
         func testSettleQuietReplay(
             session: AgentTabSession, runID: UUID, owner: AgentRunOwnership, controller: ACPAgentSessionController,
-            replay: () -> Void
+            replay: () async -> Void
         ) async {
             await startToolTracking(for: session, runID: runID, clientNameHint: "antigravity")
-            replay()
+            await replay()
             await finalize(
                 session: session, runID: runID, runAttemptID: owner.attemptID, controller: controller,
                 attachmentReservationID: nil, terminalState: .completed, errorText: nil,

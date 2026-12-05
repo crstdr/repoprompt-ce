@@ -64,6 +64,7 @@ enum AgentSessionTranscriptRuntime {
         sourceItems: [AgentChatItem]? = nil,
         reconcilesQuietSourceRetirement: Bool = true,
         isLiveRefresh: Bool = false,
+        preparedHydrationSyncState: AgentDerivedTranscriptSyncState? = nil,
         to session: AgentTabSession
     ) -> Bool {
         guard sourceItems == nil || sourceItems == session.items else {
@@ -98,7 +99,7 @@ enum AgentSessionTranscriptRuntime {
         #else
             session.transcriptPerformanceSnapshot = .empty
         #endif
-        session.derivedTranscriptSyncState = syncState(for: session, projectionProtection: presentation.projectionProtection)
+        session.derivedTranscriptSyncState = preparedHydrationSyncState ?? syncState(for: session, projectionProtection: presentation.projectionProtection)
         return true
     }
 }
