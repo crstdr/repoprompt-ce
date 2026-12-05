@@ -541,7 +541,7 @@ import XCTest
             }
         }
 
-        private static func churnUnrelatedLinks(around endpoint: DomainAgentSessionLinkEndpointIdentity) async throws {
+        static func churnUnrelatedLinks(around endpoint: DomainAgentSessionLinkEndpointIdentity) async throws {
             let authority = AppDomainRuntimeComposition.shared.runtime.agentSessionLinkAuthority
             let unrelated = DomainAgentSessionLinkEndpointIdentity(
                 windowID: endpoint.windowID, workspaceID: endpoint.workspaceID, tabID: UUID(), sessionID: UUID(),
