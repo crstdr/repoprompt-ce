@@ -799,8 +799,7 @@ extension AgentSessionLinkExecutionRuntime {
         // The run service's `nil` return is "not a Codex native send", not "started", so the
         // recorder is what distinguishes a Claude/ACP/headless pre-start failure from success.
         let startRecorder = AgentRunStartOutcomeRecorder()
-        let dispatchObservation = externalInputFence != nil && liveSession.selectedAgent != .codexExec
-            ? AgentRunDispatchObservation() : nil
+        let dispatchObservation = externalInputFence.map { _ in AgentRunDispatchObservation() }
         startRecorder.dispatchObservation = dispatchObservation
         let nativeOutcome = await startAgentRun(
             command: command,
@@ -825,11 +824,14 @@ extension AgentSessionLinkExecutionRuntime {
         if externalInputFence == nil {
             physicalDispatch = nil
         } else if let nativeOutcome {
-            physicalDispatch = switch nativeOutcome {
-            case .sent: .dispatched
-            case .queuedFallback: .queued
-            case .preDispatchRejected: .notAttempted
-            case .failed, .stale, .cancelled: .unconfirmed
+            switch nativeOutcome {
+            case .sent: physicalDispatch = .dispatched
+            case .queuedFallback: physicalDispatch = .queued
+            case .preDispatchRejected, .failed, .stale, .cancelled:
+                // Native preparation can fail before the physical input seam. Do not report
+                // uncertain acceptance merely because a provider pipeline was entered.
+                dispatchObservation?.finish()
+                physicalDispatch = await dispatchObservation?.outcome() ?? .unconfirmed
             }
         } else if startRecorder.outcome.didStart, let dispatchObservation {
             physicalDispatch = await dispatchObservation.outcome()
