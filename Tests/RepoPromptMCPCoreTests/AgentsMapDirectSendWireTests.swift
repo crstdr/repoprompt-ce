@@ -134,9 +134,32 @@ final class AgentsMapDirectSendWireTests: XCTestCase {
             invalid["context"] = value
             XCTAssertThrowsError(try ExternalClientSend.Request.decodeDocument(JSONSerialization.data(withJSONObject: invalid)))
         }
+        object["message"] = String(repeating: "é", count: 4096)
+        XCTAssertNoThrow(try ExternalClientSend.Request.decodeDocument(JSONSerialization.data(withJSONObject: object)))
+        for value in [NSNull(), " \n\t", String(repeating: "é", count: 4097)] as [Any] {
+            var invalid = object
+            invalid["message"] = value
+            XCTAssertThrowsError(try ExternalClientSend.Request.decodeDocument(JSONSerialization.data(withJSONObject: invalid)))
+        }
         object["text"] = "unexpected"
         XCTAssertThrowsError(try ExternalClientSend.Request.decodeDocument(JSONSerialization.data(withJSONObject: object)))
         XCTAssertThrowsError(try ExternalClientSend.Request.decodeDocument(Data(repeating: 0x20, count: 16385)))
+    }
+
+    func testGenericResolveAndReceiptDisallowExtraFieldsAndWrongVersion() throws {
+        let resolve = #"{"version":1,"op":"resolve","target":{"session_id":"\#(id)"}}"#
+        let receipt = #"{"version":1,"op":"receipt","request_id":"\#(id)","app_epoch":"\#(id)"}"#
+        for document in [resolve, receipt] {
+            XCTAssertNoThrow(try ExternalClientSend.Request.decodeDocument(Data(document.utf8)))
+            for key in ["client_label", "context", "message", "text"] {
+                let extra = String(document.dropLast()) + ",\"\(key)\":\"unexpected\"}"
+                XCTAssertThrowsError(try ExternalClientSend.Request.decodeDocument(Data(extra.utf8)))
+            }
+            let wrongVersion = document.replacingOccurrences(of: "\"version\":1", with: "\"version\":2")
+            XCTAssertThrowsError(try ExternalClientSend.Request.decodeDocument(Data(wrongVersion.utf8))) { error in
+                guard case AgentsMapDirectSend.ValidationError.unsupportedVersion = error else { return XCTFail("Expected unsupported version") }
+            }
+        }
     }
 
     private func submitDocument(

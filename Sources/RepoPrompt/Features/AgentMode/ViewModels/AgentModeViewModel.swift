@@ -16607,7 +16607,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         updateBindingsFromSession(session)
         persistenceRuntime.scheduleSave(for: tabID)
 
-        let steeringMessage = trimmedText.isEmpty ? nil : (repromptedText == nil ? trimmedText : unexpandedWrappedText)
+        let steeringMessage: String? = if let managedTurn, managedTurn.externalInputMetadata != nil {
+            managedTurn.providerText
+        } else {
+            trimmedText.isEmpty ? nil : (repromptedText == nil ? trimmedText : unexpandedWrappedText)
+        }
         if session.runState == .running,
            !session.isMCPInstructionDispatchInProgress
         {

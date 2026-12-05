@@ -545,6 +545,8 @@
             XCTAssertTrue(projection.excludedControlTurnIndices.isEmpty)
             let text = Handover.render(Handover.history(projection, source: source(), historyReference: nil))
             XCTAssertTrue(text.contains("<message role=\"user\" from=\"external_client\"><context>x&lt;&amp;</context>"))
+            let embeddedInput = fixture(request: request, replies: [.user("second task", externalInputMetadata: .init(origin: .externalClient)), .assistant("recap")])
+            XCTAssertFalse(Handover.isZeroEffectfulToolControlTurn(embeddedInput))
         }
 
         func testM2WithOnlyCanonicalImportFilteredMetaToolsIsExcludedAcrossRestore() throws {

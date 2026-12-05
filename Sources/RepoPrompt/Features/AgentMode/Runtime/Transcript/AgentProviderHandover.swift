@@ -278,7 +278,10 @@ enum AgentProviderHandover {
               turn.retentionTier == .full,
               turn.summary?.toolCount ?? 0 == 0,
               turn.responseSpans.allSatisfy({ ($0.collapsedSummary?.hiddenToolCardCount ?? 0) == 0 }),
-              !turn.allActivities.contains(where: { $0.toolExecution != nil || $0.itemKind == .toolCall || $0.itemKind == .toolResult })
+              !turn.allActivities.contains(where: {
+                  $0.toolExecution != nil || $0.itemKind == .toolCall || $0.itemKind == .toolResult
+                      || ($0.itemKind == .user && $0.hasNonLocalProvenance)
+              })
         else { return false }
         return true
     }

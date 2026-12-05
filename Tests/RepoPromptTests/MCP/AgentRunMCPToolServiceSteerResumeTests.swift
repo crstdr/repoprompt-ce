@@ -3165,7 +3165,13 @@ final class AgentsMapDirectSendTests: XCTestCase {
             let conflict = await service.handleExternalClient(.submit(id: id, target: target, message: message, clientLabel: label, context: context))
             XCTAssertEqual(reason(conflict), .init(.keyConflict))
         }
-        XCTAssertEqual(calls, 1)
+        let legacyID = UUID()
+        _ = await service.handle(.submit(id: legacyID, target: target, text: "legacy"))
+        let externalReceipt = await service.handleExternalClient(.receipt(id: legacyID, appEpoch: service.epoch))
+        XCTAssertEqual(reason(externalReceipt), .init(.receiptUnavailable, acceptanceUnknown: true))
+        let externalSubmit = await service.handleExternalClient(.submit(id: legacyID, target: target, message: "legacy", clientLabel: nil, context: nil))
+        XCTAssertEqual(reason(externalSubmit), .init(.keyConflict))
+        XCTAssertEqual(calls, 2)
     }
 
     func testPriorEpochCannotAdmitAndLookupCannotDisproveAnEarlierSend() async throws {

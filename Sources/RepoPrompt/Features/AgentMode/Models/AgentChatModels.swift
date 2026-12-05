@@ -652,6 +652,7 @@ public struct AgentExternalInputMetadata: Codable, Sendable, Equatable, Hashable
 
     static func decode<Key: CodingKey>(from box: KeyedDecodingContainer<Key>, forKey key: Key) -> Self? {
         guard box.contains(key) else { return nil }
+        // A present but malformed value (including explicit null) must not erase provenance.
         return (try? box.decode(Self.self, forKey: key)) ?? Self(origin: .externalClient)
     }
 }

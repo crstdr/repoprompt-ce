@@ -213,7 +213,9 @@ extension AgentModeViewModel {
 
     static func externalClientMessageFrame(_ text: String, context: String?) -> String {
         let body = AgentSessionLinkMessageEnvelope.escaped(AgentSessionLinkMessageEnvelope.sanitizedBody(text))
-        let contextFrame = context.map { "<context>\n\(AgentSessionLinkMessageEnvelope.escaped(AgentSessionLinkMessageEnvelope.sanitizedBody($0)))\n</context>\n" } ?? ""
+        let contextFrame = if let context, !context.isEmpty {
+            "<context>\n\(AgentSessionLinkMessageEnvelope.escaped(AgentSessionLinkMessageEnvelope.sanitizedBody(context)))\n</context>\n"
+        } else { "" }
         return "<client_message source=\"local_client\" verified=\"false\">\n\(contextFrame)<message>\n\(body)\n</message>\n</client_message>"
     }
 
