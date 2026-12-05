@@ -649,7 +649,7 @@ actor InteractiveMCPClientSession {
         } catch let error as POSIXDescriptorConfigurationError {
             throw InteractiveSessionError.descriptorConfigurationFailed(errno: error.errnoValue)
         }
-        if let deadline, clientName == AgentsMapDirectSend.clientName {
+        if let deadline, clientName == AgentsMapDirectSend.clientName || clientName == ExternalClientSend.clientName {
             await socketTransport.setWriteDeadline(deadline)
             agentsMapTransport = socketTransport
         }
@@ -847,6 +847,14 @@ actor InteractiveMCPClientSession {
     }
 
     func sendAgentsMapRequest(_ params: AgentsMapDirectSend.Request) async throws -> AgentsMapDirectSend.Response {
+        try await sendDirectClientRequest { try await $0.send(AgentsMapSendMethod.request(params)) }
+    }
+
+    func sendExternalClientRequest(_ params: ExternalClientSend.Request) async throws -> ExternalClientSend.Response {
+        try await sendDirectClientRequest { try await $0.send(ExternalClientSendMethod.request(params)) }
+    }
+
+    private func sendDirectClientRequest(_ send: (MCP.Client) async throws -> RequestContext<AgentsMapDirectSend.Response>) async throws -> AgentsMapDirectSend.Response {
         guard let client, let agentsMapTransport, !Task.isCancelled else {
             throw AgentsMapDirectSendCLI.CallFailure.notSent
         }
@@ -855,10 +863,9 @@ actor InteractiveMCPClientSession {
         guard !Task.isCancelled, ContinuousClock.now < deadline else {
             throw AgentsMapDirectSendCLI.CallFailure.notSent
         }
-        let request = AgentsMapSendMethod.request(params)
         let context: RequestContext<AgentsMapDirectSend.Response>
         do {
-            context = try await client.send(request)
+            context = try await send(client)
         } catch {
             throw AgentsMapDirectSendCLI.CallFailure.notSent
         }
@@ -2419,7 +2426,9 @@ actor InteractiveMCPClientSession {
 
         switch response.type {
         case "accepted":
-            if clientName == AgentsMapDirectSend.clientName, response.agentsMapDirectSendVersion != 1 {
+            if (clientName == AgentsMapDirectSend.clientName && response.agentsMapDirectSendVersion != 1)
+                || (clientName == ExternalClientSend.clientName && response.externalClientSendVersion != 1)
+            {
                 // Older apps can otherwise display their generic client approval before the
                 // private method has a chance to return method-not-found.
                 throw AgentsMapDirectSendCLI.CallFailure.unsupportedMethod

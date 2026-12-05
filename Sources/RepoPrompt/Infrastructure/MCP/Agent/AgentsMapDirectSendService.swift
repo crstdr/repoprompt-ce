@@ -11,7 +11,10 @@ final class AgentsMapDirectSendService {
     private static let capacity = 512
     private static let ttl: Duration = .seconds(15 * 60)
 
+    private enum Channel: String { case agentsMap, externalClient }
+
     private struct Entry {
+        let channel: Channel
         let target: Wire.Target
         let digest: SHA256.Digest
         let reservation: UUID
@@ -40,6 +43,19 @@ final class AgentsMapDirectSendService {
     }
 
     func handle(_ request: Wire.Request) async -> Wire.Response {
+        await handle(request, channel: .agentsMap, metadata: .init(origin: .agentsMap, clientLabel: "Agents Map"))
+    }
+
+    func handleExternalClient(_ request: ExternalClientSend.Request) async -> Wire.Response {
+        let metadata: AgentExternalInputMetadata = if case let .submit(_, _, _, label, context) = request {
+            .init(origin: .externalClient, clientLabel: label, context: context)
+        } else {
+            .init(origin: .externalClient)
+        }
+        return await handle(request.legacyIdentity, channel: .externalClient, metadata: metadata)
+    }
+
+    private func handle(_ request: Wire.Request, channel: Channel, metadata: AgentExternalInputMetadata) async -> Wire.Response {
         switch request {
         case let .resolve(lookup):
             return resolve(lookup)
@@ -47,7 +63,7 @@ final class AgentsMapDirectSendService {
             guard appEpoch == epoch else {
                 return Self.refusal(request, status: .error, code: .epochMismatch, unknown: true)
             }
-            guard let entry = retainedEntry(id) else {
+            guard let entry = retainedEntry(id), entry.channel == channel else {
                 return Self.refusal(request, status: .error, code: .receiptUnavailable, unknown: true)
             }
             return replay(entry, request: request)
@@ -55,9 +71,9 @@ final class AgentsMapDirectSendService {
             guard target.appEpoch == epoch else {
                 return Self.refusal(request, status: .closedOrMissing, code: .epochMismatch)
             }
-            let digest = SHA256.hash(data: Data(text.utf8))
+            let digest = Self.digest(channel: channel, target: target, text: text, metadata: metadata)
             if let entry = retainedEntry(id) {
-                guard entry.target == target, entry.digest == digest else {
+                guard entry.channel == channel, entry.target == target, entry.digest == digest else {
                     return Self.refusal(request, status: .error, code: .keyConflict)
                 }
                 return replay(entry, request: request)
@@ -80,14 +96,14 @@ final class AgentsMapDirectSendService {
                 let reply = if let submitForTesting {
                     await submitForTesting(id, target, text)
                 } else {
-                    await submit(id: id, expected: target, text: text, request: request)
+                    await submit(id: id, expected: target, text: text, metadata: metadata, request: request)
                 }
                 let waiter = entries[id]?.waiter
                 entries[id]?.waiter = nil
                 entries[id]?.settlement = .terminal(reply, expires: now().advanced(by: Self.ttl))
                 waiter?.resume(returning: reply)
             }
-            entries[id] = Entry(target: target, digest: digest, reservation: reservation, settlement: .inFlight(task))
+            entries[id] = Entry(channel: channel, target: target, digest: digest, reservation: reservation, settlement: .inFlight(task))
             let pending = Self.refusal(request, status: .error, code: .inProgress, unknown: true)
             return await withTaskCancellationHandler {
                 await withCheckedContinuation { continuation in
@@ -108,6 +124,33 @@ final class AgentsMapDirectSendService {
                 }
             }
         }
+    }
+
+    private static func digest(channel: Channel, target: Wire.Target, text: String, metadata: AgentExternalInputMetadata) -> SHA256.Digest {
+        var hasher = SHA256()
+        // Length-prefix exact UTF-8 values; distinguish absent optional fields from present values.
+        for field in [
+            channel.rawValue,
+            "1",
+            String(target.windowID),
+            target.workspaceID.uuidString,
+            target.tabID.uuidString,
+            target.sessionID.uuidString,
+            target.appEpoch.uuidString,
+            target.persistentBindingGeneration.uuidString,
+            target.bindingTransitionGeneration,
+            text,
+            metadata.clientLabel,
+            metadata.context
+        ] as [String?] {
+            if let field {
+                hasher.update(data: Data("\(field.utf8.count):".utf8))
+                hasher.update(data: Data(field.utf8))
+            } else {
+                hasher.update(data: Data("-:".utf8))
+            }
+        }
+        return hasher.finalize()
     }
 
     private func retainedEntry(_ id: UUID) -> Entry? {
@@ -223,7 +266,7 @@ final class AgentsMapDirectSendService {
     }
 
     private func submit(
-        id: UUID, expected: Wire.Target, text: String, request: Wire.Request
+        id: UUID, expected: Wire.Target, text: String, metadata: AgentExternalInputMetadata, request: Wire.Request
     ) async -> Wire.Response {
         let windows = WindowStatesManager.shared
         guard let window = windows.agentsMapVisualWindow(withID: expected.windowID) else {
@@ -255,7 +298,7 @@ final class AgentsMapDirectSendService {
             return Self.refusal(request, status: .closedOrMissing, code: .targetChanged)
         }
         return await model.agentsMapSubmitResidentTask(
-            captured.resident, incarnation: expected, requestID: id, text: text, writer: captured.writer
+            captured.resident, incarnation: expected, requestID: id, text: text, writer: captured.writer, externalInputMetadata: metadata
         ) { [weak window, weak model, weak workspaceManager, weak session] in
             guard let window, let model, let workspaceManager, let session else { return false }
             return windows.agentsMapVisualWindow(withID: expected.windowID) === window && window.mcpServer.windowToolsEnabled

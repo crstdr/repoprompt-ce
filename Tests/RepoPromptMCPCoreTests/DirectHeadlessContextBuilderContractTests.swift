@@ -44,6 +44,19 @@ final class DirectHeadlessContextBuilderContractTests: XCTestCase {
         }
     }
 
+    func testExternalClientRPCIsAbsentFromStandaloneHeadless() async throws {
+        let fixture = try await makeFixture()
+        let context = try await fixture.client.send(
+            ExternalClientSendMethod.request(.receipt(id: UUID(), appEpoch: UUID()))
+        )
+        do {
+            _ = try await context.value
+            XCTFail("Standalone headless must not serve app-only receipts")
+        } catch MCPError.methodNotFound {
+            // Dedicated method is app-only; it is not a catalog tool.
+        }
+    }
+
     func testGroupedRawInstructionsHaveActionableWireErrorWithoutProviderWork() async throws {
         let fixture = try await makeFixture(grouped: true)
         try await assertWireError(

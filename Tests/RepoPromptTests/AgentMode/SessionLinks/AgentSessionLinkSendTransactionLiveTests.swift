@@ -711,6 +711,12 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         try await assertAgentsMapIdleDispatch(agent: .antigravity, scenario: .delayedACPAcceptance)
     }
 
+    func testExternalClientIdleVisualDispatchAcrossProviders() async throws {
+        for agent in [AgentProviderKind.claudeCode, .codexExec, .antigravity] {
+            try await assertAgentsMapIdleDispatch(agent: agent, scenario: .dispatch, metadata: .init(origin: .externalClient, clientLabel: "Launcher", context: "reference <x>"))
+        }
+    }
+
     private enum VisualDispatchScenario {
         case dispatch, closeDuringConstruction, closeAfterPromptProof, changeRootAfterAugmentation
         case claudeDefiniteNoWrite, claudeUnconfirmedWrite, acpUnconfirmedWrite, delayedACPAcceptance
@@ -730,7 +736,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         }
     }
 
-    private func assertAgentsMapIdleDispatch(agent: AgentProviderKind, scenario: VisualDispatchScenario) async throws {
+    private func assertAgentsMapIdleDispatch(agent: AgentProviderKind, scenario: VisualDispatchScenario, metadata: AgentExternalInputMetadata = .init(origin: .agentsMap, clientLabel: "Agents Map")) async throws {
         let provider: AgentSessionLinkCapturingACPProvider?
         var rpcLog: URL?
         var gate: AgentSessionLinkACPResponseGate?
@@ -819,7 +825,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         var responseCompleted = false
         let submission = Task { @MainActor in
             let reply = await model.agentsMapSubmitResidentTask(
-                resident, incarnation: incarnation, requestID: requestID, text: "Run the test", writer: writer,
+                resident, incarnation: incarnation, requestID: requestID, text: "Run the test", writer: writer, externalInputMetadata: metadata,
                 windowIsCurrent: {
                     windowCurrent && (scenario != .closeDuringConstruction || !fixture.events.contains(.providerControllerCreated))
                 }
@@ -845,6 +851,12 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         XCTAssertEqual(reason, scenario.expectedReason)
         let row = try XCTUnwrap(fixture.session.items.last { $0.kind == .user })
         XCTAssertEqual(itemID, row.id.uuidString)
+        XCTAssertEqual(row.text, "Run the test")
+        XCTAssertEqual(row.externalInputMetadata, metadata)
+        XCTAssertNil(row.userInputOrigin)
+        if scenario.expectedDispatch {
+            XCTAssertTrue(row.dispatchedProviderText?.contains(AgentModeViewModel.externalClientMessageFrame("Run the test", context: metadata.context)) == true)
+        }
         XCTAssertEqual(fixture.events.contains(.providerControllerCreated), scenario != .changeRootAfterAugmentation)
         if scenario == .closeAfterPromptProof || scenario == .changeRootAfterAugmentation { XCTAssertTrue(driftReached) }
         XCTAssertTrue(fixture.events.saveHappenedBeforeProviderStart())

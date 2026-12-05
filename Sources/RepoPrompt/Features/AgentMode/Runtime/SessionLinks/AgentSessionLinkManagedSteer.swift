@@ -171,17 +171,20 @@ struct AgentNoncomposerTurn {
     let endpoint: DomainAgentSessionLinkEndpointIdentity
     let providerText: String
     let attribution: AgentCrossSessionAttribution?
+    let externalInputMetadata: AgentExternalInputMetadata?
     let sink: AgentSessionLinkManagedSteerSink
 
     init(
         endpoint: DomainAgentSessionLinkEndpointIdentity,
         providerText: String,
         attribution: AgentCrossSessionAttribution? = nil,
+        externalInputMetadata: AgentExternalInputMetadata? = nil,
         sink: AgentSessionLinkManagedSteerSink
     ) {
         self.endpoint = endpoint
         self.providerText = providerText
         self.attribution = attribution
+        self.externalInputMetadata = externalInputMetadata
         self.sink = sink
     }
 
@@ -189,6 +192,7 @@ struct AgentNoncomposerTurn {
         endpoint = turn.candidate.domainEndpoint
         providerText = turn.providerText
         attribution = turn.attribution
+        externalInputMetadata = nil
         sink = turn.sink
     }
 }

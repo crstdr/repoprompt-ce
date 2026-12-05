@@ -54,7 +54,8 @@ extension AgentSessionLinkExecutionRuntime {
         session.noteAcceptedTaskInput()
         let row = AgentChatItem.user(
             displayText, sequenceIndex: session.nextSequenceIndex, workflow: workflow,
-            crossSessionAttribution: turn.attribution, dispatchedProviderText: wrapped
+            crossSessionAttribution: turn.attribution, externalInputMetadata: turn.externalInputMetadata,
+            dispatchedProviderText: wrapped
         )
         let rollback = owner.turnTiming.recordAgentTurnUserAnchor(for: session, userItem: row)
         session.appendItem(row)
@@ -72,7 +73,8 @@ extension AgentSessionLinkExecutionRuntime {
         cancelAgentSessionLinkAutoWake(for: turn.endpoint, reason: .localUserWon)
         owner.presentation.bindingChanged(session)
         owner.persistence.scheduleSave(for: session)
-        wakeManagedInputWaiters(session: session, message: displayText, environment: environment)
+        // Wait results are provider-facing, not transcript display text.
+        wakeManagedInputWaiters(session: session, message: turn.externalInputMetadata == nil ? displayText : turn.providerText, environment: environment)
 
         if session.selectedAgent != .codexExec {
             let preview = AgentSessionProviderInputRuntime.renderProviderMessage(text: wrapped, attachments: [], agent: session.selectedAgent)
@@ -154,7 +156,7 @@ extension AgentSessionLinkExecutionRuntime {
     static func interruptedACPProviderText(for session: TabSession, before row: AgentChatItem) -> String? {
         guard let prior = session.items.last(where: { $0.kind == .user && $0.sequenceIndex < row.sequenceIndex }) else { return nil }
         if let dispatched = prior.dispatchedProviderText { return dispatched }
-        guard prior.crossSessionAttribution == nil else { return nil }
+        guard !prior.hasNonLocalProvenance else { return nil }
         let text = AgentSessionProviderInputRuntime.renderProviderMessage(text: prior.text, attachments: prior.attachments, agent: session.selectedAgent)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return text.isEmpty ? nil : text

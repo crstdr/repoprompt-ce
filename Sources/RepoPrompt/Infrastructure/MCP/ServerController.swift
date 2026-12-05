@@ -208,9 +208,9 @@ final actor ServerController: ObservableObject {
         } else {
             await bundledRepoPromptHelperIdentity(connectionID: connectionID)
         }
-        if clientName == AgentsMapDirectSend.clientName {
+        if clientName == AgentsMapDirectSend.clientName || clientName == ExternalClientSend.clientName {
             guard let verifiedPeer,
-                  await networkManager.recordAgentsMapApprovedPeer(verifiedPeer, connectionID: connectionID)
+                  await networkManager.recordAgentsMapApprovedPeer(verifiedPeer, connectionID: connectionID, clientName: clientName)
             else {
                 return false
             }

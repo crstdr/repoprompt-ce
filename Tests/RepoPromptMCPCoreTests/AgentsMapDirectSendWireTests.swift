@@ -93,6 +93,75 @@ final class AgentsMapDirectSendWireTests: XCTestCase {
         XCTAssertThrowsError(try JSONDecoder().decode(AgentsMapDirectSend.Response.self, from: invalidData))
     }
 
+    func testGenericArgumentsAreAppOnlyAndDoNotMixChannels() {
+        for (flags, expected) in [
+            (["--external-client-send"], true),
+            (["--backend", "app", "--external-client-send"], true),
+            (["--external-client-send", "--backend", "app"], true),
+            (["--external-client-send", "--agents-map-send"], false),
+            (["--backend", "headless", "--external-client-send"], false),
+            (["--launch-app", "--external-client-send"], false)
+        ] {
+            guard case let .externalClientSend(valid) = parseCLIMode(arguments: ["rpce-cli"] + flags) else {
+                return XCTFail("Expected generic mode")
+            }
+            XCTAssertEqual(valid, expected)
+        }
+    }
+
+    func testGenericFieldsAreStrictAndLegacyKeysStayFrozen() throws {
+        let legacy = try submitDocument()
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: legacy) as? [String: Any])
+        object["message"] = object.removeValue(forKey: "text")
+        object["client_label"] = String(repeating: "é", count: 64)
+        object["context"] = String(repeating: "é", count: 1024)
+        let data = try JSONSerialization.data(withJSONObject: object)
+        let request = try ExternalClientSend.Request.decodeDocument(data)
+        guard case let .submit(_, _, message, label, context) = request else { return XCTFail("Expected submit") }
+        XCTAssertEqual(message, "hello")
+        XCTAssertEqual(label?.utf8.count, 128)
+        XCTAssertEqual(context?.utf8.count, 2048)
+        XCTAssertEqual(try ExternalClientSend.Request.decodeDocument(JSONEncoder().encode(request)), request)
+        XCTAssertThrowsError(try AgentsMapDirectSend.Request.decodeDocument(data))
+        XCTAssertThrowsError(try ExternalClientSend.Request.decodeDocument(legacy))
+        for value in [NSNull(), "", " ", "a\nb", "a\tb", "a\u{0085}b", "a\u{202E}b", String(repeating: "é", count: 65)] as [Any] {
+            var invalid = object
+            invalid["client_label"] = value
+            XCTAssertThrowsError(try ExternalClientSend.Request.decodeDocument(JSONSerialization.data(withJSONObject: invalid)))
+        }
+        for value in [NSNull(), " ", "a\u{0}b", "a\u{FFFF}b", String(repeating: "é", count: 1025)] as [Any] {
+            var invalid = object
+            invalid["context"] = value
+            XCTAssertThrowsError(try ExternalClientSend.Request.decodeDocument(JSONSerialization.data(withJSONObject: invalid)))
+        }
+        object["message"] = String(repeating: "é", count: 4096)
+        XCTAssertNoThrow(try ExternalClientSend.Request.decodeDocument(JSONSerialization.data(withJSONObject: object)))
+        for value in [NSNull(), " \n\t", String(repeating: "é", count: 4097)] as [Any] {
+            var invalid = object
+            invalid["message"] = value
+            XCTAssertThrowsError(try ExternalClientSend.Request.decodeDocument(JSONSerialization.data(withJSONObject: invalid)))
+        }
+        object["text"] = "unexpected"
+        XCTAssertThrowsError(try ExternalClientSend.Request.decodeDocument(JSONSerialization.data(withJSONObject: object)))
+        XCTAssertThrowsError(try ExternalClientSend.Request.decodeDocument(Data(repeating: 0x20, count: 16385)))
+    }
+
+    func testGenericResolveAndReceiptDisallowExtraFieldsAndWrongVersion() throws {
+        let resolve = #"{"version":1,"op":"resolve","target":{"session_id":"\#(id)"}}"#
+        let receipt = #"{"version":1,"op":"receipt","request_id":"\#(id)","app_epoch":"\#(id)"}"#
+        for document in [resolve, receipt] {
+            XCTAssertNoThrow(try ExternalClientSend.Request.decodeDocument(Data(document.utf8)))
+            for key in ["client_label", "context", "message", "text"] {
+                let extra = String(document.dropLast()) + ",\"\(key)\":\"unexpected\"}"
+                XCTAssertThrowsError(try ExternalClientSend.Request.decodeDocument(Data(extra.utf8)))
+            }
+            let wrongVersion = document.replacingOccurrences(of: "\"version\":1", with: "\"version\":2")
+            XCTAssertThrowsError(try ExternalClientSend.Request.decodeDocument(Data(wrongVersion.utf8))) { error in
+                guard case AgentsMapDirectSend.ValidationError.unsupportedVersion = error else { return XCTFail("Expected unsupported version") }
+            }
+        }
+    }
+
     private func submitDocument(
         window: Int = 4, generation: String = String(UInt64.max), text: String = "hello"
     ) throws -> Data {

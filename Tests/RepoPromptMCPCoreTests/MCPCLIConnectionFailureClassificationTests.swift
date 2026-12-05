@@ -108,6 +108,16 @@ final class MCPCLIConnectionFailureClassificationTests: XCTestCase {
         XCTAssertEqual(roundTrip.agentsMapDirectSendVersion, 1)
     }
 
+    func testExternalClientBootstrapCapabilityIsIndependentOfLegacy() throws {
+        let old = try JSONDecoder().decode(MCPBootstrapResponse.self, from: Data(#"{"type":"accepted","agentsMapDirectSendVersion":1}"#.utf8))
+        XCTAssertEqual(old.agentsMapDirectSendVersion, 1)
+        XCTAssertNil(old.externalClientSendVersion)
+        let advertised = MCPBootstrapResponse.accepted(externalClientSendVersion: 1)
+        let decoded = try JSONDecoder().decode(MCPBootstrapResponse.self, from: JSONEncoder().encode(advertised))
+        XCTAssertEqual(decoded.externalClientSendVersion, 1)
+        XCTAssertNil(decoded.agentsMapDirectSendVersion)
+    }
+
     func testHandshakeWithoutBootstrapDirectoryIsAppNotRunning() async {
         let directory = Self.scratchDirectoryURL()
         let error = await Self.handshakeError(socketURL: directory.appendingPathComponent("s.sock"))

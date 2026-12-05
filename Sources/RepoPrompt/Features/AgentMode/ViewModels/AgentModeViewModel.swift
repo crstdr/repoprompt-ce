@@ -16484,6 +16484,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             sequenceIndex: session.nextSequenceIndex,
             workflow: activeWorkflow,
             crossSessionAttribution: managedTurn?.attribution,
+            externalInputMetadata: managedTurn?.externalInputMetadata,
             dispatchedProviderText: managedTurn != nil || repromptedText != nil ? unexpandedWrappedText : nil
         )
         userItem.delegationDecisionBatch = delegationDecisionBatch
@@ -16606,7 +16607,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         updateBindingsFromSession(session)
         persistenceRuntime.scheduleSave(for: tabID)
 
-        let steeringMessage = trimmedText.isEmpty ? nil : (repromptedText == nil ? trimmedText : unexpandedWrappedText)
+        let steeringMessage: String? = if let managedTurn, managedTurn.externalInputMetadata != nil {
+            managedTurn.providerText
+        } else {
+            trimmedText.isEmpty ? nil : (repromptedText == nil ? trimmedText : unexpandedWrappedText)
+        }
         if session.runState == .running,
            !session.isMCPInstructionDispatchInProgress
         {
@@ -17020,7 +17025,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         if let dispatched = interruptedUserItem.dispatchedProviderText {
             return dispatched
         }
-        guard interruptedUserItem.crossSessionAttribution == nil else { return nil }
+        guard !interruptedUserItem.hasNonLocalProvenance else { return nil }
         let rendered = AgentSessionProviderInputRuntime.renderProviderMessage(
             text: interruptedUserItem.text,
             attachments: interruptedUserItem.attachments,
