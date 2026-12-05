@@ -80,6 +80,7 @@ struct AgentModeView: View {
 
     var body: some View {
         content
+            .environment(\.agentSessionLinkPresentationVM, agentModeVM)
             .environment(\.handoffOmittedImageCount, $omittedHandoffImageCount)
             .alert("Handoff completed", isPresented: Binding(
                 get: { omittedHandoffImageCount > 0 },
