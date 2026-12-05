@@ -509,8 +509,11 @@ class OracleViewModel: ObservableObject {
     /// Guard against tab-change reentry while switching sessions.
     private var isSwitchingTabsForSession: Bool = false
 
-    // Sessions pinned in memory (e.g. MCP tool calls building a reply).
+    /// Sessions pinned in memory (e.g. MCP tool calls building a reply).
     private var pinnedSessionRefCounts: [UUID: Int] = [:]
+    // Tab-qualified work admitted before any suspension (headless operations and saves).
+    // This remains owned by the MainActor from admission through final persistence.
+    private var tabChatWorkCountsByTabID: [UUID: Int] = [:]
     private var recentDisplayedSessionIDs: [UUID] = []
     private let recentDisplayedSessionLimit = 2
     private var sessionSwitchGeneration: Int = 0
@@ -713,6 +716,54 @@ class OracleViewModel: ObservableObject {
             return session.composeTabID
         })
         workspaceManager.setActiveChatTabs(tabs)
+    }
+
+    @MainActor
+    func beginTabChatWork(for tabID: UUID) {
+        tabChatWorkCountsByTabID[tabID, default: 0] += 1
+    }
+
+    @MainActor
+    func endTabChatWork(for tabID: UUID) {
+        if tabChatWorkCountsByTabID[tabID, default: 0] <= 1 {
+            tabChatWorkCountsByTabID.removeValue(forKey: tabID)
+        } else {
+            tabChatWorkCountsByTabID[tabID, default: 0] -= 1
+        }
+    }
+
+    @MainActor
+    func hasTabChatWork(for tabID: UUID) -> Bool {
+        tabChatWorkCountsByTabID[tabID] != nil
+    }
+
+    /// An empty UUID assigned on tab visit is not Chat work. Preserve any resident,
+    /// saved, draft, or in-flight conversation associated with this carrier.
+    @MainActor
+    func confirmsNoResidentChat(for carrier: ComposeTabState, workspaceID: UUID) -> Bool {
+        guard !hasTabChatWork(for: carrier.id) else { return false }
+        let associatedSessions = sessions.filter { $0.composeTabID == carrier.id || $0.id == carrier.activeChatSessionID }
+        guard associatedSessions.allSatisfy({
+            $0.composeTabID == carrier.id && $0.workspaceID == workspaceID && $0.fileURL == nil && $0.effectiveMessageCount == 0
+        }) else { return false }
+        var ids = Set(associatedSessions.map(\.id))
+        if let id = carrier.activeChatSessionID { ids.insert(id) }
+        if promptViewModel.activeComposeTabID == carrier.id || currentSessionID.map(ids.contains) == true {
+            guard messages.isEmpty, inputText.isEmpty else { return false }
+            if let id = currentSessionID { ids.insert(id) }
+        }
+        return ids.allSatisfy { id in
+            messageStore[id]?.isEmpty != false
+                && ephemeralDrafts[id, default: ""].isEmpty
+                && !streamingSessions.contains(id)
+                && runStateBySession[id]?.activeQueryId == nil
+                && runStateBySession[id]?.activeStreamId == nil
+                && runStateBySession[id]?.pendingAttachmentPreparationID == nil
+                && pinnedSessionRefCounts[id, default: 0] == 0
+                && sessionSwitchInProgressID != id
+                && autosaveTailByChat[id] == nil
+                && OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: id) == nil
+        }
     }
 
     @MainActor
@@ -2966,6 +3017,12 @@ class OracleViewModel: ObservableObject {
     /// to avoid overwriting disk content with empty messages.
     @discardableResult
     func autosaveSession(_ session: ChatSession) async throws -> URL {
+        // Every app-managed Chat file save enters through this MainActor owner. Register
+        // before hopping to storage so projection admission cannot race its submission.
+        if let tabID = session.composeTabID { beginTabChatWork(for: tabID) }
+        defer {
+            if let tabID = session.composeTabID { endTabChatWork(for: tabID) }
+        }
         // Must have a workspace
         guard let wsId = session.workspaceID,
               let ws = workspaceManager.workspaces.first(where: { $0.id == wsId })
@@ -3018,7 +3075,11 @@ class OracleViewModel: ObservableObject {
         guard let workspaceID = session.workspaceID else { return }
         let taskID = UUID()
         let previous = autosaveTailByChat[session.id]?.task
+        if let tabID = session.composeTabID { beginTabChatWork(for: tabID) }
         let task = Task { @MainActor [weak self] in
+            defer {
+                if let tabID = session.composeTabID { self?.endTabChatWork(for: tabID) }
+            }
             await previous?.value
             await operation()
             if self?.autosaveTailByChat[session.id]?.id == taskID {
