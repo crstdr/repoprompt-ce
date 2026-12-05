@@ -3470,10 +3470,12 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                 let expectedQuiet = hasCatalog && !hasWork
                 XCTAssertFalse(released.mustAbortDispatch)
                 XCTAssertNil(released.claim)
+                let sentText = released.message(AgentMessage(systemPrompt: "fixture", userMessage: AgentSessionLinkExecutionRuntime.periodicWakeMessage)).userMessage
                 XCTAssertEqual(
-                    released.message(AgentMessage(systemPrompt: "fixture", userMessage: AgentSessionLinkExecutionRuntime.periodicWakeMessage)).userMessage.contains("If this routine wake needs no action or reply, call self_noop and end the turn without text."),
+                    sentText.contains("If this routine wake needs no action or reply, call self_noop, then give a brief closing reply."),
                     expectedQuiet
                 )
+                XCTAssertEqual(sentText.components(separatedBy: "If this routine wake needs no action or reply, call self_noop").count, expectedQuiet ? 2 : 1)
                 XCTAssertEqual(session.quietLedger.routineWakeID(owner: owner), expectedQuiet ? wakeID : nil)
                 runtime.acceptAgentSessionLinkDispatch(session: session, context: context, claim: nil)
                 XCTAssertNil(session.oversight.pendingAutoWake)
@@ -3514,7 +3516,11 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             let claim = try XCTUnwrap(vm.linkExecutionRuntime.agentSessionLinkPromptClaimOutcome(for: session, dispatchID: dispatch).claim)
             vm.agentSessionLinkRunCatalogProjectionByEndpoint[endpoint] = projection
             XCTAssertEqual(claim.routineQuietCheckIn, !ordinaryCandidate)
-            XCTAssertEqual(claim.fragment.contains("If this routine wake needs no action or reply, call self_noop and end the turn without text."), !ordinaryCandidate)
+            let hint = session.selectedAgent == .codexExec
+                ? "If this routine wake needs no action or reply, call self_noop and end the turn without text."
+                : "If this routine wake needs no action or reply, call self_noop, then give a brief closing reply."
+            XCTAssertEqual(claim.fragment.contains(hint), !ordinaryCandidate)
+            XCTAssertEqual(claim.fragment.components(separatedBy: "If this routine wake needs no action or reply, call self_noop").count, !ordinaryCandidate ? 2 : 1)
             let owner = session.beginRunAttempt(source: "W2.production-proof-fixture")
             session.quietLedger.markRoutineWake(owner: owner, wakeID: wake)
             if !ordinaryCandidate { session.oversight.pendingAutoWake?.phase = .dispatching }
@@ -3551,7 +3557,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             XCTAssertFalse(released.mustAbortDispatch)
             XCTAssertFalse(try XCTUnwrap(released.claim).routineQuietCheckIn)
             XCTAssertEqual(released.claim?.passive?.receipt.deliveredAttentionOccurrences, [attention.occurrence])
-            XCTAssertFalse(released.text("").contains("If this routine wake needs no action or reply, call self_noop and end the turn without text."))
+            XCTAssertFalse(released.text("").contains("If this routine wake needs no action or reply, call self_noop"))
             XCTAssertTrue(session.quietLedger.hasOrdinaryOccurrence(owner: owner), "The actual attention-bearing release, not the earlier reservation, decides quiet qualification")
         }
 
@@ -3623,7 +3629,8 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                 _ = try await capturing.streamAgentMessage(released.message(AgentMessage(systemPrompt: "fixture", userMessage: "routine")), runID: runID)
                 let messages = await capturing.messages
                 XCTAssertEqual(messages.count, 1)
-                XCTAssertEqual(messages[0].userMessage.contains("If this routine wake needs no action or reply, call self_noop and end the turn without text."), !withdraw)
+                XCTAssertEqual(messages[0].userMessage.contains("If this routine wake needs no action or reply, call self_noop, then give a brief closing reply."), !withdraw)
+                XCTAssertEqual(messages[0].userMessage.components(separatedBy: "If this routine wake needs no action or reply, call self_noop").count, !withdraw ? 2 : 1)
                 XCTAssertEqual(released.claim?.routineQuietCheckIn, !withdraw)
                 if withdraw {
                     let stillHeld = await manager.debugIsRunCatalogPublicationBeforeMainActorSuspended()
@@ -3705,7 +3712,8 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                     let finished = clock.now
                     XCTAssertFalse(released.mustAbortDispatch)
                     XCTAssertEqual(released.claim, original)
-                    XCTAssertTrue(released.fragment?.contains("If this routine wake needs no action or reply, call self_noop and end the turn without text.") == true)
+                    XCTAssertTrue(released.fragment?.contains("If this routine wake needs no action or reply, call self_noop, then give a brief closing reply.") == true)
+                    XCTAssertEqual(released.fragment?.components(separatedBy: "If this routine wake needs no action or reply, call self_noop").count, 2)
                     if sample >= 5 {
                         claimMS.append(ms(start.duration(to: claimedAt)))
                         proofMS.append(ms(claimedAt.duration(to: provedAt)))
@@ -3783,6 +3791,9 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             print("W2_TRIAL_DEFINITION " + trialDefinition.base64EncodedString())
             print("W2_ACTUAL_DEFINITION " + producedDefinition.base64EncodedString())
 
+            let fixtureHint = kind == .codexExec
+                ? "If this routine wake needs no action or reply, call self_noop and end the turn without text."
+                : "If this routine wake needs no action or reply, call self_noop, then give a brief closing reply."
             /// W0-only consumer. No product hint, dispatch admission or terminal decision is wired.
             func hint(_ sample: AgentSessionLinkRunCatalogProjection, owner capturedOwner: AgentRunOwnership) async -> String? {
                 guard let token = await manager.authoritativeRunCatalogRouteToken(runID: runID, windowID: window.windowID, tabID: endpoint.tabID) else { return nil }
@@ -3795,7 +3806,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                       window.agentModeViewModel.agentSessionLinkRunCatalogProjectionByEndpoint[endpoint]?.projectionRevision == sample.projectionRevision,
                       manager.hasLiveProviderInputConnection(token)
                 else { return nil }
-                return "If this routine wake needs no action or reply, call self_noop and end the turn without text."
+                return fixtureHint
             }
             func assertNoQuietRepair() {
                 guard kind == .codexExec else { return }
@@ -3806,7 +3817,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                 XCTAssertEqual(observer.runID, runID)
             }
             let supportedHint = await hint(positive, owner: owner)
-            XCTAssertEqual(supportedHint, "If this routine wake needs no action or reply, call self_noop and end the turn without text.")
+            XCTAssertEqual(supportedHint, fixtureHint)
             let acknowledgement = try await provider.callSelfNoop()
             let callObject = try MCPExportWatchdogIntegrationTests.responseObject(from: acknowledgement)
             let callResult = try XCTUnwrap(callObject["result"] as? [String: Any])
@@ -3858,7 +3869,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             _ = try await provider.listTools()
             let restored = try await w0fProjection(manager, runID)
             let restoredHint = await hint(restored, owner: successor)
-            XCTAssertEqual(restoredHint, "If this routine wake needs no action or reply, call self_noop and end the turn without text.")
+            XCTAssertEqual(restoredHint, fixtureHint)
             let nativeAfter = await provider.heldTurnSnapshot
             XCTAssertEqual(nativeAfter, nativeBefore)
             XCTAssertEqual(codexRecorder.events, codexBefore)

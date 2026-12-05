@@ -321,12 +321,20 @@ struct MCPRunCatalogOfferInputs: Equatable {
     let advertisementRevision: UInt64
     let registryID: UUID
     let registryRevision: UInt64
+    let selfNoopRegistration: MCPDomainToolRegistrationHandle?
     let outboundRevision: UInt64
     let inboundRevision: UInt64
     let policyRevision: UUID?
     let connectionPolicyRevision: UInt64
     let connectionIdentity: ObjectIdentifier?
     let clientIdentifier: String?
+
+    func matchesExceptRegistryAndLinks(_ other: Self) -> Bool {
+        advertisementRevision == other.advertisementRevision && registryID == other.registryID
+            && selfNoopRegistration != nil && selfNoopRegistration == other.selfNoopRegistration
+            && policyRevision == other.policyRevision && connectionPolicyRevision == other.connectionPolicyRevision
+            && connectionIdentity == other.connectionIdentity && clientIdentifier == other.clientIdentifier
+    }
 }
 
 private final class MCPCatalogAdvertisementClock: @unchecked Sendable {
@@ -3765,11 +3773,56 @@ actor ServerNetworkManager: MCPServerConnectionHost {
               let projection = runCatalogObservationByRunID[routeToken.runID]?.projection,
               projection.projectionRevision == projectionRevision,
               projection.routeToken == routeToken,
-              let inputs, projection.offerInputs == inputs,
+              let inputs, let offered = projection.offerInputs,
               inputs.advertisementRevision == Self.catalogAdvertisementRevision,
-              projection.hasUnchangedOffer
+              projection.hasUnchangedOffer, projection.containsReturnedTool(definition)
         else { return false }
-        return projection.containsReturnedTool(definition)
+        guard definition.name == MCPWindowToolName.selfNoop else { return offered == inputs }
+
+        // Persistent clients can keep a direct self_noop offer across unrelated catalog churn.
+        // Reprove only that definition against current admission, without treating the old list as current.
+        guard offered.matchesExceptRegistryAndLinks(inputs),
+              let current = await liveSelfNoopDefinition(route: currentRoute), current.tool == definition,
+              await runCatalogOfferInputs(route: currentRoute) == inputs,
+              isEnabledState, isCurrentCatalogRouteToken(currentRoute),
+              inputs.advertisementRevision == Self.catalogAdvertisementRevision,
+              runCatalogObservationByRunID[routeToken.runID]?.projection == projection
+        else { return false }
+        let now = Date()
+        return projection.hasUnchangedOffer(at: now) && (current.expiresAt.map { now < $0 } ?? true)
+    }
+
+    private func liveSelfNoopDefinition(route: AgentSessionLinkRunCatalogRouteToken) async -> (tool: MCP.Tool, expiresAt: Date?)? {
+        let connectionID = route.connectionID
+        let expiresAt = await AppDomainRuntimeComposition.shared.runtime.agentSessionLinkAuthority.catalogConsentExpiresAt(endpoint: route.observerEndpoint)
+        guard let grants = await liveSessionLinkGrantSnapshot(connectionID: connectionID),
+              grants.routeToken == route, grants.hasActiveOutboundLink,
+              !wantsCompactToolCatalog(connectionID) else { return nil }
+        let policy = effectivePolicyState(for: connectionID)
+        let disabled = await MainActor.run { ToolAvailabilityStore.shared.effectiveDisabledTools }
+        let domainPolicy = MCPToolAdmissionPolicy.clientPolicySnapshot(
+            restricted: policy.restricted, additional: policy.additional.union(grants.additionalGrants),
+            taskLabelKind: policy.taskLabelKind, allowsAgentExternalControlTools: policy.allowsAgentExternalControlTools,
+            hasExactAgentSessionLinkGrant: grants.hasAnyActiveLink,
+            canBecomeOverseer: grants.canListBecomeOverseer, hasActivatedOverseer: grants.hasActivatedOverseer
+        )
+        guard let current = await domainHost.advertisedTool(
+            named: MCPWindowToolName.selfNoop, scope: .window(id: route.observerEndpoint.windowID),
+            request: .init(
+                isGloballyEnabled: isEnabledState,
+                disabledToolNames: disabled,
+                policy: domainPolicy,
+                agentSessionLinkSurface: grants.toolSurface
+            )
+        ) else { return nil }
+        let schema = Self.projectedToolSchema(current.inputSchema, toolName: current.name, purpose: policy.purpose)
+        let tool = MCP.Tool(
+            name: current.name,
+            description: advertisedToolDescription(for: current.name, baseDescription: current.description, purpose: policy.purpose),
+            inputSchema: schema,
+            annotations: CodexMCPToolAnnotationProjection.project(current.annotations.mcpAnnotations, clientIdentifier: clientIdentifier(forConnection: connectionID))
+        )
+        return (tool, expiresAt)
     }
 
     /// Two bounded revision collections establish a coherent sample across the input owners.
@@ -3784,14 +3837,16 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     private func collectRunCatalogOfferInputs(route: AgentSessionLinkRunCatalogRouteToken) async -> MCPRunCatalogOfferInputs? {
         let revision = Self.catalogAdvertisementRevision
         let registry = domainHost.registry
-        let registryRevision = await registry.scopePresence(requiredToolNames: [], scope: .window(id: route.observerEndpoint.windowID)).revision
+        let scope = MCPDomainToolRegistrationScope.window(id: route.observerEndpoint.windowID)
+        let registryRevision = await registry.scopePresence(requiredToolNames: [], scope: scope).revision
+        let selfNoopRegistration = await registry.resolve(toolName: MCPWindowToolName.selfNoop, scope: scope)?.handle
         let authority = AppDomainRuntimeComposition.shared.runtime.agentSessionLinkAuthority
         let outbound = await authority.observerLinkSetRevision(route.observerEndpoint.sessionID)
         let inbound = await authority.targetLinkSetRevision(route.observerEndpoint.sessionID)
         guard revision == Self.catalogAdvertisementRevision, isCurrentCatalogRouteToken(route) else { return nil }
         return MCPRunCatalogOfferInputs(
             advertisementRevision: revision, registryID: registry.registryID, registryRevision: registryRevision,
-            outboundRevision: outbound, inboundRevision: inbound,
+            selfNoopRegistration: selfNoopRegistration, outboundRevision: outbound, inboundRevision: inbound,
             policyRevision: runPolicyStateByRunID[route.runID]?.admissionRevision,
             connectionPolicyRevision: policyGenerationByConnectionID[route.connectionID] ?? 0,
             connectionIdentity: connections[route.connectionID].map { ObjectIdentifier($0) },
@@ -4133,7 +4188,8 @@ actor ServerNetworkManager: MCPServerConnectionHost {
             let hasAnyActiveLink = snapshot?.hasAnyActiveLink
             let hasActiveOutboundLink = snapshot?.hasActiveOutboundLink
             if !forceRelist,
-               observation?.routeToken == routeToken,
+               let routeToken, let observedRoute = observation?.routeToken,
+               observedRoute.hasSameClientIncarnation(as: routeToken),
                observation?.expectedSurface == expectedSurface,
                observation?.returnedSurface == expectedSurface,
                observation?.hasAnyActiveLink == hasAnyActiveLink,
@@ -9173,17 +9229,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
             return cached
         }
 
-        var schemaValue = schema
-
-        if case var .object(dict) = schemaValue,
-           dict["type"]?.stringValue == "object",
-           dict["properties"] == nil
-        {
-            dict["properties"] = Value.object([:])
-            schemaValue = .object(dict)
-        }
-
-        schemaValue = Self.augmentSchemaWithCanonicalBindingParams(schemaValue, toolName: name, purpose: purpose)
+        let schemaValue = Self.projectedToolSchema(schema, toolName: name, purpose: purpose)
 
         // Prevent unbounded cache growth (safety net for buggy/malicious clients)
         if toolSchemaCache.count >= maxToolSchemaCacheEntries {
@@ -9193,6 +9239,15 @@ actor ServerNetworkManager: MCPServerConnectionHost {
 
         toolSchemaCache[cacheKey] = schemaValue
         return schemaValue
+    }
+
+    private static func projectedToolSchema(_ schema: Value, toolName: String, purpose: MCPRunPurpose) -> Value {
+        var schemaValue = schema
+        if case var .object(dict) = schemaValue, dict["type"]?.stringValue == "object", dict["properties"] == nil {
+            dict["properties"] = .object([:])
+            schemaValue = .object(dict)
+        }
+        return augmentSchemaWithCanonicalBindingParams(schemaValue, toolName: toolName, purpose: purpose)
     }
 
     private func invalidateToolSchemaCache() {

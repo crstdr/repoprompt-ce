@@ -931,12 +931,14 @@ final class ACPIntegratedAgentModeRunner {
             let oracle = carry.exactNote ? nil : session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
             defer { session.oracleBackgroundAwareness.release(oracle) }
             let outbound = released?.message(agentMessage) ?? agentMessage
+            let acknowledge = reserveWakeMarkerAcknowledgment(session: session, monitoring: monitoring, claim: released?.claim)
             try await controller.prompt(
                 oracle?.decorating(outbound) ?? outbound, request: runRequest,
-                writeReceipt: writeReceipt, steeringActivePrompt: steersWithoutCancel
+                writeReceipt: writeReceipt, steeringActivePrompt: steersWithoutCancel,
+                acknowledgeBeforeTerminal: acknowledge
             )
             session.oracleBackgroundAwareness.accept(oracle)
-            acceptPromptInput(session: session, monitoring: monitoring, claim: released?.claim, carry: carry)
+            acceptPromptInput(session: session, monitoring: acknowledge == nil ? monitoring : nil, claim: released?.claim, carry: carry)
             log("active steering session/prompt completed attempt=\(runAttemptID)", runID: runID)
             let identity = await controller.currentProviderSessionIdentity()
             applyProviderSessionIdentity(identity, session: session)
@@ -1623,12 +1625,16 @@ final class ACPIntegratedAgentModeRunner {
                 ? AgentProviderHandover.antigravityMaximumPromptBytes : nil
             phase = .providerDispatch
             providerLaunchInput?.dispatchObservation?.beginAttempt()
-            try await controller.prompt(oracle?.decorating(outbound) ?? outbound, request: runRequest, maximumTextBytes: maximumTextBytes)
+            let acknowledge = reserveWakeMarkerAcknowledgment(session: session, monitoring: monitoring, claim: released?.claim)
+            try await controller.prompt(
+                oracle?.decorating(outbound) ?? outbound, request: runRequest, maximumTextBytes: maximumTextBytes,
+                acknowledgeBeforeTerminal: acknowledge
+            )
             providerLaunchInput?.dispatchObservation?.confirmDispatch()
             session.oracleBackgroundAwareness.accept(oracle)
             // A non-throwing `controller.prompt` return is ACP's acceptance signal.
             session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
-            acceptPromptInput(session: session, monitoring: monitoring, claim: released?.claim, carry: carry)
+            acceptPromptInput(session: session, monitoring: acknowledge == nil ? monitoring : nil, claim: released?.claim, carry: carry)
             let identity = await controller.currentProviderSessionIdentity()
             applyProviderSessionIdentity(identity, session: session)
             log("controller.prompt returned; awaiting event consumer", runID: runID)
@@ -2046,6 +2052,28 @@ final class ACPIntegratedAgentModeRunner {
             return false
         }
         return true
+    }
+
+    private func reserveWakeMarkerAcknowledgment(
+        session: AgentTabSession,
+        monitoring: AgentModeRunService.AgentSessionLinkDecoratedAgentMessage?,
+        claim: AgentSessionLinkOutboundPromptClaim?
+    ) -> (@MainActor @Sendable () -> Void)? {
+        guard var context = monitoring?.dispatchContext, !context.isPeriodic,
+              let claim, claim.passive != nil, let wakeID = claim.dispatchID.autoWakeID,
+              let owner = session.activeRunOwnership,
+              var wake = session.oversight.pendingAutoWake, wake.wakeID == wakeID,
+              !session.liveItemIDs.contains(wakeID) else { return nil }
+        if wake.acpMarkerPlacement?.owner != owner {
+            // Reserve only ordering. Refused overlapping prompts must not end the current text segment.
+            wake.acpMarkerPlacement = (owner, session.reserveHostMarkerSequence())
+            session.oversight.pendingAutoWake = wake
+        }
+        context.markerSequenceIndex = wake.acpMarkerPlacement?.sequence
+        let placement = context
+        return { [hooks] in
+            hooks.providerInput.acceptAgentSessionLinkPrompt(session, placement, claim)
+        }
     }
 
     private func acceptPromptInput(

@@ -4690,9 +4690,11 @@ extension AgentSessionLinkPromptClaimStoreTests {
             let routine = try XCTUnwrap(store.claim(dispatchID: dispatch, epoch: epoch, inventory: live, passiveNotices: batch, routineQuietCheckIn: true, render: render))
             let supports = provider == .codexExec || provider == .claudeCode || provider == .antigravity
             XCTAssertEqual(routine.routineQuietCheckIn, supports)
-            XCTAssertEqual(routine.fragment.contains("If this routine wake needs no action or reply, call self_noop and end the turn without text."), supports && provider != .antigravity)
-            XCTAssertEqual(routine.fragment.contains("If this routine wake needs no action or reply, call self_noop, then give a brief closing reply."), provider == .antigravity)
-            if !supports { XCTAssertEqual(routine.fragment, ordinary.fragment) }
+            XCTAssertEqual(routine.fragment.contains("If this routine wake needs no action or reply, call self_noop and end the turn without text."), provider == .codexExec)
+            XCTAssertEqual(routine.fragment.contains("If this routine wake needs no action or reply, call self_noop, then give a brief closing reply."), provider == .antigravity || provider == .claudeCode)
+            if !supports {
+                XCTAssertEqual(routine.fragment, ordinary.fragment)
+            }
             XCTAssertEqual(renderedBits, supports ? [false, true] : [false])
             XCTAssertEqual(Set([ordinary, routine]).count, supports ? 2 : 1)
             let retry = store.claim(dispatchID: dispatch, epoch: epoch, inventory: live, passiveNotices: batch, routineQuietCheckIn: true, render: render)
@@ -4740,7 +4742,7 @@ extension AgentSessionLinkPromptClaimStoreTests {
     func testQuietCopyWholeEnvelopesAcrossProvidersBasesGuidanceAndBudgetFreezeRenderedReceipts() throws {
         let modes = ["routine", "overflow", "attention", "manual", "periodic", "natural", "task", "piggyback", "waiting"]
         for provider in AgentSessionLinkPromptProviderContext.allCases {
-            let literal = provider == .antigravity
+            let literal = provider == .antigravity || provider == .claudeCode
                 ? "If this routine wake needs no action or reply, call self_noop, then give a brief closing reply."
                 : "If this routine wake needs no action or reply, call self_noop and end the turn without text."
             for reminder in [false, true] {

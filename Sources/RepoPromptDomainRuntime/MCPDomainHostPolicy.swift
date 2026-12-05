@@ -1,6 +1,6 @@
 import Foundation
 
-package struct MCPDomainClientPolicySnapshot: Equatable, Sendable {
+package struct MCPDomainClientPolicySnapshot: Equatable {
     package let restrictedToolNames: Set<String>
     package let additionalToolNames: Set<String>
     package let role: MCPClientTaskRole
@@ -33,7 +33,7 @@ package struct MCPDomainClientPolicySnapshot: Equatable, Sendable {
     }
 }
 
-package struct MCPDomainCatalogAdvertisementRequest: Sendable {
+package struct MCPDomainCatalogAdvertisementRequest {
     package let isGloballyEnabled: Bool
     package let disabledToolNames: Set<String>
     package let policy: MCPDomainClientPolicySnapshot
@@ -52,14 +52,14 @@ package struct MCPDomainCatalogAdvertisementRequest: Sendable {
     }
 }
 
-package enum MCPDomainCatalogHiddenReason: String, Equatable, Sendable {
+package enum MCPDomainCatalogHiddenReason: String, Equatable {
     case disabled
     case restricted
     case missingAdditionalToolGrant = "missing_additional_tool_grant"
     case roleAdvertisementPolicy = "role_advertisement_policy"
 }
 
-package struct MCPDomainCatalogAdvertisementResult: Sendable {
+package struct MCPDomainCatalogAdvertisementResult {
     package let definitions: [MCPDomainToolDefinition]
     package let hiddenReasonsByToolName: [String: MCPDomainCatalogHiddenReason]
 
@@ -72,7 +72,7 @@ package struct MCPDomainCatalogAdvertisementResult: Sendable {
     }
 }
 
-package enum MCPDomainCallPolicyDenial: Error, Equatable, Sendable {
+package enum MCPDomainCallPolicyDenial: Error, Equatable {
     case missingAdditionalGrant(toolName: String)
     case restricted(toolName: String)
     case roleUnavailable(toolName: String)
@@ -80,7 +80,7 @@ package enum MCPDomainCallPolicyDenial: Error, Equatable, Sendable {
     case missingAdmissionClassification(toolName: String)
 }
 
-package struct MCPDomainPreAdmissionDecision: Equatable, Sendable {
+package struct MCPDomainPreAdmissionDecision: Equatable {
     package let admissionClass: MCPToolAdmissionClass
 
     package init(admissionClass: MCPToolAdmissionClass) {
@@ -107,14 +107,14 @@ package extension MCPDomainHost {
     }
 
     /// Capabilities whose role advertisement policy is also enforced at `tools/call` admission.
-    package static let executionRoleGatedCapabilities: Set<MCPToolCapability> = [
+    static let executionRoleGatedCapabilities: Set<MCPToolCapability> = [
         .agentExploreControl,
         .agentExternalControl,
         .agentSessionLinkControl,
-        .agentSessionAdmin,
+        .agentSessionAdmin
     ]
 
-    package func advertisedCatalog(
+    func advertisedCatalog(
         _ request: MCPDomainCatalogAdvertisementRequest
     ) async -> MCPDomainCatalogAdvertisementResult {
         guard request.isGloballyEnabled else {
@@ -131,39 +131,8 @@ package extension MCPDomainHost {
 
         for definition in catalog.definitions {
             let toolName = definition.name
-            if toolName == MCPWindowToolName.becomeOverseer, !request.policy.canBecomeOverseer {
-                hidden[toolName] = .missingAdditionalToolGrant
-                continue
-            }
-            if request.disabledToolNames.contains(toolName)
-                || (toolName == MCPWindowToolName.becomeOverseer && request.disabledToolNames.contains(MCPWindowToolName.agentSessionLink))
-            {
-                hidden[toolName] = .disabled
-                continue
-            }
-            let reachabilityOverride = Self.oversightReachabilityOverridesProfilePolicy(
-                toolName: toolName,
-                policy: request.policy
-            )
-            if request.policy.restrictedToolNames.contains(toolName), !reachabilityOverride {
-                hidden[toolName] = .restricted
-                continue
-            }
-            if MCPClientToolPolicyCatalog.policyGatedToolNames.contains(toolName),
-               !request.policy.additionalToolNames.contains(toolName),
-               !reachabilityOverride
-            {
-                hidden[toolName] = .missingAdditionalToolGrant
-                continue
-            }
-            if !reachabilityOverride,
-               !MCPClientToolPolicyCatalog.shouldAdvertise(
-                   toolName: toolName,
-                   role: request.policy.role,
-                   allowsAgentExternalControlTools: request.policy.allowsAgentExternalControlTools
-               )
-            {
-                hidden[toolName] = .roleAdvertisementPolicy
+            if let reason = Self.catalogHiddenReason(toolName, request: request) {
+                hidden[toolName] = reason
                 continue
             }
             let surface: AgentSessionLinkToolSurface = request.policy.hasActivatedOverseer ? .full : request.agentSessionLinkSurface
@@ -174,6 +143,48 @@ package extension MCPDomainHost {
             definitions: visible,
             hiddenReasonsByToolName: hidden
         )
+    }
+
+    func advertisedTool(
+        named toolName: String, scope: MCPDomainToolRegistrationScope, request: MCPDomainCatalogAdvertisementRequest
+    ) async -> MCPDomainToolDefinition? {
+        guard request.isGloballyEnabled,
+              Self.catalogHiddenReason(toolName, request: request) == nil,
+              let resolved = await registry.resolve(toolName: toolName, scope: scope)
+        else { return nil }
+        let surface: AgentSessionLinkToolSurface = request.policy.hasActivatedOverseer ? .full : request.agentSessionLinkSurface
+        return surface.project(resolved.binding.definition)
+    }
+
+    private static func catalogHiddenReason(
+        _ toolName: String, request: MCPDomainCatalogAdvertisementRequest
+    ) -> MCPDomainCatalogHiddenReason? {
+        if toolName == MCPWindowToolName.becomeOverseer, !request.policy.canBecomeOverseer {
+            return .missingAdditionalToolGrant
+        }
+        if request.disabledToolNames.contains(toolName)
+            || (toolName == MCPWindowToolName.becomeOverseer && request.disabledToolNames.contains(MCPWindowToolName.agentSessionLink))
+        {
+            return .disabled
+        }
+        if oversightReachabilityOverridesProfilePolicy(toolName: toolName, policy: request.policy) {
+            return nil
+        }
+        if request.policy.restrictedToolNames.contains(toolName) {
+            return .restricted
+        }
+        if MCPClientToolPolicyCatalog.policyGatedToolNames.contains(toolName),
+           !request.policy.additionalToolNames.contains(toolName)
+        {
+            return .missingAdditionalToolGrant
+        }
+        if !MCPClientToolPolicyCatalog.shouldAdvertise(
+            toolName: toolName, role: request.policy.role,
+            allowsAgentExternalControlTools: request.policy.allowsAgentExternalControlTools
+        ) {
+            return .roleAdvertisementPolicy
+        }
+        return nil
     }
 
     private static func requireBootstrapAdmission(toolName: String, policy: MCPDomainClientPolicySnapshot) throws {
@@ -195,7 +206,7 @@ package extension MCPDomainHost {
         }
     }
 
-    package func evaluatePreAdmissionCallPolicy(
+    func evaluatePreAdmissionCallPolicy(
         toolName: String,
         policy: MCPDomainClientPolicySnapshot
     ) throws -> MCPDomainPreAdmissionDecision {
