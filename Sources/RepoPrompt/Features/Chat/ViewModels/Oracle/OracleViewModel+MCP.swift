@@ -1475,8 +1475,8 @@ extension OracleViewModel {
     ) async throws -> ChatSendReply {
         // Check cancellation at entry
         try Task.checkCancellation()
-        beginHeadlessOperation(for: tabID)
-        defer { endHeadlessOperation(for: tabID) }
+        beginTabChatWork(for: tabID)
+        defer { endTabChatWork(for: tabID) }
 
         let activationLease: WorkspaceActivityCoordinator.ActivationLease?
         if let workspaceID {

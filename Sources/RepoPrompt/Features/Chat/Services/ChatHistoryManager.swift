@@ -111,18 +111,25 @@ actor ChatDataService {
 
     private static let fileMutationStates = OSAllocatedUnfairLock(initialState: [String: FileMutationState]())
 
-    private nonisolated static func beginFileMutation(folders: [URL]) {
+    private nonisolated static func mutationKey(_ folder: URL) -> String {
+        folder.deletingLastPathComponent().resolvingSymlinksInPath()
+            .appendingPathComponent(folder.lastPathComponent).standardizedFileURL.path
+    }
+
+    private nonisolated static func beginFileMutation(folders: [URL]) -> Set<String> {
+        let keys = Set(folders.map(mutationKey))
         fileMutationStates.withLock { states in
-            for path in Set(folders.map(\.standardizedFileURL.path)) {
+            for path in keys {
                 states[path, default: FileMutationState()].revision &+= 1
                 states[path, default: FileMutationState()].pending += 1
             }
         }
+        return keys
     }
 
-    private nonisolated static func endFileMutation(folders: [URL]) {
+    private nonisolated static func endFileMutation(_ keys: Set<String>) {
         fileMutationStates.withLock { states in
-            for path in Set(folders.map(\.standardizedFileURL.path)) {
+            for path in keys {
                 states[path, default: FileMutationState()].revision &+= 1
                 states[path, default: FileMutationState()].pending -= 1
             }
@@ -130,8 +137,9 @@ actor ChatDataService {
     }
 
     private nonisolated static func settledFileRevision(folder: URL) -> UInt64? {
-        fileMutationStates.withLock { states in
-            let state = states[folder.standardizedFileURL.path] ?? FileMutationState()
+        let key = mutationKey(folder)
+        return fileMutationStates.withLock { states in
+            let state = states[key] ?? FileMutationState()
             return state.pending == 0 ? state.revision : nil
         }
     }
@@ -160,19 +168,16 @@ actor ChatDataService {
     }
 
     private nonisolated static func removeItem(at url: URL) async throws {
-        let folders = [url.deletingLastPathComponent()]
-        beginFileMutation(folders: folders)
-        defer { endFileMutation(folders: folders) }
+        let keys = beginFileMutation(folders: [url.deletingLastPathComponent()])
         try await withCheckedThrowingContinuation {
             (continuation: CheckedContinuation<Void, Error>) in
             fileSaveQueue.async {
-                do {
+                let outcome = Result {
                     try AppProfileLocations.current.validateMetadataFile(url)
                     try FileManager.default.removeItem(at: url)
-                    continuation.resume(returning: ())
-                } catch {
-                    continuation.resume(throwing: error)
                 }
+                endFileMutation(keys)
+                continuation.resume(with: outcome)
             }
         }
     }
@@ -289,17 +294,12 @@ actor ChatDataService {
     nonisolated static func commitWorkspaceSessionRehome(
         _ batch: WorkspaceSessionSidecarPreparedBatch
     ) async throws {
-        let folders = [batch.sourceFolder, batch.destinationFolder]
-        beginFileMutation(folders: folders)
-        defer { endFileMutation(folders: folders) }
-        try await withCheckedThrowingContinuation { continuation in
+        let keys = beginFileMutation(folders: [batch.sourceFolder, batch.destinationFolder])
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             fileSaveQueue.async {
-                do {
-                    try WorkspaceSessionSidecarMigration.commitPreparedBatch(batch)
-                    continuation.resume(returning: ())
-                } catch {
-                    continuation.resume(throwing: error)
-                }
+                let outcome = Result { try WorkspaceSessionSidecarMigration.commitPreparedBatch(batch) }
+                endFileMutation(keys)
+                continuation.resume(with: outcome)
             }
         }
     }
@@ -359,20 +359,19 @@ actor ChatDataService {
         let sessionCopy = sessionToSave // constant copy to capture in the closure
 
         // Commit on the same queue as Chat history rehomes.
-        Self.beginFileMutation(folders: [chatsFolder])
-        defer { Self.endFileMutation(folders: [chatsFolder]) }
+        let keys = Self.beginFileMutation(folders: [chatsFolder])
         return try await withCheckedThrowingContinuation { continuation in
             Self.fileSaveQueue.async {
-                do {
-                    let freshEncoder = JSONEncoder() // Use a fresh encoder
+                let outcome = Result {
+                    let freshEncoder = JSONEncoder()
                     let data = try freshEncoder.encode(sessionCopy)
                     try WorkspaceManagerViewModel.writeSessionSidecar(
                         data, to: fileURL, registeredDocument: registeredDocument, createFolder: true
                     )
-                    continuation.resume(returning: fileURL)
-                } catch {
-                    continuation.resume(throwing: error)
+                    return fileURL
                 }
+                Self.endFileMutation(keys)
+                continuation.resume(with: outcome)
             }
         }
     }
@@ -638,8 +637,10 @@ actor ChatDataService {
         return isSavedChatAbsenceProofCurrent(proof, workspace: workspace) ? proof : nil
     }
 
-    /// Constant-time commit fence: submitted or completed app writes invalidate the proof;
-    /// directory identity/mtime catches out-of-band atomic file creation or replacement.
+    /// Constant-time storage freshness fence. Submitted/completed writes invalidate the proof;
+    /// directory identity/mtime catches out-of-band atomic creation or replacement. This is
+    /// not a filesystem lock: the MainActor tab-work admission at the sole app save ingress
+    /// (OracleViewModel.autosaveSession) excludes target writes through carrier publication.
     nonisolated static func confirmsNoSavedChat(_ proof: SavedChatAbsenceProof, for carrier: ComposeTabState, workspace: WorkspaceModel) -> Bool {
         !proof.tabIDs.contains(carrier.id) && carrier.activeChatSessionID.map(proof.chatIDs.contains) != true
             && isSavedChatAbsenceProofCurrent(proof, workspace: workspace)

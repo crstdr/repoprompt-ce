@@ -1086,10 +1086,10 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         let inFlightRefusal = await fixture.vm.removeUnavailableTab(target)
         XCTAssertEqual(inFlightRefusal, .refused)
         oracle.unpinSession(chatID)
-        oracle.beginHeadlessOperation(for: tabID)
+        oracle.beginTabChatWork(for: tabID)
         let headlessRefusal = await fixture.vm.removeUnavailableTab(target)
         XCTAssertEqual(headlessRefusal, .refused)
-        oracle.endHeadlessOperation(for: tabID)
+        oracle.endTabChatWork(for: tabID)
 
         let saved = ChatSession(id: chatID, workspaceID: workspace.id, composeTabID: tabID)
         let file = try await ChatDataService().saveChatSession(saved, for: workspace)
@@ -1114,6 +1114,35 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: unrelatedFile), unrelatedBytes)
     }
 
+    func testUnavailableRemovalRefusesAutosaveBeforeFileSubmission() async throws {
+        let root = try makeRoot()
+        let tabID = UUID()
+        let workspace = makeWorkspace(root: root, tabID: tabID, sessionID: UUID())
+        let fixture = try await makeUnavailableTabFixture(root: root, workspace: workspace)
+        let oracle = try XCTUnwrap(fixture.oracle)
+        let started = await oracle.startNewChatSession(tabID: tabID)
+        let chatID = try XCTUnwrap(started)
+        let session = try XCTUnwrap(oracle.sessions.first(where: { $0.id == chatID }))
+        let missing = await fixture.vm.ensureSessionReady(tabID: tabID)
+        let target = try XCTUnwrap(fixture.vm.captureUnavailableTabRemoval(for: missing))
+        let gate = TestReleaseFence(name: "autosave before Chat file submission")
+        oracle.scheduleTrackedAutosave(for: session) {
+            await gate.enterAndWait()
+            _ = try? await oracle.autosaveSession(session)
+        }
+        defer { gate.release() }
+        XCTAssertNil(fixture.vm.captureUnavailableTabRemoval(for: missing), "Registration must precede the task's first turn")
+        guard await gate.waitUntilEntered() else { return XCTFail("Autosave did not enter the gate") }
+        let result = await fixture.vm.removeUnavailableTab(target)
+        XCTAssertEqual(result, .refused)
+        gate.release()
+        await oracle.drainTrackedAutosaves(for: workspace.id)
+        let file = root.appendingPathComponent("Chats/ChatSession-\(chatID.uuidString).json")
+        let saved = try JSONDecoder().decode(ChatSession.self, from: Data(contentsOf: file))
+        XCTAssertEqual(saved.composeTabID, tabID)
+        XCTAssertTrue(fixture.prompt.currentComposeTabs.contains(where: { $0.id == tabID }))
+    }
+
     func testInactiveMissingTabRefusesCurrentChatDraft() async throws {
         let root = try makeRoot()
         var workspace = makeWorkspace(root: root)
@@ -1134,15 +1163,17 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         XCTAssertTrue(fixture.prompt.currentComposeTabs.contains(where: { $0.id == ghost.id }))
     }
 
-    func testMissingTabWithChatBindingRequiresOracleOwner() async throws {
-        let root = try makeRoot()
-        let tabID = UUID()
-        var workspace = makeWorkspace(root: root, tabID: tabID, sessionID: UUID())
-        workspace.composeTabs[0].activeChatSessionID = UUID()
-        let fixture = try await makeUnavailableTabFixture(root: root, workspace: workspace)
-        let missing = await fixture.vm.ensureSessionReady(tabID: tabID)
-        XCTAssertNil(fixture.vm.captureUnavailableTabRemoval(for: missing))
-        XCTAssertTrue(fixture.prompt.currentComposeTabs.contains(where: { $0.id == tabID }))
+    func testMissingTabRequiresOracleOwnerEvenWithoutChatBinding() async throws {
+        for chatID in [nil, UUID()] {
+            let root = try makeRoot()
+            let tabID = UUID()
+            var workspace = makeWorkspace(root: root, tabID: tabID, sessionID: UUID())
+            workspace.composeTabs[0].activeChatSessionID = chatID
+            let fixture = try await makeUnavailableTabFixture(root: root, workspace: workspace, withOracle: false)
+            let missing = await fixture.vm.ensureSessionReady(tabID: tabID)
+            XCTAssertNil(fixture.vm.captureUnavailableTabRemoval(for: missing))
+            XCTAssertTrue(fixture.prompt.currentComposeTabs.contains(where: { $0.id == tabID }))
+        }
     }
 
     func testSavedChatAbsenceProofInvalidatedByLaterWrite() async throws {
@@ -1249,6 +1280,20 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         )
         XCTAssertTrue(fixture.prompt.currentComposeTabs.contains(where: { $0.id == ghost.id }))
         XCTAssertNotNil(other.workspaceManager.composeTab(with: ghost.id))
+
+        let unrelated = try makeWorkspace(root: makeRoot())
+        other.workspaceManager.workspaces.append(unrelated)
+        other.workspaceManager.activeWorkspace = unrelated
+        other.promptManager.loadComposeTabsFromWorkspace(unrelated)
+        XCTAssertEqual(other.workspaceManager.activeWorkspaceID, unrelated.id)
+        XCTAssertNotNil(fixture.vm.captureUnavailableTabRemoval(for: missing))
+        let gate = TestReleaseFence(name: "inactive window autosave")
+        let pending = ChatSession(workspaceID: workspace.id, composeTabID: ghost.id)
+        other.oracleViewModel.scheduleTrackedAutosave(for: pending) { await gate.enterAndWait() }
+        defer { gate.release() }
+        XCTAssertNil(fixture.vm.captureUnavailableTabRemoval(for: missing))
+        gate.release()
+        await other.oracleViewModel.drainTrackedAutosaves(for: workspace.id)
     }
 
     func testSidebarBulkDeleteForegroundGhostSkipsSelectedHealthySuccessor() async throws {
@@ -1600,7 +1645,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         XCTAssertTrue(missing.qualifiedRestorationReadiness.isAuthoritative)
     }
 
-    private func makeUnavailableTabFixture(root: URL, workspace: WorkspaceModel, withOracle: Bool = false, windowID: Int = 1) async throws -> Fixture {
+    private func makeUnavailableTabFixture(root: URL, workspace: WorkspaceModel, withOracle: Bool = true, windowID: Int = 1) async throws -> Fixture {
         let fixture = try await makeFixture(root: root, workspace: workspace, withOracle: withOracle, windowID: windowID)
         // The lightweight fixture has no window to adopt the sidebar index owner. The real
         // loader still owns and settles the saved attempt under the installed workspace owner.

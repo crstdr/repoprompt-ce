@@ -19548,7 +19548,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
               !promptManager.dirtyTabIDs.contains(tabID),
               currentTabID != tabID || promptManager.promptText.isEmpty,
               carrier.promptText.isEmpty,
-              oracleViewModel?.confirmsNoResidentChat(for: carrier, workspaceID: workspace.id) ?? (carrier.activeChatSessionID == nil),
+              let oracleViewModel,
+              oracleViewModel.confirmsNoResidentChat(for: carrier, workspaceID: workspace.id),
               let record = transcriptPresentationRecordsByTabID[tabID], record.origin == .saved,
               case let .settled(attempt, .missingPayload) = record.phase,
               attempt.scope == transcriptPresentationScope(for: session),
@@ -19558,7 +19559,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
         let hasOtherWindow = WindowStatesManager.shared.allWindows.contains { window in
             guard window.windowID != windowID else { return false }
-            if window.oracleViewModel.hasHeadlessWork(for: tabID) { return true }
+            if !window.oracleViewModel.confirmsNoResidentChat(for: carrier, workspaceID: workspace.id) { return true }
             guard let other = window.workspaceManager.activeWorkspace,
                   AgentSavedSessionTargetLoader.sameStorage(other, workspace)
             else { return false }
