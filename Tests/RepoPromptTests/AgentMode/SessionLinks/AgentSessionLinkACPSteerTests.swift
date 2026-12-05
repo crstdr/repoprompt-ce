@@ -1297,6 +1297,23 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         XCTAssertNotNil(fixture.viewModel.interruptedACPProviderText(for: fixture.session, before: afterLocal))
     }
 
+    func testExternalInterruptedReplayUsesExactProviderTextOrDropsInBothRoutes() async throws {
+        let fixture = try await makeFixture()
+        let metadata = AgentExternalInputMetadata(origin: .externalClient, context: "<reference>")
+        let exact = AgentModeViewModel.externalClientMessageFrame("raw input", context: metadata.context)
+        for prepared in [nil, exact] as [String?] {
+            fixture.session.appendItem(.user(
+                "raw input",
+                sequenceIndex: fixture.session.nextSequenceIndex,
+                externalInputMetadata: metadata,
+                dispatchedProviderText: prepared
+            ))
+            let next = AgentChatItem.user("next", sequenceIndex: fixture.session.nextSequenceIndex)
+            XCTAssertEqual(fixture.viewModel.interruptedACPProviderText(for: fixture.session, before: next), prepared)
+            XCTAssertEqual(AgentSessionLinkExecutionRuntime.interruptedACPProviderText(for: fixture.session, before: next), prepared)
+        }
+    }
+
     func testExistingRoutesAndUnavailableStateStayUnchanged() async throws {
         let fixture = try await makeFixture()
         XCTAssertEqual(fixture.viewModel.agentSessionLinkManagedSteerRoute(for: fixture.session), .acpQueued)

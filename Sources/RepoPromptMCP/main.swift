@@ -19,6 +19,10 @@ signal(SIGPIPE, SIG_IGN)
 /// Parse CLI mode
 let mode = parseCLIMode()
 
+if case let .externalClientSend(validArguments) = mode {
+    await exit(AgentsMapDirectSendCLI.run(validArguments: validArguments, externalClient: true))
+}
+
 if case let .agentsMapSend(validArguments) = mode {
     await exit(AgentsMapDirectSendCLI.run(validArguments: validArguments))
 }
@@ -130,7 +134,7 @@ case let .interactive(options):
     service = InteractiveMCPService(options: options, logger: log)
 case let .exec(options):
     service = ExecMCPService(options: options, logger: log)
-case .policyAdministration, .agentsMapSend:
+case .policyAdministration, .agentsMapSend, .externalClientSend:
     fatalError("Dedicated commands exit before service composition")
 }
 

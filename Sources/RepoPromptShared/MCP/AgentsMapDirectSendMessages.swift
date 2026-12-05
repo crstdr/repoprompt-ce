@@ -162,6 +162,115 @@ public enum AgentsMapDirectSend {
     }
 }
 
+/// Additive wire channel; the Agents Map v1 request decoder remains unchanged.
+public enum ExternalClientSend {
+    public static let method = "repoprompt/external-client/send"
+    public static let clientName = "RepoPrompt External Client CLI"
+    public static let maximumLabelBytes = 128
+    public static let maximumContextBytes = 2 * 1024
+    public typealias Response = AgentsMapDirectSend.Response
+
+    public static func isValidLabel(_ label: String) -> Bool {
+        label.utf8.count <= maximumLabelBytes
+            && !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !label.unicodeScalars.contains { scalar in
+                let value = scalar.value
+                return value <= 0x1F || (0x7F ... 0x9F).contains(value)
+                    || CharacterSet.newlines.contains(scalar)
+                    || value == 0x061C || value == 0x200E || value == 0x200F
+                    || (0x202A ... 0x202E).contains(value) || (0x2066 ... 0x2069).contains(value)
+            }
+    }
+
+    public static func isValidContext(_ context: String) -> Bool {
+        context.utf8.count <= maximumContextBytes
+            && !context.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && context.unicodeScalars.allSatisfy { scalar in
+                let value = scalar.value
+                return value == 9 || value == 10 || value == 13 || (0x20 ... 0xD7FF).contains(value)
+                    || (0xE000 ... 0xFFFD).contains(value) || (0x10000 ... 0x10FFFF).contains(value)
+            }
+    }
+
+    public enum Request: Codable, Hashable, Sendable {
+        case resolve(AgentsMapDirectSend.Lookup)
+        case submit(id: UUID, target: AgentsMapDirectSend.Target, message: String, clientLabel: String?, context: String?)
+        case receipt(id: UUID, appEpoch: UUID)
+
+        private enum Key: String, CodingKey, CaseIterable {
+            case version, op, target, message, context
+            case requestID = "request_id"
+            case appEpoch = "app_epoch"
+            case clientLabel = "client_label"
+        }
+
+        public static func decodeDocument(_ data: Data) throws -> Self {
+            guard data.count <= AgentsMapDirectSend.maximumRequestBytes, String(data: data, encoding: .utf8) != nil else {
+                throw AgentsMapDirectSend.ValidationError.invalidRequest
+            }
+            return try JSONDecoder().decode(Self.self, from: data)
+        }
+
+        public init(from decoder: any Decoder) throws {
+            let box = try decoder.strictContainer(Key.self)
+            guard try box.decode(Int.self, forKey: .version) == 1 else {
+                throw AgentsMapDirectSend.ValidationError.unsupportedVersion
+            }
+            let keys = Set(box.allKeys)
+            switch try box.decode(String.self, forKey: .op) {
+            case "resolve" where keys == [.version, .op, .target]:
+                self = try .resolve(box.decode(AgentsMapDirectSend.Lookup.self, forKey: .target))
+            case "receipt" where keys == [.version, .op, .requestID, .appEpoch]:
+                self = try .receipt(id: box.decode(UUID.self, forKey: .requestID), appEpoch: box.decode(UUID.self, forKey: .appEpoch))
+            case "submit" where keys.subtracting([.clientLabel, .context]) == [.version, .op, .requestID, .target, .message]:
+                let message = try box.decode(String.self, forKey: .message)
+                let label = try box.contains(.clientLabel) ? box.decode(String.self, forKey: .clientLabel) : nil
+                let context = try box.contains(.context) ? box.decode(String.self, forKey: .context) : nil
+                guard message.utf8.count <= AgentsMapDirectSend.maximumTextBytes,
+                      !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      label.map(ExternalClientSend.isValidLabel) != false,
+                      context.map(ExternalClientSend.isValidContext) != false
+                else {
+                    throw AgentsMapDirectSend.ValidationError.invalidRequest
+                }
+                self = try .submit(id: box.decode(UUID.self, forKey: .requestID), target: box.decode(AgentsMapDirectSend.Target.self, forKey: .target), message: message, clientLabel: label, context: context)
+            default:
+                throw AgentsMapDirectSend.ValidationError.invalidRequest
+            }
+        }
+
+        public func encode(to encoder: any Encoder) throws {
+            var box = encoder.container(keyedBy: Key.self)
+            try box.encode(1, forKey: .version)
+            switch self {
+            case let .resolve(lookup):
+                try box.encode("resolve", forKey: .op)
+                try box.encode(lookup, forKey: .target)
+            case let .receipt(id, epoch):
+                try box.encode("receipt", forKey: .op)
+                try box.encode(id, forKey: .requestID)
+                try box.encode(epoch, forKey: .appEpoch)
+            case let .submit(id, target, message, label, context):
+                try box.encode("submit", forKey: .op)
+                try box.encode(id, forKey: .requestID)
+                try box.encode(target, forKey: .target)
+                try box.encode(message, forKey: .message)
+                try box.encodeIfPresent(label, forKey: .clientLabel)
+                try box.encodeIfPresent(context, forKey: .context)
+            }
+        }
+
+        /// Shared response identity; never used to decode generic submissions.
+        public var legacyIdentity: AgentsMapDirectSend.Request {
+            switch self {
+            case let .resolve(lookup): .resolve(lookup)
+            case let .receipt(id, epoch): .receipt(id: id, appEpoch: epoch)
+            case let .submit(id, target, message, _, _): .submit(id: id, target: target, text: message)
+            }
+        }
+    }
+}
+
 private struct AgentsMapWireKey: CodingKey {
     let stringValue: String
     var intValue: Int? {

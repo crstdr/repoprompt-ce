@@ -211,6 +211,12 @@ extension AgentModeViewModel {
         """
     }
 
+    static func externalClientMessageFrame(_ text: String, context: String?) -> String {
+        let body = AgentSessionLinkMessageEnvelope.escaped(AgentSessionLinkMessageEnvelope.sanitizedBody(text))
+        let contextFrame = context.map { "<context>\n\(AgentSessionLinkMessageEnvelope.escaped(AgentSessionLinkMessageEnvelope.sanitizedBody($0)))\n</context>\n" } ?? ""
+        return "<client_message source=\"local_client\" verified=\"false\">\n\(contextFrame)<message>\n\(body)\n</message>\n</client_message>"
+    }
+
     func agentsMapResidentWriter(_ target: MCPResidentTarget) -> AgentSessionRuntimeStore.Command? {
         guard let command = linkExecutionRuntime.admit(endpoint: target.endpoint),
               command.writer.session === target.session, command.isCurrent else { return nil }
@@ -281,7 +287,8 @@ extension AgentModeViewModel {
     ) async throws -> MCPInstructionDispatch {
         try Task.checkCancellation()
         let result = await submitResidentTask(
-            target, frame: Self.mcpResidentTaskFrame(text), workflow: workflow,
+            target, displayText: text, frame: Self.mcpResidentTaskFrame(text), workflow: workflow,
+            externalInputMetadata: .init(origin: .mcpResident, clientLabel: "MCP client"),
             originatingCommand: nil, targetIsCurrent: { windowIsAvailable() && self.mcpResidentTargetIsCurrent(target) }
         )
         switch result {
@@ -313,16 +320,19 @@ extension AgentModeViewModel {
 
     func agentsMapSubmitResidentTask(
         _ target: MCPResidentTarget, incarnation: AgentsMapDirectSend.Target, requestID: UUID, text: String,
-        writer: AgentSessionRuntimeStore.Command, windowIsCurrent: @escaping @MainActor () -> Bool
+        writer: AgentSessionRuntimeStore.Command,
+        externalInputMetadata: AgentExternalInputMetadata = .init(origin: .agentsMap, clientLabel: "Agents Map"),
+        windowIsCurrent: @escaping @MainActor () -> Bool
     ) async -> AgentsMapDirectSend.Response {
-        let frame = Self.residentTaskFrame(text, source: "Agents Map (local client; caller unverified)")
+        let frame = Self.externalClientMessageFrame(text, context: externalInputMetadata.context)
         guard let receipt = AgentSessionRuntimeStore.WriterReceipt(writer) else {
             return AgentsMapDirectSendService.refusal(
                 .submit(id: requestID, target: incarnation, text: text), status: .closedOrMissing, code: .targetChanged
             )
         }
         let outcome = await submitResidentTask(
-            target, frame: frame, workflow: nil, originatingCommand: writer,
+            target, displayText: text, frame: frame, workflow: nil,
+            externalInputMetadata: externalInputMetadata, originatingCommand: writer,
             targetIsCurrent: { [weak session = target.session] in
                 guard let session else { return false }
                 return windowIsCurrent() && receipt.disposition(for: session) == .current
@@ -390,7 +400,8 @@ extension AgentModeViewModel {
     }
 
     private func submitResidentTask(
-        _ target: MCPResidentTarget, frame: String, workflow: AgentWorkflowDefinition?,
+        _ target: MCPResidentTarget, displayText: String, frame: String, workflow: AgentWorkflowDefinition?,
+        externalInputMetadata: AgentExternalInputMetadata,
         originatingCommand: AgentSessionRuntimeStore.Command?,
         targetIsCurrent: @escaping @MainActor () -> Bool
     ) async -> ResidentTaskOutcome {
@@ -418,16 +429,15 @@ extension AgentModeViewModel {
             runStateIsActive: session.runState.isActive, pendingPromptExists: false,
             route: agentSessionLinkManagedSteerRoute(for: session)
         )
-        let mapFence: (@MainActor () -> Bool)?
-        if originatingCommand != nil {
-            mapFence = { @MainActor [weak self, weak session] in
+        let mapFence: (@MainActor () -> Bool)? = if originatingCommand != nil {
+            { @MainActor [weak self, weak session] in
                 guard let self, let session else { return false }
                 // A first-turn launch installs its own hook gate even when there is no review.
                 // Actual pending reviews are always protected, including this launch's own review.
                 return targetIsCurrent() && !hasAgentsMapProtectedPrompt(session, includesHookGateOperation: false)
             }
         } else {
-            mapFence = nil
+            nil
         }
         switch admission {
         case let .blocked(failure):
@@ -441,9 +451,9 @@ extension AgentModeViewModel {
             }
         case let .steer(route):
             let sink = AgentSessionLinkManagedSteerSink()
-            let turn = AgentNoncomposerTurn(endpoint: target.endpoint, providerText: frame, sink: sink)
+            let turn = AgentNoncomposerTurn(endpoint: target.endpoint, providerText: frame, externalInputMetadata: externalInputMetadata, sink: sink)
             guard submitNoncomposerSteer(
-                tabID: session.tabID, session: session, displayText: frame,
+                tabID: session.tabID, session: session, displayText: displayText,
                 turn: turn, route: route, workflow: workflow,
                 originatingCommand: originatingCommand, routeIsCurrent: mapFence
             ) else { return busy }
@@ -472,8 +482,8 @@ extension AgentModeViewModel {
             var itemID: UUID?
             let outcome = await linkExecutionRuntime.persistAndStartNoncomposerTurn(
                 session: session, tabID: session.tabID, workspaceID: target.endpoint.workspaceID,
-                claim: claim, displayText: frame, providerMessage: payload, workflow: workflow,
-                attribution: nil, stopFence: stopFence, prePersistIsCurrent: mapFence,
+                claim: claim, displayText: displayText, providerMessage: payload, workflow: workflow,
+                attribution: nil, externalInputMetadata: externalInputMetadata, stopFence: stopFence, prePersistIsCurrent: mapFence,
                 noteAppended: { itemID = $0 }
             ) {
                 targetIsCurrent() && (mapFence?() ?? true)

@@ -117,7 +117,7 @@ final class AgentTabSession: ObservableObject {
               candidate.fence.binding == persistentSessionBindingIdentity else { return false }
         if let position = candidate.position {
             guard items.indices.contains(position), items[position].id == candidate.itemID,
-                  items[position].kind == .user, items[position].crossSessionAttribution == nil,
+                  items[position].kind == .user, !items[position].hasNonLocalProvenance,
                   !items[position].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
             // Provenance changes neither activity timestamps nor lifecycle observations.
             suppressSourceItemsChanged = true
@@ -132,7 +132,7 @@ final class AgentTabSession: ObservableObject {
             guard !localInputCanonicalCommitPending,
                   let turnIndex = transcript.turns.firstIndex(where: { $0.request?.id == candidate.itemID }),
                   var request = transcript.turns[turnIndex].request,
-                  request.crossSessionAttribution == nil,
+                  !request.hasNonLocalProvenance,
                   !request.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
             request.userInputOrigin = .localComposer
             transcript.turns[turnIndex].request = request
@@ -189,7 +189,7 @@ final class AgentTabSession: ObservableObject {
         for record in localInputIndex.records where !record.isDeleted {
             guard let position = record.sourcePosition, let item = newItemsByID[record.itemID] else { continue }
             // Unchanged rows skip re-projection: relies on `AgentChatItem.==` covering every
-            // field `Content.project` reads (kind, userInputOrigin, crossSessionAttribution, text).
+            // field `Content.project` reads (kind, userInputOrigin, nonlocal provenance, text).
             if previousItemsByID[record.itemID] == item { continue }
             localInputIndex.replace(item, at: position)
         }

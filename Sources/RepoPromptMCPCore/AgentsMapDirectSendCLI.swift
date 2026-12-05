@@ -8,6 +8,12 @@ enum AgentsMapSendMethod: MCP.Method {
     typealias Result = AgentsMapDirectSend.Response
 }
 
+enum ExternalClientSendMethod: MCP.Method {
+    static let name = ExternalClientSend.method
+    typealias Parameters = ExternalClientSend.Request
+    typealias Result = ExternalClientSend.Response
+}
+
 package enum AgentsMapDirectSendCLI {
     enum CallFailure: Error {
         case notSent
@@ -15,11 +21,11 @@ package enum AgentsMapDirectSendCLI {
         case outcomeUnknown
     }
 
-    package static func run(validArguments: Bool) async -> Int32 {
+    package static func run(validArguments: Bool, externalClient: Bool = false) async -> Int32 {
         let response: AgentsMapDirectSend.Response
         if validArguments {
             do {
-                response = try await exchange(readDocument(FileHandle.standardInput))
+                response = try await exchange(readDocument(FileHandle.standardInput), externalClient: externalClient)
             } catch {
                 response = failure(.invalidRequest)
             }
@@ -46,10 +52,18 @@ package enum AgentsMapDirectSendCLI {
         return document
     }
 
-    private static func exchange(_ document: Data) async -> AgentsMapDirectSend.Response {
+    private static func exchange(_ document: Data, externalClient: Bool) async -> AgentsMapDirectSend.Response {
         let request: AgentsMapDirectSend.Request
+        let externalRequest: ExternalClientSend.Request?
         do {
-            request = try .decodeDocument(document)
+            if externalClient {
+                let decoded = try ExternalClientSend.Request.decodeDocument(document)
+                externalRequest = decoded
+                request = decoded.legacyIdentity
+            } else {
+                externalRequest = nil
+                request = try .decodeDocument(document)
+            }
         } catch {
             let code: AgentsMapDirectSend.Reason.Code = if case AgentsMapDirectSend.ValidationError.unsupportedVersion = error {
                 .unsupportedVersion
@@ -77,7 +91,7 @@ package enum AgentsMapDirectSendCLI {
         }
 
         let session = InteractiveMCPClientSession(
-            sessionToken: UUID().uuidString, clientName: AgentsMapDirectSend.clientName
+            sessionToken: UUID().uuidString, clientName: externalClient ? ExternalClientSend.clientName : AgentsMapDirectSend.clientName
         )
         do {
             try await session.connect(fetchInitialTools: false, deadline: ContinuousClock.now.advanced(by: .seconds(5)))
@@ -97,7 +111,11 @@ package enum AgentsMapDirectSendCLI {
 
         let response: AgentsMapDirectSend.Response
         do {
-            let reply = try await session.sendAgentsMapRequest(request)
+            let reply = if let externalRequest {
+                try await session.sendExternalClientRequest(externalRequest)
+            } else {
+                try await session.sendAgentsMapRequest(request)
+            }
             switch reply {
             case .resolve where resolve:
                 response = reply

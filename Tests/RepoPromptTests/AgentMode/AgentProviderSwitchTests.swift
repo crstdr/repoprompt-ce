@@ -536,6 +536,17 @@
             }
         }
 
+        func testExternalControlShapedInputIsNotExcludedAndHandoverRetainsContext() throws {
+            let request = try XCTUnwrap(Handover.summaryRequest(wordLimit: 100))
+            var turn = fixture(request: request, replies: [.assistant("recap")])
+            turn.request = AgentTranscriptRequestAnchor(from: .user(request, externalInputMetadata: .init(origin: .externalClient, context: "x<&")))
+            XCTAssertFalse(Handover.isZeroEffectfulToolControlTurn(turn))
+            let projection = try Handover.project(AgentTranscript(turns: [turn]))
+            XCTAssertTrue(projection.excludedControlTurnIndices.isEmpty)
+            let text = Handover.render(Handover.history(projection, source: source(), historyReference: nil))
+            XCTAssertTrue(text.contains("<message role=\"user\" from=\"external_client\"><context>x&lt;&amp;</context>"))
+        }
+
         func testM2WithOnlyCanonicalImportFilteredMetaToolsIsExcludedAcrossRestore() throws {
             let request = try XCTUnwrap(Handover.summaryRequest(wordLimit: 100))
             let metaRows: [AgentChatItem] = [

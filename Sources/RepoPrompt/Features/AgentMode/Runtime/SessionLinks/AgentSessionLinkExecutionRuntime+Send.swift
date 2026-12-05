@@ -607,6 +607,7 @@ extension AgentSessionLinkExecutionRuntime {
         providerMessage: String,
         workflow: AgentWorkflowDefinition?,
         attribution: AgentCrossSessionAttribution?,
+        externalInputMetadata: AgentExternalInputMetadata? = nil,
         delegationDecisionBatch: AgentDelegationDecisionBatch? = nil,
         stopFence: AgentRunStartStopFence,
         providerSwitchPreparation: ProviderSwitchSendPreparation? = nil,
@@ -671,7 +672,7 @@ extension AgentSessionLinkExecutionRuntime {
             // new UI. It records what this turn ran under; it is not, and never becomes, the
             // target's composer selection.
             workflow: workflow,
-            crossSessionAttribution: attribution
+            crossSessionAttribution: attribution, externalInputMetadata: externalInputMetadata
         )
         userItem.delegationDecisionBatch = delegationDecisionBatch
         let anchorRollback = owner.turnTiming.recordAgentTurnUserAnchor(for: liveSession, userItem: userItem)
