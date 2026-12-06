@@ -638,7 +638,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
     func agentSessionLinkCandidate(
         for endpoint: DomainAgentSessionLinkEndpointIdentity, includeLocation: Bool
     ) -> AgentSessionLinkEndpointCandidate? {
-        guard let window = modelRoutingWindow(withID: endpoint.windowID) else { return nil }
+        guard let window = modelRoutingWindow(withID: endpoint.windowID, sessionID: endpoint.sessionID) else { return nil }
         #if DEBUG
             if AgentSessionLinkCatalogReadProbe.enabled, includeLocation { AgentSessionLinkCatalogReadProbe.record(1) }
         #endif

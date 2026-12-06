@@ -74,10 +74,13 @@ extension OverseerAuthorizationEngine {
 
     /// A child target is linkable by `observerSessionID` when full access waives `linkRequired`, or a
     /// live exact-session scope with current link consent covers it.
-    func permitsChildLinkTarget(observerSessionID: UUID, targetSessionID: UUID, at date: Date = Date()) -> Bool {
-        if waives(.linkRequired) { return true }
+    func permitsChildLinkTarget(
+        observerSessionID: UUID, targetSessionID: UUID, at date: Date = Date(), readOnly: Bool = false
+    ) -> Bool {
+        if readOnly ? waivesReadOnly(.linkRequired) : waives(.linkRequired) { return true }
         guard let scopes else { return false }
-        return scopes.liveScopes(grantedTo: observerSessionID).contains {
+        let live = readOnly ? scopes.liveScopesReadOnly(grantedTo: observerSessionID) : scopes.liveScopes(grantedTo: observerSessionID)
+        return live.contains {
             $0.grant.kind == .session(targetSessionID: targetSessionID)
                 && scopes.linkConsent.permits(scopeID: $0.id, observer: observerSessionID, target: targetSessionID, at: date)
         }

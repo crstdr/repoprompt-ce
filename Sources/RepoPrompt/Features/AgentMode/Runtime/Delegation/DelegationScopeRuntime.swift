@@ -561,6 +561,11 @@ final class DelegationScopeRuntime: ObservableObject {
     func liveScopes(grantedTo sessionID: UUID) -> [DomainDelegationScopeRecord] {
         guard canUseAuthority else { return [] }
         expireDueScopes()
+        return liveScopesReadOnly(grantedTo: sessionID)
+    }
+
+    func liveScopesReadOnly(grantedTo sessionID: UUID) -> [DomainDelegationScopeRecord] {
+        guard canUseAuthority else { return [] }
         return authority.liveScopes(grantedTo: sessionID, now: now())
     }
 
