@@ -79,11 +79,19 @@ extension OverseerAuthorizationEngine {
     ) -> Bool {
         if readOnly ? waivesReadOnly(.linkRequired) : waives(.linkRequired) { return true }
         guard let scopes else { return false }
-        let live = readOnly ? scopes.liveScopesReadOnly(grantedTo: observerSessionID) : scopes.liveScopes(grantedTo: observerSessionID)
+        let live = readOnly ? scopes.liveScopesReadOnly(grantedTo: observerSessionID, at: date) : scopes.liveScopes(grantedTo: observerSessionID)
         return live.contains {
             $0.grant.kind == .session(targetSessionID: targetSessionID)
                 && scopes.linkConsent.permits(scopeID: $0.id, observer: observerSessionID, target: targetSessionID, at: date)
         }
+    }
+
+    /// Full-access withdrawal must be visible before the ordinary reconciliation callback runs.
+    /// This presentation check does not expire or revoke any authority.
+    func permitsLinkSourceForPresentation(scopeID: UUID?) -> Bool {
+        guard let scopeID else { return true }
+        guard let record = scopes?.liveScopeReadOnly(id: scopeID) else { return false }
+        return !record.grant.unrestricted || waivesReadOnly(.scopeCoverage)
     }
 
     /// The lane admission decision, including whether full access waived the creator quota.

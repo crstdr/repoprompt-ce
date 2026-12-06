@@ -210,6 +210,9 @@ protocol AgentSessionLinkEndpointHost: AnyObject {
         for endpoint: DomainAgentSessionLinkEndpointIdentity, includeLocation: Bool
     ) -> AgentSessionLinkEndpointCandidate?
 
+    /// Exact question presentation lookup, including a current prepared-owner witness.
+    func agentSessionLinkQuestionCandidate(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> AgentSessionLinkEndpointCandidate?
+
     /// Retains every live incarnation and includes an empty array for each known-absent UUID.
     func agentSessionLinkCandidates(
         forSessionIDs sessionIDs: Set<UUID>, includeLocation: Bool
@@ -616,6 +619,10 @@ protocol AgentSessionLinkEndpointHost: AnyObject {
 /// pending topology, which together mean automatic restoration never runs against such a host.
 extension AgentSessionLinkEndpointHost {
     func agentSessionLinkWillActivate(_: DomainAgentSessionLinkEndpointIdentity) async {}
+
+    func agentSessionLinkQuestionCandidate(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> AgentSessionLinkEndpointCandidate? {
+        agentSessionLinkCandidate(for: endpoint, includeLocation: false)
+    }
 
     /// Full choice discovery remains rich by default; cheap topology discovery is explicit.
     func agentSessionLinkCandidates() -> [AgentSessionLinkEndpointCandidate] {
@@ -7299,14 +7306,15 @@ final class AgentSessionLinkRuntimeBridge {
         guard !isFrozenForTermination, let host else { return false }
         let proofs = await authority.inboundManagePresentationProofs(targetEndpoint: targetEndpoint)
         guard !proofs.isEmpty, !isFrozenForTermination, self.host === host,
-              let target = host.agentSessionLinkCandidate(for: targetEndpoint, includeLocation: false),
+              let target = host.agentSessionLinkQuestionCandidate(for: targetEndpoint),
               target.domainEndpoint == targetEndpoint,
               !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: targetEndpoint.sessionID),
               AgentSessionLinkEndpointEligibility.targetResolveFailure(for: target, permitsChildTarget: true) == nil
         else { return false }
         return proofs.contains { proof in
             let observerEndpoint = proof.lease.observer
-            guard let observer = host.agentSessionLinkCandidate(for: observerEndpoint, includeLocation: false),
+            guard delegationScopes.authorization.permitsLinkSourceForPresentation(scopeID: proof.lease.sourceScopeID),
+                  let observer = host.agentSessionLinkQuestionCandidate(for: observerEndpoint),
                   observer.domainEndpoint == observerEndpoint,
                   !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: observerEndpoint.sessionID),
                   AgentSessionLinkEndpointEligibility.observerOperationEligibility(
@@ -7317,7 +7325,7 @@ final class AgentSessionLinkRuntimeBridge {
                 && target.createdByOverseerSessionID != observerEndpoint.sessionID
                 && delegationScopes.authorization.permitsChildLinkTarget(
                     observerSessionID: observerEndpoint.sessionID, targetSessionID: targetEndpoint.sessionID,
-                    readOnly: true
+                    at: now(), readOnly: true
                 )
             guard AgentSessionLinkEndpointEligibility.targetResolveFailure(
                 for: target, observerSessionID: observerEndpoint.sessionID, permitsChildTarget: permitsChildTarget

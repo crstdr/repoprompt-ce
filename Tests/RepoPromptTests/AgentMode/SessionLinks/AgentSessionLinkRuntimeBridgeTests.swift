@@ -1800,6 +1800,22 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         XCTAssertEqual(fixture.host.candidateReadCount, censusReads, "Question presentation must not sweep candidates")
         let outboundOnly = try await revealCount(for: fixture.observer)
         XCTAssertEqual(outboundOnly, 1)
+        let reboundTarget = makeCandidate(
+            windowID: fixture.target.windowID, sessionID: fixture.target.sessionID,
+            workspaceID: fixture.target.workspaceID, tabID: fixture.target.tabID
+        )
+        fixture.host.candidates = [fixture.observer, reboundTarget]
+        let rebound = try await revealCount(for: reboundTarget)
+        XCTAssertEqual(rebound, 1)
+        let disqualifiedObserver = makeCandidate(
+            windowID: fixture.observer.windowID, sessionID: fixture.observer.sessionID,
+            workspaceID: fixture.observer.workspaceID, tabID: fixture.observer.tabID,
+            persistentBindingGeneration: fixture.observer.persistentBindingGeneration,
+            bindingTransitionGeneration: fixture.observer.bindingTransitionGeneration, isMCPControlled: true
+        )
+        fixture.host.candidates = [disqualifiedObserver, fixture.target]
+        let disqualified = try await revealCount(for: fixture.target)
+        XCTAssertEqual(disqualified, 1)
         fixture.host.candidates = [fixture.target]
         let missingObserver = try await revealCount(for: fixture.target)
         XCTAssertEqual(missingObserver, 1)
@@ -1832,6 +1848,55 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             shouldRevealLocally: { false },
             hasIncomingManager: { XCTFail("Existing local suppression must short-circuit"); return false },
             reveal: { XCTFail("Existing local suppression must not reveal") }
+        )
+    }
+
+    func testQuestionPresentationReadsFullAccessWithdrawalWithoutReconciling() async throws {
+        let fixture = makeFixture()
+        let scopes = fixture.bridge.delegationScopes
+        var fullAccess = true
+        scopes.isGlobalAutoApproveEnabled = { fullAccess }
+        let source = try XCTUnwrap(scopes.authorization.fullAccessLinkSource(observerSessionID: fixture.observer.sessionID))
+        let installed = await fixture.authority.installScopeConsent(scopes.linkConsent)
+        XCTAssertTrue(installed)
+        guard case let .reserved(reservation, _) = await fixture.authority.reserveLink(
+            observer: fixture.observer.domainEndpoint, target: fixture.target.domainEndpoint,
+            capabilities: DomainAgentSessionLinkCapability.managed, sourceScopeID: source.id
+        ), case .activated = await fixture.authority.activateLink(
+            reservation: reservation, initialSnapshot: .init(
+                sessionID: fixture.target.sessionID, displayName: "Worker", providerDisplayName: nil,
+                status: .idle, board: .empty, idleForSend: true,
+                pendingInteractionKind: nil, latestVisibleAssistantPreview: nil,
+                visibleRowCount: 0, lastActivityAt: .distantPast
+            ), sourcePublicationSequence: 1
+        ) else { return XCTFail("Scoped activation failed") }
+        let managed = await fixture.bridge.hasIncomingManagerForQuestion(targetEndpoint: fixture.target.domainEndpoint)
+        XCTAssertTrue(managed)
+        fullAccess = false
+        let disabled = await fixture.bridge.hasIncomingManagerForQuestion(targetEndpoint: fixture.target.domainEndpoint)
+        XCTAssertFalse(disabled)
+        XCTAssertNotNil(scopes.liveScopeReadOnly(id: source.id), "Presentation must not reconcile the grant")
+        fullAccess = true
+        let child = makeCandidate(
+            windowID: fixture.target.windowID, sessionID: fixture.target.sessionID,
+            workspaceID: fixture.target.workspaceID, tabID: fixture.target.tabID,
+            persistentBindingGeneration: fixture.target.persistentBindingGeneration,
+            bindingTransitionGeneration: fixture.target.bindingTransitionGeneration, isTopLevel: false
+        )
+        fixture.host.candidates = [fixture.observer, child]
+        let childManaged = await fixture.bridge.hasIncomingManagerForQuestion(targetEndpoint: child.domainEndpoint)
+        XCTAssertTrue(childManaged)
+    }
+
+    func testQuestionRevealRechecksLocalStateAfterManagerLookup() async throws {
+        var sameTarget = true
+        try await MCPAskUserToolProvider.revealAgentQuestionIfNeeded(
+            shouldRevealLocally: { sameTarget },
+            hasIncomingManager: {
+                sameTarget = false
+                return false
+            },
+            reveal: { XCTFail("A replacement target must not receive a stale reveal") }
         )
     }
 

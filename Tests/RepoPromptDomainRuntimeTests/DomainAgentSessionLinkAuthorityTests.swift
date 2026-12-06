@@ -166,6 +166,21 @@ final class DomainAgentSessionLinkAuthorityTests: XCTestCase {
         XCTAssertFalse(published)
     }
 
+    func testElevatedObserveLinkDoesNotSuppressQuestionPresentation() async throws {
+        let authority = makeAuthority()
+        let observer = makeEndpoint()
+        let target = makeEndpoint()
+        let elevation = DomainAgentSessionLinkCapabilityElevation()
+        await authority.installCapabilityElevation(elevation)
+        elevation.elevate(observer: observer.sessionID)
+        _ = try await activateLink(authority, observer: observer, target: target, capabilities: [.poll])
+        _ = try await authority.authorize(
+            operation: .monitorRespond, observerEndpoint: observer, targetSessionID: target.sessionID
+        ).get()
+        let proofs = await authority.inboundManagePresentationProofs(targetEndpoint: target)
+        XCTAssertTrue(proofs.isEmpty)
+    }
+
     func testCommitAuthorizationIsInvalidatedByRuntimeShutdown() async throws {
         let authority = makeAuthority()
         let observer = makeEndpoint()
