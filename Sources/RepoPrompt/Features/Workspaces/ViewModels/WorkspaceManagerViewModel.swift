@@ -3545,6 +3545,10 @@ class WorkspaceManagerViewModel: ObservableObject {
     static let agentDeepLinkSwitchReason = "agentDeepLink"
     /// Set as the first statement of `prepareForWindowClose`; never reset.
     private(set) var isPreparingForWindowClose = false
+    #if DEBUG
+        /// Deliberate malformed legacy topology fixtures only. Normal window tests use real admission.
+        var allowsLegacyDuplicateWorkspaceForTesting = false
+    #endif
     /// Synchronous Window hook fired when a non-startup activation is requested, before any
     /// await, so a not-yet-dispatched restore can be retired in favor of explicit intent.
     var onNonStartupWorkspaceActivationRequested: (@MainActor () -> Void)?
@@ -5584,6 +5588,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                 }
                 recordRepoPathBaselines(for: loaded)
                 if let currentActiveID,
+                   activeWorkspaceID == currentActiveID,
                    workspace(withID: currentActiveID) != nil
                 {
                     activeWorkspaceID = currentActiveID
@@ -6419,6 +6424,14 @@ class WorkspaceManagerViewModel: ObservableObject {
                 return .switched
             }
 
+            // The outgoing workspace became available when the incoming ID was published.
+            // Its original ownership does not authorize recovery after another window acquired it.
+            guard let recoveryLease = beginWindowActivation(recoveryTarget) else {
+                failures.append(workspaceActivationBlockedMessage(recoveryTarget))
+                continue
+            }
+            defer { workspaceActivityCoordinator.endActivation(recoveryLease) }
+
             let recoveryReason = explicitlyReturnToSystem
                 ? "returnToSystemAfterCancellation"
                 : "recoverAfterPrecommitFailure"
@@ -6741,9 +6754,9 @@ class WorkspaceManagerViewModel: ObservableObject {
                 .blocked("Cannot switch workspaces while refresh is in progress.")
             )
         }
-        guard let activationLease = workspaceActivityCoordinator.beginActivation(workspaceID: newWorkspace.id) else {
+        guard let activationLease = beginWindowActivation(newWorkspace) else {
             return userVisibleWorkspaceSwitchResult(
-                .blocked("Workspace \"\(newWorkspace.name)\" is being deleted and cannot be activated.")
+                .blocked(workspaceActivationBlockedMessage(newWorkspace))
             )
         }
         defer { workspaceActivityCoordinator.endActivation(activationLease) }
@@ -6775,6 +6788,32 @@ class WorkspaceManagerViewModel: ObservableObject {
             originalResult: operationResult
         )
         return userVisibleWorkspaceSwitchResult(finalResult)
+    }
+
+    private func beginWindowActivation(_ workspace: WorkspaceModel) -> WorkspaceActivityCoordinator.ActivationLease? {
+        #if DEBUG
+            if allowsLegacyDuplicateWorkspaceForTesting {
+                return workspaceActivityCoordinator.beginActivation(workspaceID: workspace.id)
+            }
+        #endif
+        return workspaceActivityCoordinator.beginWindowActivation(
+            workspaceID: workspace.id, ownerID: instanceID, isSystemWorkspace: workspace.isSystemWorkspace
+        )
+    }
+
+    private func isWorkspaceOccupied(_ workspace: WorkspaceModel) -> Bool {
+        #if DEBUG
+            if allowsLegacyDuplicateWorkspaceForTesting { return false }
+        #endif
+        return !workspace.isSystemWorkspace
+            && workspaceActivityCoordinator.isOwnedByAnotherWindow(workspaceID: workspace.id, ownerID: instanceID)
+    }
+
+    private func workspaceActivationBlockedMessage(_ workspace: WorkspaceModel) -> String {
+        if isWorkspaceOccupied(workspace) {
+            return "Workspace \"\(workspace.name)\" is already open or opening in another window."
+        }
+        return "Workspace \"\(workspace.name)\" is being deleted and cannot be activated."
     }
 
     private func userVisibleWorkspaceSwitchResult(
@@ -7303,7 +7342,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         if isRefreshing {
             return .blocked("Cannot reload the active workspace while refresh is in progress.")
         }
-        guard let activationLease = workspaceActivityCoordinator.beginActivation(workspaceID: workspace.id) else {
+        guard let activationLease = beginWindowActivation(workspace) else {
             return .blocked("Workspace \"\(workspace.name)\" is being deleted and cannot be reloaded.")
         }
         defer { workspaceActivityCoordinator.endActivation(activationLease) }
@@ -7382,8 +7421,8 @@ class WorkspaceManagerViewModel: ObservableObject {
         if isRefreshing {
             return .blocked("Cannot switch workspaces while refresh is in progress.")
         }
-        guard let activationLease = workspaceActivityCoordinator.beginActivation(workspaceID: newWorkspace.id) else {
-            return .blocked("Workspace \"\(newWorkspace.name)\" is being deleted and cannot be activated.")
+        guard let activationLease = beginWindowActivation(newWorkspace) else {
+            return .blocked(workspaceActivationBlockedMessage(newWorkspace))
         }
         defer { workspaceActivityCoordinator.endActivation(activationLease) }
         #if DEBUG
@@ -7636,7 +7675,8 @@ class WorkspaceManagerViewModel: ObservableObject {
                     ) {
                         return cancellation
                     }
-                    guard let publishIndex = workspaceIndex(for: targetBeforeLoad.id),
+                    guard upgraded.id == newWorkspace.id,
+                          let publishIndex = workspaceIndex(for: targetBeforeLoad.id),
                           workspaces[publishIndex] == targetBeforeLoad
                     else {
                         return .blocked("Workspace \"\(newWorkspace.name)\" changed while it was being loaded.")
@@ -7647,7 +7687,8 @@ class WorkspaceManagerViewModel: ObservableObject {
                     print("Error reloading workspace from disk: \(error)")
                 }
             }
-            guard let loadedWorkspace = workspace(withID: newWorkspace.id) else {
+            guard let loadedWorkspace = workspace(withID: newWorkspace.id),
+                  loadedWorkspace.isSystemWorkspace == newWorkspace.isSystemWorkspace else {
                 return .blocked("Workspace \"\(newWorkspace.name)\" changed while it was being loaded.")
             }
             guard loadedWorkspace.consolidatedIntoWorkspaceID == nil,
@@ -7701,7 +7742,8 @@ class WorkspaceManagerViewModel: ObservableObject {
                 ) {
                     return cancellation
                 }
-                guard workspaceIndex(for: upgraded.id) == nil else {
+                guard upgraded.id == newWorkspace.id, upgraded.isSystemWorkspace == newWorkspace.isSystemWorkspace,
+                      workspaceIndex(for: upgraded.id) == nil else {
                     return .blocked("Workspace \"\(newWorkspace.name)\" changed while it was being loaded.")
                 }
                 workspaces.append(upgraded)
@@ -10338,6 +10380,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         let canPreservePreferred = preferredWorkspace.map { workspace in
             workspace.consolidatedIntoWorkspaceID == nil
                 && !pendingConsolidatedRestoreIDs.contains(workspace.id)
+                && (workspace.id == activeWorkspaceID || !isWorkspaceOccupied(workspace))
                 && (
                     workspace.id == activeWorkspaceID
                         || domainWorkspaceRevisionsByID[workspace.id]?.dirtyRevision == nil
@@ -10357,6 +10400,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         let fallback = workspaces.first { workspace in
             workspace.consolidatedIntoWorkspaceID == nil
                 && !pendingConsolidatedRestoreIDs.contains(workspace.id)
+                && !isWorkspaceOccupied(workspace)
                 && (
                     workspace.isEphemeral
                         || domainWorkspaceRevisionsByID[workspace.id]?.dirtyRevision == nil
@@ -10399,7 +10443,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             return
         }
         guard workspaceID != activeWorkspaceID else { return }
-        guard let activationLease = workspaceActivityCoordinator.beginActivation(workspaceID: workspaceID) else {
+        guard let activationLease = beginWindowActivation(workspace) else {
             activeWorkspaceID = nil
             return
         }
@@ -19243,16 +19287,34 @@ class WorkspaceManagerViewModel: ObservableObject {
         return WorkspaceMenuPolicy.items(in: catalog.workspaces, query: query)
     }
 
+    private func revealOtherWindow(showing workspace: WorkspaceModel) -> WindowState? {
+        guard !workspace.isSystemWorkspace,
+              let window = WindowStatesManager.shared.findWindowState(showing: workspace.id),
+              window.workspaceManager !== self
+        else { return nil }
+        window.focusWindowIfPossible()
+        return window
+    }
+
     /// Only explicit UI opens advance library recency; autosave and MCP activity do not.
     @discardableResult
     func openWorkspaceFromLibrary(_ workspace: WorkspaceModel) async -> WorkspaceSwitchResult {
-        let result = await requestWorkspaceSwitch(to: workspace, reason: "user")
-        if result.didSwitch, let index = workspaceIndex(for: workspace.id) {
-            workspaces[index].lastUsed = Date()
-            bumpStateVersion(for: workspace.id)
-            await saveWorkspaceAsync(workspaceID: workspace.id, fileURL: workspaceFileURL(for: workspaces[index]), source: "libraryOpen")
+        if let owner = revealOtherWindow(showing: workspace) {
+            if owner.isSettledShowingWorkspace(workspace.id) {
+                await owner.workspaceManager.recordLibraryOpen(workspaceID: workspace.id)
+            }
+            return .switched
         }
+        let result = await requestWorkspaceSwitch(to: workspace, reason: "user")
+        if result.didSwitch { await recordLibraryOpen(workspaceID: workspace.id) }
         return result
+    }
+
+    private func recordLibraryOpen(workspaceID: UUID) async {
+        guard let index = workspaceIndex(for: workspaceID) else { return }
+        workspaces[index].lastUsed = Date()
+        bumpStateVersion(for: workspaceID)
+        await saveWorkspaceAsync(workspaceID: workspaceID, fileURL: workspaceFileURL(for: workspaces[index]), source: "libraryOpen")
     }
 
     func setWorkspaceLibraryMembership(_ workspace: WorkspaceModel, saved: Bool) async {
@@ -19439,6 +19501,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         guard !Task.isCancelled else {
             return .cancelled("Folder workspace activation was cancelled.")
         }
+        if policy != .appCommand, revealOtherWindow(showing: workspace) != nil { return .switched }
         let currentState = captureFolderOpenActivationState()
         if currentState.workspaceID == workspace.id {
             // Canonical publication must not erase evidence of stale active roots.

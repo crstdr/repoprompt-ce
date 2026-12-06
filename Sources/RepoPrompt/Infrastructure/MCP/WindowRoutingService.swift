@@ -1145,12 +1145,14 @@ final class WindowRoutingService: Service {
 
     private func openRoutingWindow(
         deferringInitialAgentSystemWorkspaceRefresh: Bool = false,
+        matchingRestoreWorkspaceID: UUID? = nil,
         correlatedRequestID: UUID? = nil,
         admitCorrelatedDispatch: (@MainActor () -> Bool)? = nil
     ) async throws -> WindowState {
         do {
             return try await windowStates.openNewMainWindow(
                 deferringInitialAgentSystemWorkspaceRefresh: deferringInitialAgentSystemWorkspaceRefresh,
+                matchingRestoreWorkspaceID: matchingRestoreWorkspaceID,
                 correlatedRequestID: correlatedRequestID,
                 admitCorrelatedDispatch: admitCorrelatedDispatch
             )
@@ -1175,19 +1177,34 @@ final class WindowRoutingService: Service {
         agentOpen: AgentWorkspaceOpen? = nil,
         admitCorrelatedDispatch: (@MainActor () -> Bool)? = nil
     ) async throws -> WindowState {
+        await windowStates.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: workspace.id)
+        try Task.checkCancellation()
+        if agentOpen == nil, !workspace.isSystemWorkspace,
+           let existing = windowStates.findWindowState(showing: workspace.id)
+        {
+            guard existing.isSettledShowingWorkspace(workspace.id) else {
+                throw MCPError.invalidRequest("Workspace switch was not confirmed.")
+            }
+            return existing
+        }
         let newWindow = try await openRoutingWindow(
             deferringInitialAgentSystemWorkspaceRefresh: true,
+            matchingRestoreWorkspaceID: workspace.id,
             correlatedRequestID: agentOpen?.requestID,
             admitCorrelatedDispatch: admitCorrelatedDispatch
         )
         agentOpen?.windowID = newWindow.windowID
         agentOpen?.window = newWindow
-        defer { newWindow.agentModeViewModel.finishInitialSystemWorkspaceSessionListRefreshDeferral() }
+        defer {
+            newWindow.agentModeViewModel.finishInitialSystemWorkspaceSessionListRefreshDeferral()
+            if newWindow.workspaceManager.activeWorkspaceID != workspace.id { newWindow.closeUnusedNavigationWindow() }
+        }
         if agentOpen != nil {
             while !newWindow.workspaceManager.isInitialized || newWindow.workspaceManager.isSwitchingWorkspace || newWindow.nsWindow == nil {
                 guard !newWindow.isClosing else { throw CancellationError() }
                 try await Task.sleep(for: .milliseconds(50))
             }
+            await windowStates.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: workspace.id, openedWindowID: newWindow.windowID)
             try Task.checkCancellation()
             if let existing = readyAgentWorkspaceWindow(workspace.id, excluding: newWindow.windowID) {
                 let eligible = await existing.workspaceManager.agentOpenDestinationIsEligible(workspace)
@@ -1200,7 +1217,18 @@ final class WindowRoutingService: Service {
             }
         } else {
             await newWindow.workspaceManager.awaitInitialized()
+            await windowStates.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: workspace.id, openedWindowID: newWindow.windowID)
+            if !workspace.isSystemWorkspace, let existing = windowStates.findWindowState(showing: workspace.id) {
+                guard existing.isSettledShowingWorkspace(workspace.id) else {
+                    throw MCPError.invalidRequest("Workspace switch was not confirmed.")
+                }
+                return existing
+            }
         }
+        guard newWindow.workspaceManager.activeWorkspaceID == workspace.id
+            || newWindow.workspaceManager.activeWorkspaceID == nil
+            || newWindow.workspaceManager.activeWorkspace.map({ $0.isSystemWorkspace && $0.repoPaths.isEmpty }) == true
+        else { throw MCPError.invalidRequest("Workspace switch was not confirmed.") }
         let switchResult = await newWindow.workspaceManager.requestWorkspaceSwitch(
             to: workspace, saveState: true, silent: agentOpen != nil,
             requiresEligibleAgentDestination: agentOpen != nil
@@ -2377,7 +2405,7 @@ final class WindowRoutingService: Service {
                 - focus: boolean                                (optional for 'select_tab' or 'create_tab'; if true, also switches the UI to show the tab)
                 - allow_active: boolean                         (optional for 'close_tab'; default false)
                 - window_id: integer                            (optional; target window, defaults to selected or only window)
-                - open_in_new_window: boolean                   (optional for 'switch' or 'create'; when true, opens workspace in a new window and binds the connection to it)
+                - open_in_new_window: boolean                   (optional for 'switch' or 'create'; when true, opens or reuses a workspace window and binds the connection to it)
                 - switch_to_created: boolean                    (optional for 'create'; when true, switches to the newly created workspace)
                 - close_window: boolean                         (optional for 'delete'; when true, switches away without saving, deletes the workspace, then requests window close)
                 - include_hidden: boolean                       (optional; default false. For 'list', includes hidden workspaces. For name-based 'switch'/'delete', allows hidden matches. UUID lookup remains explicit and can resolve hidden workspaces.)
@@ -2387,7 +2415,7 @@ final class WindowRoutingService: Service {
                 **Relationship with bind_context:**
                 - `manage_workspaces.list` returns workspace inventory: names, folder paths, and which windows show each workspace
                 - `bind_context.list` returns per-window routing state: windows, active tabs, context_ids, and current binding
-                - When the same workspace is open in multiple windows, compose tabs are shared — use `bind_context` to discover per-window context_ids
+                - Each non-system workspace has at most one open window — use `bind_context` to discover its tab context_ids
 
                 create_tab defaults to bind=true and focus=false so automation can create isolated background tabs without stealing UI focus.
 
@@ -2406,7 +2434,7 @@ final class WindowRoutingService: Service {
                         "window_id": .integer(description: "Optional window ID; defaults to selected or only window"),
                         "focus": .boolean(description: "For 'select_tab' or 'create_tab': if true, also switches the UI to show the tab"),
                         "allow_active": .boolean(description: "For 'close_tab': allow closing the currently active visible tab"),
-                        "open_in_new_window": .boolean(description: "For 'switch' or 'create': when true, opens workspace in a new window and binds connection to it. Returns window_id in response."),
+                        "open_in_new_window": .boolean(description: "For 'switch' or 'create': when true, opens or reuses a workspace window and binds connection to it. Returns window_id in response."),
                         "switch_to_created": .boolean(description: "For 'create': when true, switches to the newly created workspace in the target window."),
                         "close_window": .boolean(description: "For 'delete': when true, switches away without saving, deletes the workspace, then requests window close."),
                         "include_hidden": .boolean(description: "Default false. For list, includes hidden workspaces. For name-based switch/delete, allows hidden matches; UUID lookup remains explicit.")
@@ -2500,33 +2528,20 @@ final class WindowRoutingService: Service {
                         // First, resolve the workspace model from disk (don't require an existing window)
                         let targetWorkspace = try await routingService.resolveWorkspaceForSwitch(rawWorkspaceParam: rawWorkspaceParam, includeHidden: includeHidden)
 
-                        // Open a new window
-                        let newWindow: WindowState
-                        do {
-                            newWindow = try await routingService.openRoutingWindow(deferringInitialAgentSystemWorkspaceRefresh: true)
-                        } catch let error as WindowOpenError {
-                            throw MCPError.internalError("Failed to open new window: \(error.localizedDescription)")
-                        } catch {
-                            throw MCPError.internalError("Failed to open new window: \(error)")
+                        guard let connectionID = invocationContext.connectionID else {
+                            throw MCPError.internalError("No active connection context")
                         }
+                        let newWindow = try await routingService.openNewWindowShowingWorkspace(targetWorkspace)
 
-                        defer {
-                            Task { @MainActor [newWindow] in
-                                newWindow.agentModeViewModel.finishInitialSystemWorkspaceSessionListRefreshDeferral()
+                        // Revalidate inside the existing serialized binding transaction.
+                        _ = try await routingService.networkMgr.withValidatedWindowBinding(
+                            windowID: newWindow.windowID, connectionID: connectionID
+                        ) {
+                            guard newWindow.isSettledShowingWorkspace(targetWorkspace.id) else {
+                                throw MCPError.invalidRequest("Workspace switch was not confirmed.")
                             }
+                            return false
                         }
-
-                        // Wait for initial workspace setup before switching
-                        await newWindow.workspaceManager.awaitInitialized()
-
-                        // Switch the new window to the target workspace
-                        let switchResult = await newWindow.workspaceManager.requestWorkspaceSwitch(to: targetWorkspace, saveState: true)
-                        if !switchResult.didSwitch {
-                            throw MCPError.invalidRequest(switchResult.message ?? "Workspace switch was cancelled.")
-                        }
-
-                        // Bind this MCP connection to the new window
-                        try await routingService.networkMgr.setActiveWindowForCurrentConnection(newWindow.windowID)
 
                         // Return success with the new window ID
                         return ManageWorkspacesResponse(

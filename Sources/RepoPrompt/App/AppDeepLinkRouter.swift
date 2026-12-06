@@ -488,27 +488,41 @@ final class AppDeepLinkRouter {
         let candidates = windowStatesManager.allWindows
         let ordered = (candidates.filter { $0.windowID == route.windowID } + candidates.filter { $0.windowID != route.windowID })
         let window: WindowState
+        var transient: WindowState?
+        defer {
+            if let transient, transient.workspaceManager.activeWorkspaceID != id {
+                transient.closeUnusedNavigationWindow()
+            }
+        }
         if let existing = ordered.first(where: showing) {
             window = existing
         } else {
             // A catalog match is not permission to replace the workspace in an existing scene.
             guard let opened = try? await windowStatesManager.openNewMainWindow(
-                deferringInitialAgentSystemWorkspaceRefresh: true, correlatedRequestID: UUID(),
-                admitCorrelatedDispatch: available
+                deferringInitialAgentSystemWorkspaceRefresh: true, matchingRestoreWorkspaceID: id,
+                correlatedRequestID: UUID(), admitCorrelatedDispatch: available
             ) else { return }
+            transient = opened
             await opened.workspaceManager.awaitInitialized()
             await windowStatesManager.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: id, openedWindowID: opened.windowID)
             opened.agentModeViewModel.finishInitialSystemWorkspaceSessionListRefreshDeferral()
-            guard eligible(opened), showing(opened) || (opened.workspaceManager.activeWorkspace.map {
-                $0.isSystemWorkspace && $0.repoPaths.isEmpty
-            } ?? true) else { return }
-            window = opened
+            if let existing = windowStatesManager.allWindows.first(where: showing), existing !== opened {
+                window = existing
+            } else {
+                guard eligible(opened), showing(opened) || (opened.workspaceManager.activeWorkspace.map {
+                    $0.isSystemWorkspace && $0.repoPaths.isEmpty
+                } ?? true) else { return }
+                window = opened
+            }
         }
         guard eligible(window) else { return }
         if !showing(window) {
             guard await window.workspaceManager.requestWorkspaceSwitch(
                 to: current, saveState: true, reason: "sessionLookupDeepLink", silent: true
-            ).didSwitch else { return }
+            ).didSwitch else {
+                _ = await navigateLive()
+                return
+            }
         }
         if await navigateLive() { return }
         guard showing(window), let active = window.workspaceManager.activeWorkspace,
@@ -574,7 +588,10 @@ final class AppDeepLinkRouter {
             guard !windowStatesManager.isTerminating, let opened = try? await windowStatesManager.openNewMainWindow(
                 deferringInitialAgentSystemWorkspaceRefresh: true, matchingRestoreWorkspaceID: id
             ) else { return nil }
-            defer { opened.agentModeViewModel.finishInitialSystemWorkspaceSessionListRefreshDeferral() }
+            defer {
+                opened.agentModeViewModel.finishInitialSystemWorkspaceSessionListRefreshDeferral()
+                if opened.workspaceManager.activeWorkspaceID != id { opened.closeUnusedNavigationWindow() }
+            }
             await opened.workspaceManager.awaitInitialized()
             await windowStatesManager.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: id, openedWindowID: opened.windowID)
             guard !windowStatesManager.isTerminating, !Task.isCancelled, !opened.isClosing,
@@ -586,7 +603,7 @@ final class AppDeepLinkRouter {
                 }
                 guard await (opened.workspaceManager.requestWorkspaceSwitch(
                     to: workspace, saveState: true, reason: "workspaceDeepLink", silent: true
-                )).didSwitch else { return nil }
+                )).didSwitch else { return matchingWindow() }
             }
             return opened
         }, show: { target in

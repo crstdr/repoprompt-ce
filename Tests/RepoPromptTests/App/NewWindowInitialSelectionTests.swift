@@ -523,6 +523,63 @@ import XCTest
             }
         }
 
+        func testTablessSessionReusesWorkspaceThatOpensDuringNewWindowRestore() async throws {
+            final class CloseProbeWindow: NSWindow {
+                var closeRequests = 0
+                override func performClose(_ sender: Any?) { closeRequests += 1 }
+            }
+            let original = Fixture.model(id: Fixture.defaultID, name: "Default", isSystem: true)
+            var destination = Fixture.model(id: Fixture.requestedID, name: "Saved workspace")
+            let tab = ComposeTabState(name: "Destination")
+            destination.composeTabs = [tab]
+            destination.activeComposeTabID = tab.id
+            try await Fixture.run(seeds: [original, destination]) { f in
+                let incumbent = f.makeWindow()
+                await incumbent.workspaceManager.awaitInitialized()
+                await incumbent.workspaceManager.awaitInitialWorkspaceActivationCompletion()
+                _ = try await f.awaitCaughtUpWithCatalogBaseline(incumbent)
+                let saved = try XCTUnwrap(incumbent.workspaceManager.workspace(withID: destination.id))
+                let session = AgentSession(id: UUID(), workspaceID: saved.id, composeTabID: tab.id, name: "Saved", agentKind: AgentProviderKind.claudeCode.rawValue)
+                _ = try await AgentSessionDataService.shared.saveAgentSession(session, for: saved)
+                let registry = WindowStatesManager.makeForTesting(windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent("session-race-\(UUID()).json"))
+                incumbent.windowStatesManager = registry
+                registry.registerWindowState(incumbent)
+                let native = CloseProbeWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 240), styleMask: [.titled], backing: .buffered, defer: false)
+                var transient: WindowState?
+                AppWindowOpener.shared.installCorrelatedMainWindow { requestID in
+                    let opened = f.makeWindow(openRequestID: requestID, windowStatesManager: registry)
+                    transient = opened
+                    let hold = f.holdInitialResolution(opened.workspaceManager)
+                    registry.registerWindowState(opened)
+                    _ = f.startOwned {
+                        let result = await incumbent.workspaceManager.requestWorkspaceSwitch(to: saved, silent: true)
+                        XCTAssertTrue(result.didSwitch)
+                        hold.gate.release()
+                    }
+                }
+                defer {
+                    AppWindowOpener.shared.resetForTesting()
+                    if let transient {
+                        transient.attachWindow(nil)
+                        registry.unregisterWindowState(transient)
+                    }
+                    registry.unregisterWindowState(incumbent)
+                }
+                registry.loadWindowRestoreSessionIfNeeded()
+                let router = AppDeepLinkRouter(windowStatesManager: registry, workspaceStore: f.runtime.workspaceStore)
+                let url = try XCTUnwrap(URL(string: "repoprompt-ce://agent/session?workspace_id=\(saved.id)&session_id=\(session.id)"))
+                await router.route(url: url)
+                let opened = try XCTUnwrap(transient)
+                XCTAssertEqual(incumbent.workspaceManager.activeWorkspaceID, destination.id)
+                XCTAssertEqual(incumbent.agentModeViewModel.sessions[tab.id]?.activeAgentSessionID, session.id)
+                XCTAssertNotEqual(opened.workspaceManager.activeWorkspaceID, destination.id)
+                // Registration can precede deferred native attachment. The cleanup intent must survive.
+                XCTAssertEqual(native.closeRequests, 0)
+                opened.attachWindow(native)
+                XCTAssertEqual(native.closeRequests, 1)
+            }
+        }
+
         func testTablessSessionRestoresStashedTabWithoutAnAttachedRuntime() async throws {
             let original = Fixture.model(id: Fixture.defaultID, name: "Default", isSystem: true)
             var workspace = Fixture.model(id: Fixture.requestedID, name: "Saved workspace")
@@ -607,6 +664,7 @@ import XCTest
             try await Fixture.run(seeds: [original, workspace]) { f in
                 let first = f.makeWindow()
                 let second = f.makeWindow()
+                second.workspaceManager.allowsLegacyDuplicateWorkspaceForTesting = true
                 let registry = WindowStatesManager.makeForTesting(
                     windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent("ambiguous-session-link-\(UUID()).json")
                 )
@@ -2036,7 +2094,8 @@ import XCTest
 
         func testWorkspaceColorsRestoreAcrossThirtyFiveWindows() async throws {
             let colors = WorkspaceColor.allCases.map { Optional($0.rawValue) } + [nil, "future-color"]
-            let coloredSeeds = colors.enumerated().map { index, color in
+            let coloredSeeds = (0 ..< 35).map { index in
+                let color = colors[index % colors.count]
                 let suffix = String(format: "%012d", index + 100)
                 let id = UUID(uuidString: "C0100000-0000-0000-0000-" + suffix)!
                 var model = Fixture.model(id: id, name: "Color fixture \(index)")
@@ -2044,7 +2103,7 @@ import XCTest
                 return model
             }
             let seeds = Fixture.standardSeeds.filter(\.isSystemWorkspace) + coloredSeeds
-            let targets = coloredSeeds + coloredSeeds + [coloredSeeds[0], coloredSeeds[6], coloredSeeds[13]]
+            let targets = coloredSeeds
             XCTAssertEqual(targets.count, 35)
             try await Fixture.run(seeds: seeds) { f in
                 let restores = targets.map { target in
@@ -2091,6 +2150,7 @@ import XCTest
                         try await f.wait(resolved)
                     }
                     XCTAssertEqual(window.workspaceSticker.state, .init(workspaceID: target.id, color: expected))
+                    XCTAssertEqual(window.workspaceManager.workspace(withID: edited.id)?.workspaceColor, .blue)
                 }
                 for target in coloredSeeds {
                     let document = try Data(contentsOf: f.workspaceURL(for: target))
@@ -5083,9 +5143,13 @@ import XCTest
 
                 manager.setCatalogRecordDecodeFailureForTesting(nil)
                 let recovered = await manager.consolidateDuplicateWorkspaces()
-                XCTAssertEqual(recovered.groupsConsolidated, 1, "decoded known-group cleanup still works: \(recovered)")
-                XCTAssertEqual(manager.activeWorkspaceID, canonical.id)
-                try await f.wait(chatRestoreEntered)
+                XCTAssertEqual(recovered.groupsDetected, 1)
+                XCTAssertEqual(recovered.groupsConsolidated, 0, "an occupied canonical workspace must not displace the duplicate window")
+                XCTAssertTrue(recovered.reassignedWindowIDs.isEmpty)
+                XCTAssertTrue(recovered.retiredWorkspaceIDs.isEmpty)
+                XCTAssertTrue(recovered.skipped.contains { $0.workspaceID == duplicate.id && $0.reason.contains("already open or opening") })
+                XCTAssertEqual(manager.activeWorkspaceID, duplicate.id)
+                XCTAssertEqual(canonicalManager.activeWorkspaceID, canonical.id)
             }
         }
 
