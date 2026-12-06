@@ -754,14 +754,7 @@ struct AgentSessionLinkMCPToolService {
             "notice": .string(Self.untrustedContentNotice),
             "link_set_revision": .int(Int(clamping: inventory.linkSetRevision)),
             "items": .array(page.map { item in
-                .object([
-                    "link_id": .string(item.linkID.uuidString),
-                    "session_id": .string(item.targetSessionID.uuidString),
-                    "name": AgentMCPToolHelpers.stringOrNull(item.displayName),
-                    "capabilities": .array(item.capabilityNames.map { .string($0) }),
-                    "managed": .bool(item.capabilities.contains(.manage)),
-                    "created_by_you": .bool(createdByYou.contains(item.targetSessionID))
-                ])
+                AgentSessionLinkResponseRenderer.inventoryItemValue(item, createdByYou: createdByYou.contains(item.targetSessionID))
             }),
             "has_more": .bool(hasMore),
             "next_cursor": hasMore
@@ -845,6 +838,9 @@ struct AgentSessionLinkMCPToolService {
                 "auto_wake_snooze": AgentSessionLinkResponseRenderer
                     .autoWakeSnoozeValue(snoozes[state.sessionID])
             ]
+            if let url = AgentSessionLookupDeepLinkRoute.canonicalSessionURL(workspaceID: state.targetWorkspaceID, sessionID: state.sessionID) {
+                payload["deep_link"] = .string(url.absoluteString)
+            }
             payload.merge(AgentSessionLinkResponseRenderer.pendingSendFields(
                 pendingSends[state.sessionID] ?? .empty,
                 targetSessionID: state.sessionID
@@ -2079,6 +2075,21 @@ enum AgentSessionLinkResponseRenderer {
         ])
     }
 
+    static func inventoryItemValue(_ item: DomainAgentSessionLinkInventoryItem, createdByYou: Bool) -> Value {
+        var fields: [String: Value] = [
+            "link_id": .string(item.linkID.uuidString),
+            "session_id": .string(item.targetSessionID.uuidString),
+            "name": AgentMCPToolHelpers.stringOrNull(item.displayName),
+            "capabilities": .array(item.capabilityNames.map { .string($0) }),
+            "managed": .bool(item.capabilities.contains(.manage)),
+            "created_by_you": .bool(createdByYou)
+        ]
+        if let url = AgentSessionLookupDeepLinkRoute.canonicalSessionURL(workspaceID: item.targetWorkspaceID, sessionID: item.targetSessionID) {
+            fields["deep_link"] = .string(url.absoluteString)
+        }
+        return .object(fields)
+    }
+
     static func targetEntryValue(
         _ state: DomainAgentSessionLinkTargetState,
         pendingSend projection: AgentSessionLinkPendingSendProjection = .empty
@@ -2088,6 +2099,9 @@ enum AgentSessionLinkResponseRenderer {
             "snapshot": snapshotValue(state),
             "wait_cursor": .string(state.waitCursor)
         ]
+        if let url = AgentSessionLookupDeepLinkRoute.canonicalSessionURL(workspaceID: state.targetWorkspaceID, sessionID: state.sessionID) {
+            payload["deep_link"] = .string(url.absoluteString)
+        }
         payload.merge(
             pendingSendFields(projection, targetSessionID: state.sessionID)
         ) { _, new in new }
@@ -2513,6 +2527,9 @@ enum AgentSessionLinkResponseRenderer {
             if let state = result.targets.first {
                 payload["snapshot"] = snapshotValue(state)
                 payload["wait_cursor"] = .string(state.waitCursor)
+                if let url = AgentSessionLookupDeepLinkRoute.canonicalSessionURL(workspaceID: state.targetWorkspaceID, sessionID: state.sessionID) {
+                    payload["deep_link"] = .string(url.absoluteString)
+                }
                 if let managedTargets {
                     payload["managed"] = .bool(managedTargets.contains(state.sessionID))
                 }

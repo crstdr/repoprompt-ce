@@ -240,6 +240,19 @@ struct AgentOversightDeepLinkOperation: Hashable {
 }
 
 struct AgentSessionLookupDeepLinkRoute: Equatable {
+    static func canonicalSessionURL(workspaceID: UUID?, sessionID: UUID) -> URL? {
+        guard let workspaceID else { return nil }
+        var components = URLComponents()
+        components.scheme = AppDeepLinkURLScheme.canonical
+        components.host = "agent"
+        components.path = "/session"
+        components.queryItems = [
+            URLQueryItem(name: AppDeepLinkRouteQueryItem.workspaceID, value: workspaceID.uuidString),
+            URLQueryItem(name: AppDeepLinkRouteQueryItem.sessionID, value: sessionID.uuidString)
+        ]
+        return components.url
+    }
+
     let opensWorkspace: Bool
     let workspaceID: UUID
     let sessionID: UUID
