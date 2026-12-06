@@ -1637,6 +1637,14 @@ import XCTest
             try await exerciseCompactSelfNoopReturnedProof(.revisions)
         }
 
+        func testCompactCatalogPublishesOfferAtResponseCommit() async throws {
+            try await exerciseCompactSelfNoopReturnedProof(.responseCommit)
+        }
+
+        func testCompactCatalogRejectsUncommittedResponse() async throws {
+            try await exerciseCompactSelfNoopReturnedProof(.responseCommitRejected)
+        }
+
         func testCompactSelfNoopReturnedProofRejectsDisabledTool() async throws {
             try await exerciseCompactSelfNoopReturnedProof(.disabledTool)
         }
@@ -1662,7 +1670,7 @@ import XCTest
         }
 
         private enum CompactSelfNoopProofChange {
-            case revisions, disabledTool, disabledMCP, removedLink, expiry, expiryClamping, liveExpiryClamping
+            case revisions, responseCommit, responseCommitRejected, disabledTool, disabledMCP, removedLink, expiry, expiryClamping, liveExpiryClamping
         }
 
         private func exerciseCompactSelfNoopReturnedProof(_ change: CompactSelfNoopProofChange) async throws {
@@ -1739,6 +1747,40 @@ import XCTest
                     XCTAssertTrue(wrapperBaseline)
 
                     switch change {
+                    case .responseCommit, .responseCommitRejected:
+                        let gate = TestReleaseFence(name: "Catalog response awaiting commitment")
+                        await manager.debugSetBeforeCatalogResponseCommitForTesting { await gate.enterAndWait() }
+                        let list = Task { try await observer.endpoint.client.request(method: "tools/list", params: [:], timeoutSeconds: 5) }
+                        do {
+                            guard await gate.waitUntilEntered() else { throw CancellationError() }
+                            let pending = await manager.debugRunCatalogProjection(for: observer.runID)
+                            XCTAssertEqual(pending, offer, "The pending response must not publish new offer evidence")
+                            if change == .responseCommitRejected { ServerNetworkManager.catalogAdvertisementDidChange() }
+                            gate.release()
+                            let response = try await list.value
+                            let current = await manager.debugRunCatalogProjection(for: observer.runID)
+                            if change == .responseCommitRejected {
+                                let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(response.rawJSON.utf8)) as? [String: Any])
+                                XCTAssertEqual((object["id"] as? NSNumber)?.intValue, response.id)
+                                XCTAssertNil(object["result"])
+                                let error = try XCTUnwrap(object["error"] as? [String: Any])
+                                XCTAssertTrue((error["message"] as? String)?.contains("Please retry") == true)
+                                XCTAssertEqual(current, offer, "A rejected response must not publish a replacement observation")
+                            } else {
+                                let responseResult = try XCTUnwrap(Self.responseObject(from: response)["result"] as? [String: Any])
+                                let responseTools = try XCTUnwrap(responseResult["tools"] as? [[String: Any]])
+                                let committedTools = try JSONDecoder().decode([MCP.Tool].self, from: JSONSerialization.data(withJSONObject: responseTools))
+                                let committed = try XCTUnwrap(current)
+                                XCTAssertGreaterThan(committed.projectionRevision, offer.projectionRevision)
+                                XCTAssertEqual(committed.returnedCatalog, Dictionary(grouping: committedTools, by: \.name))
+                            }
+                        } catch {
+                            gate.release()
+                            _ = try? await list.value
+                            await manager.debugSetBeforeCatalogResponseCommitForTesting(nil)
+                            throw error
+                        }
+                        await manager.debugSetBeforeCatalogResponseCommitForTesting(nil)
                     case .revisions:
                         let existing = await runtime.toolRegistry.resolve(toolName: MCPWindowToolName.agentSessionLink, scope: .window(id: route.observerEndpoint.windowID))
                         let binding = try XCTUnwrap(existing?.binding)
@@ -1990,6 +2032,50 @@ import XCTest
                 let restored = await manager.debugRunCatalogProjection(for: agent.runID)
                 XCTAssertTrue(try XCTUnwrap(restored).isReady)
                 XCTAssertGreaterThan(try XCTUnwrap(restored).projectionRevision, try XCTUnwrap(withdrawn).projectionRevision)
+            }
+        }
+
+        func testCompactRelistCommitsWrapperReadinessAfterNotification() async throws {
+            try await withReadyCompactSocket { manager, agent, route in
+                await manager.setEnabled(false)
+                _ = try await agent.endpoint.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                await manager.setEnabled(true)
+                let withdrawn = await manager.debugRunCatalogProjection(for: agent.runID)
+                XCTAssertFalse(try XCTUnwrap(withdrawn).isReady)
+                let expectedGate = TestReleaseFence(name: "Compact relist sampling")
+                let commitGate = TestReleaseFence(name: "Compact relist response commitment")
+                await manager.debugSetAfterExpectedCatalogSurfaceForTesting { await expectedGate.enterAndWait() }
+                await manager.debugSetBeforeCatalogResponseCommitForTesting { await commitGate.enterAndWait() }
+                let list = Task { try await agent.endpoint.client.request(method: "tools/list", params: [:], timeoutSeconds: 5) }
+                do {
+                    guard await expectedGate.waitUntilEntered() else { throw CancellationError() }
+                    await manager.debugSetAfterExpectedCatalogSurfaceForTesting(nil)
+                    await manager.notifyToolListChangedForAgentSession(agent.sessionID, forceRelist: true)
+                    expectedGate.release()
+                    guard await commitGate.waitUntilEntered() else { throw CancellationError() }
+                    let pending = await manager.debugRunCatalogProjection(for: agent.runID)
+                    XCTAssertEqual(pending, withdrawn)
+                    commitGate.release()
+                    let wire = try await list.value
+                    let result = try XCTUnwrap(Self.responseObject(from: wire)["result"] as? [String: Any])
+                    XCTAssertFalse(try XCTUnwrap(result["tools"] as? [[String: Any]]).isEmpty)
+                    try await AsyncTestWait.waitUntil("Committed wrapper readiness refresh") {
+                        await manager.debugRunCatalogProjection(for: agent.runID)?.isReady == true
+                    }
+                    let restored = await manager.debugRunCatalogProjection(for: agent.runID)
+                    XCTAssertEqual(restored?.routeToken, route)
+                    XCTAssertGreaterThan(try XCTUnwrap(restored).projectionRevision, try XCTUnwrap(withdrawn).projectionRevision)
+                    XCTAssertNil(restored?.returnedCatalog, "The notification-fenced list supplies wrapper reachability, not exact offer evidence")
+                } catch {
+                    expectedGate.release()
+                    commitGate.release()
+                    _ = try? await list.value
+                    await manager.debugSetAfterExpectedCatalogSurfaceForTesting(nil)
+                    await manager.debugSetBeforeCatalogResponseCommitForTesting(nil)
+                    throw error
+                }
+                await manager.debugSetAfterExpectedCatalogSurfaceForTesting(nil)
+                await manager.debugSetBeforeCatalogResponseCommitForTesting(nil)
             }
         }
 

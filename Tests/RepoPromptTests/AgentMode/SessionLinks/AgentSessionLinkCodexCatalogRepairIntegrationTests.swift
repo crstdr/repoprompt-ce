@@ -1984,10 +1984,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             XCTAssertEqual(content.count, 1)
             XCTAssertEqual(content.first?["type"] as? String, "text")
             let text = try XCTUnwrap(content.first?["text"] as? String)
-            XCTAssertTrue(text.hasPrefix("```json\n"))
-            XCTAssertTrue(text.hasSuffix("\n```"))
-            let body = String(text.dropFirst("```json\n".count).dropLast("\n```".count))
-            let decoded = try JSONDecoder().decode(Value.self, from: Data(body.utf8))
+            let decoded = try JSONDecoder().decode(Value.self, from: Data(text.utf8))
             XCTAssertEqual(decoded, .object(["result": .string("done")]), "Exact body, decoded through unchanged generic MCP envelope")
         }
 

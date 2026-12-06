@@ -3757,6 +3757,11 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         return try? AgentSessionLinkCatalogSurface.fingerprint(tools)
     }
 
+    private struct RunCatalogListCompletion {
+        let needsRelist: Bool
+        var commitList: ((isolated ServerNetworkManager) -> AgentSessionLinkRunCatalogProjection?)? = nil
+    }
+
     @discardableResult
     private func completeRunCatalogObservation(
         connectionID: UUID,
@@ -3767,10 +3772,11 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         returnedCatalog: [String: [MCP.Tool]]? = nil,
         offerInputs: MCPRunCatalogOfferInputs? = nil,
         offerExpiresAt: Date? = nil,
-        catalogStartWatermark: UInt64? = nil
-    ) async -> Bool {
+        catalogStartWatermark: UInt64? = nil,
+        catalogStartProjectionRevision: UInt64? = nil
+    ) async -> RunCatalogListCompletion {
         guard let incarnation = capturedIncarnation ?? runCatalogSocketIncarnation(for: connectionID),
-              runCatalogSocketIsCurrent(incarnation) else { return false }
+              runCatalogSocketIsCurrent(incarnation) else { return .init(needsRelist: false) }
         let runID = initialRouteToken?.runID ?? runIDByConnectionID[connectionID]
         let synthetic = capturedIncarnation == nil
         let actualSelfNoop = returnedCatalog?[MCPWindowToolName.selfNoop]
@@ -3801,7 +3807,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                     hasAnyActiveLink: observation.hasAnyActiveLink, hasActiveOutboundLink: observation.hasActiveOutboundLink,
                     expectedSurface: keepsWrappers ? observation.expectedSurface : nil,
                     returnedSurface: keepsWrappers ? observation.returnedSurface : nil,
-                    supersedesWaiters: false, origin: keepsWrappers ? .completeList : .invalidation, recordsCompletedList: true
+                    supersedesWaiters: false, origin: keepsWrappers ? .completeList : .invalidation
                 )
             }
         }
@@ -3809,7 +3815,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         guard let runID, runIDByConnectionID[connectionID] == runID,
               synthetic || initialRouteToken?.runID == runID else {
             await withdrawContradictedObservation()
-            return false
+            return .init(needsRelist: false)
         }
 
         let initialRevision = runCatalogObservationByRunID[runID]?.projectionRevision ?? 0
@@ -3827,11 +3833,30 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         #if DEBUG
             await debugAfterExpectedCatalogSurfaceForTesting?()
         #endif
-        guard runCatalogSocketIsCurrent(incarnation) else { return false }
+        guard runCatalogSocketIsCurrent(incarnation) else { return .init(needsRelist: false) }
         withdrawContradictedWarmEvidence()
         guard runIDByConnectionID[connectionID] == runID else {
             await withdrawContradictedObservation()
-            return false
+            return .init(needsRelist: false)
+        }
+        // Defer actual-list publication to the successful response boundary. The same
+        // run-local fences apply whether the response carries definitions or just fingerprints.
+        func stageList(
+            route: AgentSessionLinkRunCatalogRouteToken, needsRelist: Bool,
+            publish: @escaping (isolated ServerNetworkManager) -> AgentSessionLinkRunCatalogProjection?
+        ) -> RunCatalogListCompletion {
+            let watermark = runCatalogCausalWatermarkByRunID[runID]
+            let advertisement = Self.catalogAdvertisementRevision
+            let enabled = isEnabledState
+            return .init(needsRelist: needsRelist, commitList: { manager in
+                guard manager.runCatalogSocketIsCurrent(incarnation), manager.runIDByConnectionID[connectionID] == runID,
+                      manager.isCurrentCatalogRouteToken(route), manager.isEnabledState == enabled,
+                      manager.runCatalogCausalWatermarkByRunID[runID] == watermark,
+                      manager.pendingPolicyApplicationIDByRunID[runID] == nil,
+                      manager.pendingPolicyApplicationIDByConnectionID[connectionID] == nil,
+                      Self.catalogAdvertisementRevision == advertisement else { return nil }
+                return publish(manager)
+            })
         }
         let currentObservation = runCatalogObservationByRunID[runID]
         let hasNewerObservation = (currentObservation?.projectionRevision ?? 0) > initialRevision
@@ -3842,18 +3867,26 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         // A newer unknown/successor route must not be overwritten by this old completion either.
         let routeIsCurrent = routeTokensAgree && isCurrentCatalogRouteToken(finalSnapshot?.routeToken)
             && (!hasNewerObservation || currentObservation?.routeToken == finalSnapshot?.routeToken)
-        let expectedSurface = hasNewerObservation ? currentObservation?.expectedSurface : computedSurface
-        let liveAnyLinkPresence = hasNewerObservation ? currentObservation?.hasAnyActiveLink : finalSnapshot?.hasAnyActiveLink
-        let liveOutboundPresence = hasNewerObservation ? currentObservation?.hasActiveOutboundLink : finalSnapshot?.hasActiveOutboundLink
-        let liveCatalogPresence = liveAnyLinkPresence == true || finalSnapshot?.hasActivatedOverseer == true
-        let membershipAgrees = returnedSurface.map { $0 == expectedSurface }
-            ?? (liveCatalogPresence == returnedSessionLinkPresence)
         // A list that began before a newer publication cannot supply positive tool evidence.
         // Causal qualification is local to the run, independently of delivery ordering.
         let catalogIsCurrent = completionWatermark.map {
             runCatalogCausalWatermarkByRunID[runID] == $0
         } ?? synthetic
         let currentRouteToken = currentObservation?.routeToken
+        // A late noncompact list records what the client received, but cannot restore
+        // cached definitions invalidated by a newer publication on the same route.
+        let mergesLateSurface = !synthetic && !wantsCompactToolCatalog(connectionID)
+            && routeIsCurrent && !catalogIsCurrent && currentRouteToken == initialRouteToken
+            && returnedSurface != nil
+            && pendingPolicyApplicationIDByRunID[runID] == nil && pendingPolicyApplicationIDByConnectionID[connectionID] == nil
+            && catalogStartProjectionRevision.map { (currentObservation?.projectionRevision ?? 0) > $0 } == true
+        let preservesNewerExpectation = hasNewerObservation || mergesLateSurface
+        let expectedSurface = preservesNewerExpectation ? currentObservation?.expectedSurface : computedSurface
+        let liveAnyLinkPresence = preservesNewerExpectation ? currentObservation?.hasAnyActiveLink : finalSnapshot?.hasAnyActiveLink
+        let liveOutboundPresence = preservesNewerExpectation ? currentObservation?.hasActiveOutboundLink : finalSnapshot?.hasActiveOutboundLink
+        let liveCatalogPresence = liveAnyLinkPresence == true || finalSnapshot?.hasActivatedOverseer == true
+        let membershipAgrees = returnedSurface.map { $0 == expectedSurface }
+            ?? (liveCatalogPresence == returnedSessionLinkPresence)
         // The currently authoritative successor may replace a preserved unready predecessor.
         // A late predecessor completion still fails `routeIsCurrent` and cannot overwrite a
         // successor observation it does not own.
@@ -3866,34 +3899,28 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         let hasExactWrapperPair = MCPCompactToolCatalog.hasExactWrapperPair(returnedCatalog?.values.flatMap(\.self) ?? [])
         let compactLinkOffered = offerIsCurrent && membershipAgrees && compactTargetIsEligible && hasExactWrapperPair
         let observedSelfNoop = currentObservation?.returnedCatalog?[MCPWindowToolName.selfNoop]
-        if !synthetic, let observation = currentObservation, currentRouteToken == initialRouteToken,
-           routeIsCurrent,
+        let contradictsObservedSelfNoop = !offerIsCurrent && observedSelfNoop != nil && observedSelfNoop != actualSelfNoop
+        if !synthetic, !mergesLateSurface, let observation = currentObservation, currentRouteToken == initialRouteToken,
+           routeIsCurrent, let initialRouteToken,
            (wantsCompactToolCatalog(connectionID) && !hasExactWrapperPair && observation.origin == .completeList
-               || !offerIsCurrent && observedSelfNoop != nil && observedSelfNoop != actualSelfNoop)
+               || contradictsObservedSelfNoop)
         {
             let keepsWrappers = hasExactWrapperPair && observation.origin == .completeList && isEnabledState
-            await publishRunCatalogObservation(
-                runID: runID, routeToken: initialRouteToken,
-                hasAgentSessionLink: nil, hasCompactAgentSessionLink: keepsWrappers && observation.hasCompactAgentSessionLink,
-                compactLinkExpiresAt: keepsWrappers ? observation.compactLinkExpiresAt : nil,
-                hasAnyActiveLink: observation.hasAnyActiveLink, hasActiveOutboundLink: observation.hasActiveOutboundLink,
-                expectedSurface: keepsWrappers ? observation.expectedSurface : nil,
-                returnedSurface: keepsWrappers ? observation.returnedSurface : nil,
-                supersedesWaiters: false, origin: keepsWrappers ? .completeList : .invalidation, recordsCompletedList: true
-            )
-            return isEnabledState && runCatalogSocketIsCurrent(incarnation) && isCurrentCatalogRouteToken(initialRouteToken)
+            return stageList(route: initialRouteToken, needsRelist: isEnabledState) { manager in
+                manager.prepareRunCatalogObservation(
+                    runID: runID, routeToken: initialRouteToken,
+                    hasAgentSessionLink: nil, hasCompactAgentSessionLink: keepsWrappers && observation.hasCompactAgentSessionLink,
+                    compactLinkExpiresAt: keepsWrappers ? observation.compactLinkExpiresAt : nil,
+                    hasAnyActiveLink: observation.hasAnyActiveLink, hasActiveOutboundLink: observation.hasActiveOutboundLink,
+                    expectedSurface: keepsWrappers ? observation.expectedSurface : nil,
+                    returnedSurface: keepsWrappers ? observation.returnedSurface : nil,
+                    origin: keepsWrappers ? .completeList : .invalidation, recordsCompletedList: true
+                )
+            }
         }
         // An overlapping older list cannot retract the same live wrapper offer.
         let preservesNewerCompactOffer = hasNewerObservation && currentRouteToken == initialRouteToken
             && wantsCompactToolCatalog(connectionID) && currentObservation?.returnedSurface == returnedSurface
-        // A subsequent uncertain or ambiguous list cannot carry an earlier offer into another turn.
-        if let transport = physicalWarmTransports[connectionID],
-           offerIsCurrent, ownsObservation, !preservesNewerCompactOffer,
-           let route = finalSnapshot?.routeToken, transport.route.hasSameClientIncarnation(as: route),
-           let offerInputs, let tool = exactSelfNoopOffer(returnedCatalog, inputs: offerInputs, expiresAt: offerExpiresAt, connectionID: connectionID)
-        {
-            physicalWarmSelfNoopEvidence[connectionID] = .init(route: route, tool: tool, inputs: offerInputs, expiresAt: offerExpiresAt)
-        }
         let canPublishWrapperFallback = !synthetic && routeIsCurrent && !catalogIsCurrent && hasExactWrapperPair
             && isEnabledState && wantsCompactToolCatalog(connectionID)
             && pendingPolicyApplicationIDByRunID[runID] == nil && pendingPolicyApplicationIDByConnectionID[connectionID] == nil
@@ -3901,14 +3928,46 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                 || (currentObservation?.origin == .invalidation && completionWatermark.map { start in
                     currentObservation?.lastCompletedListWatermark.map { $0 <= start } ?? true
                 } == true))
-        if canPublishWrapperFallback {
-            await publishRunCatalogObservation(
-                runID: runID, routeToken: initialRouteToken, hasAgentSessionLink: nil,
-                hasAnyActiveLink: nil, hasActiveOutboundLink: nil,
-                expectedSurface: returnedSurface, returnedSurface: returnedSurface,
-                supersedesWaiters: false, origin: .completeList, recordsCompletedList: true
-            )
-        } else if ownsObservation, catalogIsCurrent, !preservesNewerCompactOffer {
+        if canPublishWrapperFallback, let initialRouteToken {
+            return stageList(route: initialRouteToken, needsRelist: !membershipAgrees) { manager in
+                manager.prepareRunCatalogObservation(
+                    runID: runID, routeToken: initialRouteToken, hasAgentSessionLink: nil,
+                    expectedSurface: returnedSurface, returnedSurface: returnedSurface,
+                    origin: .completeList, recordsCompletedList: true
+                )
+            }
+        } else if ownsObservation, catalogIsCurrent || mergesLateSurface, !preservesNewerCompactOffer {
+            if !synthetic, routeIsCurrent, let route = finalSnapshot?.routeToken {
+                let qualifiedInputs = offerIsCurrent ? offerInputs : nil
+                let warmTool = qualifiedInputs.flatMap {
+                    exactSelfNoopOffer(returnedCatalog, inputs: $0, expiresAt: offerExpiresAt, connectionID: connectionID)
+                }
+                let compactExpiry = compactLinkOffered ? compactSample?.offerExpiry : nil
+                let needsRelist = !membershipAgrees || (mergesLateSurface && isEnabledState && contradictsObservedSelfNoop)
+                return stageList(route: route, needsRelist: needsRelist) { manager in
+                    if let qualifiedInputs {
+                        guard qualifiedInputs.advertisementRevision == Self.catalogAdvertisementRevision,
+                              offerExpiresAt.map({ Date() < $0 }) ?? true else { return nil }
+                        if let transport = manager.physicalWarmTransports[connectionID],
+                           transport.route.hasSameClientIncarnation(as: route), let warmTool {
+                            manager.physicalWarmSelfNoopEvidence[connectionID] = .init(route: route, tool: warmTool, inputs: qualifiedInputs, expiresAt: offerExpiresAt)
+                        }
+                    }
+                    return manager.prepareRunCatalogObservation(
+                        runID: runID, routeToken: route,
+                        hasAgentSessionLink: membershipAgrees ? returnedSessionLinkPresence : nil,
+                        hasCompactAgentSessionLink: compactLinkOffered,
+                        compactLinkExpiresAt: compactExpiry,
+                        hasAnyActiveLink: liveAnyLinkPresence, hasActiveOutboundLink: liveOutboundPresence,
+                        expectedSurface: expectedSurface, returnedSurface: returnedSurface,
+                        returnedCatalog: membershipAgrees && qualifiedInputs != nil ? returnedCatalog : nil,
+                        offerInputs: membershipAgrees ? qualifiedInputs : nil,
+                        offerExpiresAt: membershipAgrees && qualifiedInputs != nil ? offerExpiresAt : nil,
+                        origin: membershipAgrees ? .completeList : .invalidation,
+                        recordsCompletedList: true
+                    )
+                }
+            }
             _ = await publishRunCatalogObservation(
                 runID: runID,
                 routeToken: routeIsCurrent ? finalSnapshot?.routeToken : currentRouteToken,
@@ -3919,11 +3978,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                 hasActiveOutboundLink: routeIsCurrent ? liveOutboundPresence : nil,
                 expectedSurface: routeIsCurrent ? expectedSurface : nil,
                 returnedSurface: routeIsCurrent ? returnedSurface : nil,
-                returnedCatalog: offerIsCurrent && membershipAgrees ? returnedCatalog : nil,
-                offerInputs: offerIsCurrent && membershipAgrees ? offerInputs : nil,
-                offerExpiresAt: offerIsCurrent && membershipAgrees ? offerExpiresAt : nil,
-                supersedesWaiters: false, origin: synthetic ? .syntheticDebug : (routeIsCurrent && membershipAgrees ? .completeList : .invalidation),
-                recordsCompletedList: !synthetic
+                supersedesWaiters: false, origin: synthetic ? .syntheticDebug : .invalidation
             )
         } else if !synthetic, routeIsCurrent, !membershipAgrees, let actual = returnedSurface,
                   let initialRouteToken, runCatalogSocketIsCurrent(incarnation) {
@@ -3940,17 +3995,19 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                Self.catalogAdvertisementRevision == repairAdvertisement, isEnabledState == repairEnabled,
                pendingPolicyApplicationIDByRunID[runID] == nil, pendingPolicyApplicationIDByConnectionID[connectionID] == nil
             {
-                await publishRunCatalogObservation(
-                    runID: runID, routeToken: initialRouteToken, hasAgentSessionLink: nil,
-                    hasAnyActiveLink: freshSnapshot?.hasAnyActiveLink, hasActiveOutboundLink: freshSnapshot?.hasActiveOutboundLink,
-                    expectedSurface: freshExpected, returnedSurface: actual, supersedesWaiters: false, origin: .invalidation,
-                    recordsCompletedList: true
-                )
+                return stageList(route: initialRouteToken, needsRelist: true) { manager in
+                    manager.prepareRunCatalogObservation(
+                        runID: runID, routeToken: initialRouteToken, hasAgentSessionLink: nil,
+                        hasAnyActiveLink: freshSnapshot?.hasAnyActiveLink, hasActiveOutboundLink: freshSnapshot?.hasActiveOutboundLink,
+                        expectedSurface: freshExpected, returnedSurface: actual, origin: .invalidation,
+                        recordsCompletedList: true
+                    )
+                }
             }
         }
 
-        return routeIsCurrent && !membershipAgrees && runCatalogSocketIsCurrent(incarnation)
-            && isCurrentCatalogRouteToken(initialRouteToken)
+        return .init(needsRelist: routeIsCurrent && (!membershipAgrees || (mergesLateSurface && isEnabledState && contradictsObservedSelfNoop))
+            && runCatalogSocketIsCurrent(incarnation) && isCurrentCatalogRouteToken(initialRouteToken))
     }
 
     private func exactSelfNoopOffer(
@@ -13055,6 +13112,10 @@ actor ServerNetworkManager: MCPServerConnectionHost {
             debugBeforeCompactRefusalRecordingForTesting = hook
         }
 
+        func debugSetBeforeCatalogResponseCommitForTesting(_ hook: (@Sendable () async -> Void)?) {
+            debugBeforeCatalogResponseCommitForTesting = hook
+        }
+
         func debugSetBeforeCompactReadinessPublicationForTesting(_ hook: (@Sendable () async -> Void)?) {
             debugBeforeCompactReadinessPublicationForTesting = hook
         }
@@ -13373,6 +13434,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         }
 
         private var debugAfterExpectedCatalogSurfaceForTesting: (@Sendable () async -> Void)?
+        private var debugBeforeCatalogResponseCommitForTesting: (@Sendable () async -> Void)?
         private var debugAfterBecomeOverseerProofRegistrationForTesting: (
             @Sendable (UUID, DomainAgentSessionLinkEndpointIdentity) async -> Void
         )?
@@ -16757,7 +16819,8 @@ actor ServerNetworkManager: MCPServerConnectionHost {
 
     private struct CompletedCatalogList {
         let result: ListTools.Result
-        let needsRelist: Bool
+        let completion: RunCatalogListCompletion
+        let hydrated: Bool
         let compact: Bool
         let runID: UUID?
         let shapingRoute: AgentSessionLinkRunCatalogRouteToken?
@@ -16772,16 +16835,38 @@ actor ServerNetworkManager: MCPServerConnectionHost {
             await requalifyWarmCatalogAfterList(incarnation: incarnation)
             throw error
         }
-        await requalifyWarmCatalogAfterList(incarnation: incarnation)
-        if runCatalogSocketIsCurrent(incarnation), runIDByConnectionID[incarnation.connectionID] == completed.runID {
-            if completed.needsRelist { await notifyToolListChanged(connectionID: incarnation.connectionID) }
-            else if completed.compact { await refreshCompactLinkReadiness(connectionID: incarnation.connectionID) }
+        func responseIsCurrent() -> Bool {
+            runCatalogSocketIsCurrent(incarnation) && runIDByConnectionID[incarnation.connectionID] == completed.runID
+                && (completed.shapingRoute == nil || isCurrentCatalogRouteToken(completed.shapingRoute))
         }
-        guard runCatalogSocketIsCurrent(incarnation), runIDByConnectionID[incarnation.connectionID] == completed.runID,
-              completed.shapingRoute == nil || isCurrentCatalogRouteToken(completed.shapingRoute) else {
-            throw MCPError.internalError("Tool catalog not ready. Please retry.")
+        if let commitList = completed.completion.commitList {
+            guard responseIsCurrent(), let projection = commitList(self) else {
+                await requalifyWarmCatalogAfterList(incarnation: incarnation)
+                throw MCPError.internalError("Tool catalog not ready. Please retry.")
+            }
+            // Commit and return without a suspension or another fallible check. Delivery is
+            // revision-ordered, and post-list refreshes independently qualify current ownership.
+            let needsRelist = completed.completion.needsRelist || completed.hydrated
+            let runID = completed.runID
+            let compact = completed.compact
+            Task {
+                await deliverRunCatalogObservation(projection)
+                await finishCatalogList(incarnation: incarnation, runID: runID, needsRelist: needsRelist, compact: compact)
+            }
+        } else {
+            await finishCatalogList(incarnation: incarnation, runID: completed.runID,
+                                    needsRelist: completed.completion.needsRelist || completed.hydrated, compact: completed.compact)
+            guard responseIsCurrent() else { throw MCPError.internalError("Tool catalog not ready. Please retry.") }
         }
         return completed.result
+    }
+
+    private func finishCatalogList(incarnation: RunCatalogSocketIncarnation, runID: UUID?, needsRelist: Bool, compact: Bool) async {
+        await requalifyWarmCatalogAfterList(incarnation: incarnation)
+        if runCatalogSocketIsCurrent(incarnation), runIDByConnectionID[incarnation.connectionID] == runID {
+            if needsRelist { await notifyToolListChanged(connectionID: incarnation.connectionID) }
+            else if compact { await refreshCompactLinkReadiness(connectionID: incarnation.connectionID) }
+        }
     }
 
     private func requalifyWarmCatalogAfterList(incarnation: RunCatalogSocketIncarnation) async {
@@ -16801,6 +16886,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         }
         let initialRunID = runIDByConnectionID[connectionID]
         let initialWatermark = initialRunID.map { currentOrInitializeRunCatalogCausalWatermark(for: $0) }
+        let initialProjectionRevision = initialRunID.map { runCatalogObservationByRunID[$0]?.projectionRevision ?? 0 }
         connectionLog("Handling ListTools request for \(connectionID)")
         let clientIdentifier = clientIdentifier(forConnection: connectionID)
 
@@ -16840,6 +16926,9 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         let catalogStartWatermark = initialRunID == nil
             ? offerRunID.map { currentOrInitializeRunCatalogCausalWatermark(for: $0) }
             : initialWatermark
+        let catalogStartProjectionRevision = initialRunID == nil
+            ? offerRunID.map { runCatalogObservationByRunID[$0]?.projectionRevision ?? 0 }
+            : initialProjectionRevision
         let resolvedOfferRoute: AgentSessionLinkRunCatalogRouteToken? = if let offerRunID {
             await authoritativeRunCatalogRouteToken(for: offerRunID)
         } else {
@@ -16965,7 +17054,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         #endif
         guard listOwnerIsCurrent() else { throw MCPError.internalError("Tool catalog not ready. Please retry.") }
         let returnedSessionLinkPresence = tools.contains { $0.name == MCPWindowToolName.agentSessionLink }
-        let needsRelist = try await completeRunCatalogObservation(
+        let completion = try await completeRunCatalogObservation(
             connectionID: connectionID,
             incarnation: incarnation,
             initialRouteToken: sessionLinkGrantSnapshot?.routeToken,
@@ -16975,11 +17064,18 @@ actor ServerNetworkManager: MCPServerConnectionHost {
             // Capture barriers and deadlines must belong to the exact route used for shaping.
             offerInputs: offerRoute == sessionLinkGrantSnapshot?.routeToken ? offerInputs : nil,
             offerExpiresAt: offerRoute == sessionLinkGrantSnapshot?.routeToken ? offerExpiresAt : nil,
-            catalogStartWatermark: catalogStartWatermark
+            catalogStartWatermark: catalogStartWatermark,
+            catalogStartProjectionRevision: catalogStartProjectionRevision
         )
+        #if DEBUG
+            if completion.commitList != nil, let beforeCommit = debugBeforeCatalogResponseCommitForTesting {
+                debugBeforeCatalogResponseCommitForTesting = nil
+                await beforeCommit()
+            }
+        #endif
         connectionLog("Returning \(tools.count) available tools for \(connectionID)")
         return CompletedCatalogList(
-            result: ListTools.Result(tools: tools), needsRelist: needsRelist || hydrated,
+            result: ListTools.Result(tools: tools), completion: completion, hydrated: hydrated,
             compact: compact, runID: offerRunID, shapingRoute: sessionLinkGrantSnapshot?.routeToken
         )
     }
@@ -17001,7 +17097,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                     && observation.returnedSurface == wrapperSurface
                 invalidations.append(prepareRunCatalogObservation(
                     runID: runID, routeToken: observation.routeToken, hasAgentSessionLink: nil,
-                    returnedSurface: retainsWrappers ? observation.returnedSurface : nil,
+                    returnedSurface: observation.returnedSurface,
                     origin: retainsWrappers ? .completeList : .invalidation
                 ))
             }
