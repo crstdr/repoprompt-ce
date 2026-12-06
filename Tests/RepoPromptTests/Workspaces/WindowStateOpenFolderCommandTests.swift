@@ -2508,6 +2508,13 @@ import XCTest
             receiver.workspaceManager.workspaces.append(workspace)
             let opened = await owner.workspaceManager.switchWorkspace(to: workspace, saveState: false)
             XCTAssertTrue(opened.didSwitch)
+            let native = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 240), styleMask: [.titled], backing: .buffered, defer: false)
+            owner.attachWindow(native)
+            native.orderOut(nil)
+            defer {
+                native.orderOut(nil)
+                owner.attachWindow(nil)
+            }
             receiver.promptManager.promptText = "untouched"
             var completions: [AppCommandExecutionResult] = []
             receiver.enqueueCommand(AppCommand(
@@ -2518,6 +2525,7 @@ import XCTest
             await owner.processCommands()
             XCTAssertEqual(completions, [.completed(workspaceID: workspace.id)])
             XCTAssertEqual(owner.promptManager.promptText, "forwarded")
+            XCTAssertTrue(native.isVisible)
             XCTAssertTrue(owner.workspaceFilesViewModel.selectedFiles.contains { $0.fullPath == file.path })
             XCTAssertEqual(receiver.promptManager.promptText, "untouched")
             XCTAssertNotEqual(receiver.workspaceManager.activeWorkspaceID, workspace.id)
@@ -2548,6 +2556,34 @@ import XCTest
             XCTAssertTrue(native.isVisible)
             XCTAssertEqual(owner.workspaceManager.activeWorkspaceID, workspace.id)
             XCTAssertNotEqual(receiver.workspaceManager.activeWorkspaceID, workspace.id)
+        }
+
+        func testLibraryDoesNotReportSuccessForAWindowDepartingWorkspace() async throws {
+            let owner = await makeWindow()
+            let receiver = await makeWindow()
+            let first = WorkspaceModel(name: "Departing", repoPaths: [try makeFolder(named: "Departing").path])
+            let second = WorkspaceModel(name: "Destination", repoPaths: [try makeFolder(named: "Destination").path])
+            owner.workspaceManager.workspaces.append(contentsOf: [first, second])
+            receiver.workspaceManager.workspaces.append(first)
+            let opened = await owner.workspaceManager.switchWorkspace(to: first, saveState: false)
+            XCTAssertTrue(opened.didSwitch)
+            let entered = expectation(description: "departing workspace switch before publication")
+            let gate = WindowFolderOpenCreationGate()
+            owner.workspaceManager.setWorkspaceSwitchBeforeActiveWorkspacePublicationHandlerForTesting { id in
+                guard id == second.id else { return }
+                entered.fulfill()
+                await gate.pauseUntilReleased()
+            }
+            let departure = Task { await owner.workspaceManager.switchWorkspace(to: second, saveState: false) }
+            await fulfillment(of: [entered], timeout: 5)
+            let attemptedOpen = await receiver.workspaceManager.openWorkspaceFromLibrary(first)
+            XCTAssertFalse(attemptedOpen.didSwitch)
+            await gate.release()
+            let result = await departure.value
+            owner.workspaceManager.setWorkspaceSwitchBeforeActiveWorkspacePublicationHandlerForTesting(nil)
+            XCTAssertTrue(result.didSwitch)
+            XCTAssertEqual(owner.workspaceManager.activeWorkspaceID, second.id)
+            XCTAssertNotEqual(receiver.workspaceManager.activeWorkspaceID, first.id)
         }
 
         func testCommandCenterOpenDestinationReusesExistingWindow() async throws {

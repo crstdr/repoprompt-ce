@@ -580,6 +580,34 @@ import XCTest
             }
         }
 
+        func testUnusedNavigationWindowCloseSurvivesStartupActivationAndAttachment() async throws {
+            final class CloseProbeWindow: NSWindow {
+                var onClose: (() -> Void)?
+                override func performClose(_ sender: Any?) { onClose?() }
+            }
+            try await Fixture.run { f in
+                let window = f.makeWindow()
+                let hold = f.holdInitialResolution(window.workspaceManager)
+                try await f.wait(hold.entered)
+                let close = Signal("unused navigation window closed after startup")
+                let native = CloseProbeWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 240), styleMask: [.titled], backing: .buffered, defer: false)
+                var closeRequests = 0
+                native.onClose = {
+                    closeRequests += 1
+                    close.fire()
+                }
+                defer { window.attachWindow(nil) }
+                window.closeUnusedNavigationWindow()
+                window.attachWindow(native)
+                XCTAssertEqual(closeRequests, 0)
+                hold.gate.release()
+                await window.workspaceManager.awaitInitialized()
+                await window.workspaceManager.awaitInitialWorkspaceActivationCompletion()
+                try await f.wait(close)
+                XCTAssertEqual(closeRequests, 1)
+            }
+        }
+
         func testTablessSessionRestoresStashedTabWithoutAnAttachedRuntime() async throws {
             let original = Fixture.model(id: Fixture.defaultID, name: "Default", isSystem: true)
             var workspace = Fixture.model(id: Fixture.requestedID, name: "Saved workspace")

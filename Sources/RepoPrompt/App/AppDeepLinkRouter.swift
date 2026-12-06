@@ -487,12 +487,11 @@ final class AppDeepLinkRouter {
 
         let candidates = windowStatesManager.allWindows
         let ordered = (candidates.filter { $0.windowID == route.windowID } + candidates.filter { $0.windowID != route.windowID })
-        let window: WindowState
+        var window: WindowState
         var transient: WindowState?
+        var keepTransient = false
         defer {
-            if let transient, transient.workspaceManager.activeWorkspaceID != id {
-                transient.closeUnusedNavigationWindow()
-            }
+            if !keepTransient { transient?.closeUnusedNavigationWindow() }
         }
         if let existing = ordered.first(where: showing) {
             window = existing
@@ -517,13 +516,15 @@ final class AppDeepLinkRouter {
         }
         guard eligible(window) else { return }
         if !showing(window) {
-            guard await window.workspaceManager.requestWorkspaceSwitch(
+            let switched = await window.workspaceManager.requestWorkspaceSwitch(
                 to: current, saveState: true, reason: "sessionLookupDeepLink", silent: true
-            ).didSwitch else {
-                _ = await navigateLive()
-                return
+            )
+            if !switched.didSwitch {
+                guard let existing = windowStatesManager.allWindows.first(where: showing) else { return }
+                window = existing
             }
         }
+        keepTransient = transient === window && showing(window)
         if await navigateLive() { return }
         guard showing(window), let active = window.workspaceManager.activeWorkspace,
               Self.matchesSavedCarrier(target, in: active) else { return }
@@ -588,15 +589,19 @@ final class AppDeepLinkRouter {
             guard !windowStatesManager.isTerminating, let opened = try? await windowStatesManager.openNewMainWindow(
                 deferringInitialAgentSystemWorkspaceRefresh: true, matchingRestoreWorkspaceID: id
             ) else { return nil }
+            var keepOpened = false
             defer {
                 opened.agentModeViewModel.finishInitialSystemWorkspaceSessionListRefreshDeferral()
-                if opened.workspaceManager.activeWorkspaceID != id { opened.closeUnusedNavigationWindow() }
+                if !keepOpened { opened.closeUnusedNavigationWindow() }
             }
             await opened.workspaceManager.awaitInitialized()
             await windowStatesManager.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: id, openedWindowID: opened.windowID)
             guard !windowStatesManager.isTerminating, !Task.isCancelled, !opened.isClosing,
                   windowStatesManager.allWindows.contains(where: { $0 === opened }) else { return nil }
-            if let existing = matchingWindow() { return existing }
+            if let existing = matchingWindow() {
+                keepOpened = existing === opened
+                return existing
+            }
             if !isShowing(opened) {
                 if let current = opened.workspaceManager.activeWorkspace, !current.isSystemWorkspace || !current.repoPaths.isEmpty {
                     return nil
@@ -605,6 +610,7 @@ final class AppDeepLinkRouter {
                     to: workspace, saveState: true, reason: "workspaceDeepLink", silent: true
                 )).didSwitch else { return matchingWindow() }
             }
+            keepOpened = true
             return opened
         }, show: { target in
             guard isShowing(target), !windowStatesManager.isTerminating, !Task.isCancelled else { return }

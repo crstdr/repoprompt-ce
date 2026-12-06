@@ -1195,9 +1195,10 @@ final class WindowRoutingService: Service {
         )
         agentOpen?.windowID = newWindow.windowID
         agentOpen?.window = newWindow
+        var keepNewWindow = false
         defer {
             newWindow.agentModeViewModel.finishInitialSystemWorkspaceSessionListRefreshDeferral()
-            if newWindow.workspaceManager.activeWorkspaceID != workspace.id { newWindow.closeUnusedNavigationWindow() }
+            if !keepNewWindow { newWindow.closeUnusedNavigationWindow() }
         }
         if agentOpen != nil {
             while !newWindow.workspaceManager.isInitialized || newWindow.workspaceManager.isSwitchingWorkspace || newWindow.nsWindow == nil {
@@ -1218,11 +1219,16 @@ final class WindowRoutingService: Service {
         } else {
             await newWindow.workspaceManager.awaitInitialized()
             await windowStates.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: workspace.id, openedWindowID: newWindow.windowID)
-            if !workspace.isSystemWorkspace, let existing = windowStates.findWindowState(showing: workspace.id) {
+            try Task.checkCancellation()
+            if !workspace.isSystemWorkspace, let existing = windowStates.findWindowState(showing: workspace.id), existing !== newWindow {
                 guard existing.isSettledShowingWorkspace(workspace.id) else {
                     throw MCPError.invalidRequest("Workspace switch was not confirmed.")
                 }
                 return existing
+            }
+            if newWindow.isSettledShowingWorkspace(workspace.id) {
+                keepNewWindow = true
+                return newWindow
             }
         }
         guard newWindow.workspaceManager.activeWorkspaceID == workspace.id
@@ -1242,6 +1248,7 @@ final class WindowRoutingService: Service {
         } else if !switchResult.didSwitch {
             throw MCPError.invalidRequest(switchResult.message ?? "Workspace switch was cancelled.")
         }
+        keepNewWindow = true
         return newWindow
     }
 

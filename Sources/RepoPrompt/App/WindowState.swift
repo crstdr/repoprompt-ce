@@ -975,6 +975,7 @@ class WindowState: ObservableObject {
                 guard !self.isClosing else { return }
                 StartupPhaseLog.mark(.initCallbackStart, window: self.windowID)
                 self.applyPendingRestoreEntryIfPossible()
+                self.attemptUnusedNavigationWindowClose()
                 await self.processCommands()
             }
         }
@@ -1022,6 +1023,9 @@ class WindowState: ObservableObject {
             .filter { $0 == nil }
             .sink { [weak self] _ in
                 self?.requestWindowTitleUpdate(reason: .workspaceChanged)
+                if self?.closeUnusedNavigationWindowPending == true {
+                    Task { @MainActor [weak self] in self?.attemptUnusedNavigationWindowClose() }
+                }
             }
             .store(in: &cancellables)
         // Same-ID model edits (colour, rename) do not republish the active ID. The initial value is
@@ -1127,17 +1131,14 @@ class WindowState: ObservableObject {
 
     // MARK: - Window Management
 
-    private var closeUnusedNavigationWindowOnAttach = false
+    private var closeUnusedNavigationWindowPending = false
 
     /// Attaches the NSWindow to this state and updates the title.
     /// Uses deferred title update to avoid triggering layout during window lifecycle events
     /// (REPOPROMPT-1K4 fix).
     func attachWindow(_ window: NSWindow?) {
         performWindowAttachment(window, update: updateAttachedWindow)
-        if let window, nsWindow === window, closeUnusedNavigationWindowOnAttach {
-            closeUnusedNavigationWindowOnAttach = false
-            closeUnusedNavigationWindow()
-        }
+        attemptUnusedNavigationWindowClose()
     }
 
     /// The admission boundary is window-independent so a deferred attach can be tested without
@@ -2147,6 +2148,7 @@ class WindowState: ObservableObject {
             // The dispatch owns this acceptance's completion, even if a newer acceptance
             // arrived while it ran.
             dispatch.completion?()
+            self.attemptUnusedNavigationWindowClose()
         }
     }
 
@@ -2415,7 +2417,6 @@ class WindowState: ObservableObject {
                 }
             case let .forward(targetWindow, folderRoute, workspaceID):
                 if queuedCommand.transfer(to: targetWindow.windowID, route: folderRoute, workspaceID: workspaceID, from: windowID) {
-                    targetWindow.focusWindowIfPossible()
                     targetWindow.enqueueQueuedCommand(queuedCommand)
                 }
             }
@@ -2851,7 +2852,7 @@ class WindowState: ObservableObject {
         guard applyStoredPromptIfNeeded(queuedCommand.command) else {
             return .terminal(.failed(.payloadApplicationFailed))
         }
-        return await applyRemainingPayload(queuedCommand.command)
+        return await applyRemainingPayload(queuedCommand.command, revealReusedWindow: queuedCommand.forwardedWorkspaceID != nil)
     }
 
     private func resolveFolderTarget(
@@ -3220,7 +3221,7 @@ class WindowState: ObservableObject {
         _ queuedCommand: AppCommandLifetime
     ) async -> CommandHandlingOutcome {
         let command = queuedCommand.command
-        if queuedCommand.forwardedWorkspaceID == nil, let name = command.workspaceName,
+        if queuedCommand.forwardedWorkspaceID == nil, let name = command.workspaceName, !name.isEmpty,
            let workspace = workspaceManager.workspaces.first(where: { $0.name == name }),
            !workspace.isSystemWorkspace,
            let existing = windowStatesManager?.findWindowState(showing: workspace.id), existing !== self
@@ -3249,7 +3250,7 @@ class WindowState: ObservableObject {
         if let workspaceName = command.workspaceName, !workspaceName.isEmpty {
             let targetWorkspace: WorkspaceModel
             if let forwardedID = queuedCommand.forwardedWorkspaceID {
-                guard let workspace = workspaceManager.activeWorkspace, workspace.id == forwardedID else {
+                guard isSettledShowingWorkspace(forwardedID), let workspace = workspaceManager.activeWorkspace else {
                     return .terminal(.failed(.routeChangedAfterRetry))
                 }
                 targetWorkspace = workspace
@@ -3268,7 +3269,7 @@ class WindowState: ObservableObject {
                 )
             }
 
-            let switchResult: WorkspaceSwitchResult = if workspaceManager.activeWorkspaceID == targetWorkspace.id {
+            let switchResult: WorkspaceSwitchResult = if isSettledShowingWorkspace(targetWorkspace.id) {
                 .switched
             } else {
                 await workspaceManager.requestWorkspaceSwitch(to: targetWorkspace, saveState: true)
@@ -3289,7 +3290,7 @@ class WindowState: ObservableObject {
         guard workspaceManager.activeWorkspace != nil else {
             return .terminal(.failed(.workspaceUnavailable))
         }
-        return await applyRemainingPayload(command)
+        return await applyRemainingPayload(command, revealReusedWindow: queuedCommand.forwardedWorkspaceID != nil)
     }
 
     private func applyStoredPromptIfNeeded(_ command: AppCommand) -> Bool {
@@ -3309,7 +3310,7 @@ class WindowState: ObservableObject {
     }
 
     private func applyRemainingPayload(
-        _ command: AppCommand
+        _ command: AppCommand, revealReusedWindow: Bool
     ) async -> CommandHandlingOutcome {
         let workspaceID = workspaceManager.activeWorkspaceID
         if let workspaceID, !isSettledShowingWorkspace(workspaceID) {
@@ -3328,8 +3329,7 @@ class WindowState: ObservableObject {
         if let prompt = command.promptText, !prompt.isEmpty {
             promptManager.promptText = prompt
         }
-        if command.focus == true {
-            NSApplication.shared.activate(ignoringOtherApps: true)
+        if command.focus == true || revealReusedWindow {
             focusWindowIfPossible()
         }
         return .terminal(.completed(workspaceID: workspaceManager.activeWorkspaceID))
@@ -3444,19 +3444,30 @@ class WindowState: ObservableObject {
 
     /// Dispose only the unused system window created by a navigation request.
     func closeUnusedNavigationWindow() {
-        guard !isClosing, !hasUnfinishedRestoreExecution, !workspaceManager.isSwitchingWorkspace,
-              workspaceManager.activeWorkspaceSwitch == nil,
-              workspaceManager.activeWorkspaceID == nil || workspaceManager.activeWorkspace.map({ $0.isSystemWorkspace && $0.repoPaths.isEmpty }) == true
-        else { return }
-        guard nsWindow != nil else {
-            closeUnusedNavigationWindowOnAttach = true
+        closeUnusedNavigationWindowPending = true
+        attemptUnusedNavigationWindowClose()
+    }
+
+    private func attemptUnusedNavigationWindowClose() {
+        guard closeUnusedNavigationWindowPending else { return }
+        if isClosing || (workspaceManager.activeWorkspaceID != nil
+            && workspaceManager.activeWorkspace.map({ $0.isSystemWorkspace && $0.repoPaths.isEmpty }) != true)
+        {
+            closeUnusedNavigationWindowPending = false
             return
         }
+        // Initialization, restore completion and native attachment each retry the same intent.
+        // Never close a window while it might still be acquiring a real workspace.
+        guard workspaceManager.isInitialized, !hasUnfinishedRestoreExecution, !workspaceManager.isSwitchingWorkspace,
+              workspaceManager.activeWorkspaceSwitch == nil, nsWindow != nil
+        else { return }
+        closeUnusedNavigationWindowPending = false
         requestClose()
     }
 
     /// Attempts to bring this window to the front if possible
     func focusWindowIfPossible() {
+        guard !isClosing else { return }
         if MCPBackgroundModeCoordinator.shared.backgroundedWindowID == windowID {
             MCPBackgroundModeCoordinator.shared.restore()
         }

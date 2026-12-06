@@ -7343,7 +7343,9 @@ class WorkspaceManagerViewModel: ObservableObject {
             return .blocked("Cannot reload the active workspace while refresh is in progress.")
         }
         guard let activationLease = beginWindowActivation(workspace) else {
-            return .blocked("Workspace \"\(workspace.name)\" is being deleted and cannot be reloaded.")
+            return .blocked(isWorkspaceOccupied(workspace)
+                ? workspaceActivationBlockedMessage(workspace)
+                : "Workspace \"\(workspace.name)\" is being deleted and cannot be reloaded.")
         }
         defer { workspaceActivityCoordinator.endActivation(activationLease) }
         #if DEBUG
@@ -19290,7 +19292,8 @@ class WorkspaceManagerViewModel: ObservableObject {
     private func revealOtherWindow(showing workspace: WorkspaceModel) -> WindowState? {
         guard !workspace.isSystemWorkspace,
               let window = WindowStatesManager.shared.findWindowState(showing: workspace.id),
-              window.workspaceManager !== self
+              window.workspaceManager !== self,
+              !window.workspaceManager.isSwitchingWorkspace || window.workspaceManager.activeWorkspaceSwitch?.targetWorkspaceID == workspace.id
         else { return nil }
         window.focusWindowIfPossible()
         return window
