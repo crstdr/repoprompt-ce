@@ -8951,6 +8951,7 @@ final class AgentSessionLinkRuntimeBridge {
                 )
                 receipt.laneQuotaWaived = laneQuotaWaived
                 receipt.workspaceName = workspaceName
+                receipt.targetWorkspaceID = retained.identity.workspaceID
             } else {
                 receipt = .refused(reason)
             }
@@ -9004,6 +9005,7 @@ final class AgentSessionLinkRuntimeBridge {
             value.firstTaskReason = firstTaskReason
             value.laneQuotaWaived = laneQuotaWaived
             value.workspaceName = workspaceName
+            value.targetWorkspaceID = workspaceID
             return value
         }
         guard saved else { return await receipt(false, .saveFailed) }

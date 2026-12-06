@@ -21,9 +21,11 @@ import RepoPromptDomainRuntime
 /// One overseen target as the agent-facing prompt sees it.
 ///
 /// Deliberately narrower than `DomainAgentSessionLinkInventoryItem`: link IDs, generations, and the
-/// observer's own session ID are authority bookkeeping the model never needs, and workspace,
-/// worktree, path, provider, and status data are forbidden in agent-facing prompt text entirely.
+/// observer's own session ID are authority bookkeeping the model never needs. The target workspace
+/// ID is used only for its navigation address; workspace names, worktrees, paths, provider and
+/// status data are not part of inventory rows.
 struct AgentSessionLinkPromptInventoryItem: Hashable {
+    let targetWorkspaceID: UUID?
     let targetSessionID: UUID
     let displayName: String?
     let capabilityNames: [String]
@@ -39,8 +41,10 @@ struct AgentSessionLinkPromptInventoryItem: Hashable {
         displayName: String?,
         capabilityNames: [String],
         reference: DomainAgentSessionLinkReference? = nil,
-        createdByYou: Bool = false
+        createdByYou: Bool = false,
+        targetWorkspaceID: UUID? = nil
     ) {
+        self.targetWorkspaceID = targetWorkspaceID
         self.targetSessionID = targetSessionID
         // Re-normalized here rather than trusted from the authority: the renderer's byte budget is
         // only meaningful if the caps hold at the exact value it renders.
@@ -91,7 +95,8 @@ struct AgentSessionLinkPromptInventory: Hashable {
                         linkID: item.linkID,
                         generation: item.generation
                     ),
-                    createdByYou: createdByYou(item.targetSessionID)
+                    createdByYou: createdByYou(item.targetSessionID),
+                    targetWorkspaceID: item.targetWorkspaceID
                 )
             }
         )

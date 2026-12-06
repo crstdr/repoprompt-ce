@@ -366,6 +366,22 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
         )
     }
 
+    func testCanonicalSessionLookupURLRoundTripsAndOmitsMissingWorkspace() throws {
+        let workspaceID = try XCTUnwrap(UUID(uuidString: "11111111-1111-1111-1111-111111111111"))
+        let sessionID = try XCTUnwrap(UUID(uuidString: "33333333-3333-3333-3333-333333333333"))
+        XCTAssertNil(AgentSessionLookupDeepLinkRoute.canonicalSessionURL(workspaceID: nil, sessionID: sessionID))
+        let url = try XCTUnwrap(AgentSessionLookupDeepLinkRoute.canonicalSessionURL(workspaceID: workspaceID, sessionID: sessionID))
+        XCTAssertEqual(url.absoluteString, "repoprompt-ce://agent/session?workspace_id=\(workspaceID)&session_id=\(sessionID)")
+        guard case let .route(.sessionLookup(route)) = AppDeepLinkRoute.parse(url: url) else {
+            return XCTFail("Expected session lookup route")
+        }
+        XCTAssertEqual(route.workspaceID, workspaceID)
+        XCTAssertEqual(route.sessionID, sessionID)
+        XCTAssertFalse(route.opensWorkspace)
+        XCTAssertNil(route.windowID)
+        XCTAssertNil(route.interactionID)
+    }
+
     func testAgentSessionDeepLinkURLRoundTripsAndRejectsInvalidScopedRoutes() throws {
         let route = try AgentSessionDeepLinkRoute(
             windowID: 7,
