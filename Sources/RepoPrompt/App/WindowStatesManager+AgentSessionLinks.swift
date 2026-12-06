@@ -645,6 +645,11 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         return window.agentModeViewModel.agentSessionLinkCandidate(for: endpoint, includeLocation: includeLocation)
     }
 
+    func agentSessionLinkQuestionCandidate(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> AgentSessionLinkEndpointCandidate? {
+        guard let window = modelRoutingWindow(withID: endpoint.windowID, sessionID: endpoint.sessionID) else { return nil }
+        return window.agentModeViewModel.agentSessionLinkCandidate(for: endpoint, includeLocation: false)
+    }
+
     func agentSessionLinkCandidates(
         forSessionIDs sessionIDs: Set<UUID>, includeLocation: Bool
     ) -> [UUID: [AgentSessionLinkEndpointCandidate]] {
