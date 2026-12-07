@@ -665,23 +665,23 @@ extension AgentQuietCheckInLifecycleTests {
         let rawSuccess = rawStart.merging([
             "sessionUpdate": "tool_call_update", "status": "completed", "rawOutput": #"{"result":"done"}"#
         ]) { _, new in new }
-        let inputs: [(String, [String: Any], Bool)] = [
-            ("session", rawStart, true), ("session", rawSuccess, true),
-            ("session", rawStart.merging(["sessionUpdate": "tool_call_update", "status": "pending"]) { _, new in new }, true),
-            ("session", rawStart.merging(["sessionUpdate": "tool_call_update"]) { _, new in new }, true),
-            ("session", rawStart.merging(["sessionUpdate": "invalid"]) { _, new in new }, false),
-            ("session", rawStart.merging(["sessionUpdate": "config_option_update"]) { _, new in new }, false),
-            ("session", rawStart.merging(["name": "self_noop"]) { _, new in new }, false),
-            ("session", rawStart.merging(["toolCallId": ""]) { _, new in new }, false),
-            ("session", rawStart.merging(["rawInput": ["unexpected": "argument"]]) { _, new in new }, false),
-            ("session", rawSuccess.merging(["status": "failed"]) { _, new in new }, false),
-            ("session", rawSuccess.merging(["rawOutput": "{}"]) { _, new in new }, false),
-            ("session", rawSuccess.merging(["rawOutput": "```json\n{\"result\":\"done\"}\n``` "]) { _, new in new }, false),
-            ("session", rawSuccess.merging(["rawOutput": #"{"result":"done","extra":"unexpected"}"#]) { _, new in new }, false),
-            ("session", rawSuccess.merging(["isError": true]) { _, new in new }, false),
-            ("foreign", rawStart, false)
+        let inputs: [(String, [String: Any])] = [
+            ("session", rawStart), ("session", rawSuccess),
+            ("session", rawStart.merging(["sessionUpdate": "tool_call_update", "status": "pending"]) { _, new in new }),
+            ("session", rawStart.merging(["sessionUpdate": "tool_call_update"]) { _, new in new }),
+            ("session", rawStart.merging(["sessionUpdate": "invalid"]) { _, new in new }),
+            ("session", rawStart.merging(["sessionUpdate": "config_option_update"]) { _, new in new }),
+            ("session", rawStart.merging(["name": "self_noop"]) { _, new in new }),
+            ("session", rawStart.merging(["toolCallId": ""]) { _, new in new }),
+            ("session", rawStart.merging(["rawInput": ["unexpected": "argument"]]) { _, new in new }),
+            ("session", rawSuccess.merging(["status": "failed"]) { _, new in new }),
+            ("session", rawSuccess.merging(["rawOutput": "{}"]) { _, new in new }),
+            ("session", rawSuccess.merging(["rawOutput": "```json\n{\"result\":\"done\"}\n``` "]) { _, new in new }),
+            ("session", rawSuccess.merging(["rawOutput": #"{"result":"done","extra":"unexpected"}"#]) { _, new in new }),
+            ("session", rawSuccess.merging(["isError": true]) { _, new in new }),
+            ("foreign", rawStart)
         ]
-        for (sessionID, update, _) in inputs {
+        for (sessionID, update) in inputs {
             let controller = try ACPAgentSessionController(provider: provider, runRequest: request)
             let events = await controller.test_replayQuietNotifications(
                 [("session/update", ["sessionId": sessionID, "update": update])], sessionID: "session", loadReplay: false

@@ -380,6 +380,65 @@ final class AgentQuietCheckInDisplayMaskTests: XCTestCase {
         return f
     }
 
+    func testOrdinaryTerminalPhaseStillPublishesFinalTranscriptWithoutQuietHistory() async throws {
+        let f = try await AgentSelfNoopTests.Fixture.assembled(agent: .antigravity, routine: false)
+        let vm = f.window.agentModeViewModel, session = f.session
+        XCTAssertTrue(session.quietLedger.hiddenSourceIDs.isEmpty)
+        XCTAssertNil(session.quietLedger.routineWakeID(owner: f.owner))
+        _ = vm.test_publishTranscriptPresentation(tabID: session.tabID, forceRevision: true)
+        vm.syncTranscriptUIState()
+        XCTAssertTrue(session.runLifecycle.beginTerminalCommit())
+        session.appendItem(.assistant("Final ordinary terminal output", sequenceIndex: session.nextSequenceIndex))
+        XCTAssertEqual(f.seal()?.ordinaryThrough, 1)
+        session.runState = .completed
+        vm.refreshDerivedTranscriptState(for: session, publishActivePresentation: false)
+        _ = vm.test_publishTranscriptPresentation(tabID: session.tabID, forceRevision: true)
+        XCTAssertTrue(vm.prepareQuietTranscriptDisplay(), "An ordinary publication must not defer just because the terminal barrier owns the phase")
+        vm.syncTranscriptUIState()
+        XCTAssertTrue(vm.ui.transcript.snapshot.presentation.visibleRows.contains { $0.text == "Final ordinary terminal output" })
+        XCTAssertTrue(session.endRunAttempt(ifCurrent: f.owner, source: "ordinary.terminal.display"))
+        session.runLifecycle.completeTerminalCommit()
+        XCTAssertTrue(vm.ui.transcript.snapshot.presentation.visibleRows.contains { $0.text == "Final ordinary terminal output" })
+        await vm.test_retireAndCancelFixture()
+    }
+
+    func testMarkerlessQuietTerminalDeferralRetriesAfterOwnerAndMarkerRetire() async throws {
+        let f = try await AgentSelfNoopTests.Fixture.assembled(agent: .antigravity)
+        let vm = f.window.agentModeViewModel, session = f.session
+        session.quietLedger.retireUnmaterializedWake(f.wakeID)
+        session.appendItem(.assistant("[rp:noop]", sequenceIndex: session.nextSequenceIndex))
+        var stop = AIStreamResult(type: "message_stop", text: nil)
+        stop.antigravityQuietEvidence = .idleStartEndTurn
+        session.noteAcceptedStream(stop, owner: f.owner)
+        XCTAssertNil(session.quietDisplayCandidate)
+        XCTAssertTrue(session.quietLedger.hiddenSourceIDs.isEmpty)
+        XCTAssertTrue(session.runLifecycle.beginTerminalCommit())
+        XCTAssertFalse(vm.prepareQuietTranscriptDisplay())
+        XCTAssertEqual(f.seal()?.ordinaryThrough, 0)
+        session.runState = .completed
+        XCTAssertTrue(session.endRunAttempt(ifCurrent: f.owner, source: "quiet.markerless.terminal.display"))
+        XCTAssertNil(session.activeRunOwnership)
+        XCTAssertTrue(session.quietLedger.hiddenSourceIDs.isEmpty)
+        vm.refreshDerivedTranscriptState(for: session, publishActivePresentation: false)
+        _ = vm.test_publishTranscriptPresentation(tabID: session.tabID, forceRevision: true)
+        XCTAssertFalse(vm.prepareQuietTranscriptDisplay(), "An actual deferral survives retirement until phase end")
+        let original = session.onQuietDisplayMaskChanged
+        var phaseEndRefreshes = 0
+        session.onQuietDisplayMaskChanged = { current in
+            XCTAssertFalse(current.terminalCommitInProgress)
+            phaseEndRefreshes += 1
+            original?(current)
+            vm.syncTranscriptUIState()
+        }
+        session.runLifecycle.completeTerminalCommit()
+        XCTAssertEqual(phaseEndRefreshes, 1)
+        XCTAssertNotNil(session.quietTranscriptDisplayCache)
+        XCTAssertFalse(vm.ui.transcript.snapshot.presentation.visibleRows.contains { $0.text == "[rp:noop]" })
+        XCTAssertTrue(session.items.contains { $0.text == "[rp:noop]" && $0.quietCheckInWakeID == f.wakeID })
+        session.onQuietDisplayMaskChanged = original
+        await vm.test_retireAndCancelFixture()
+    }
+
     func testW4InactiveActivationAndSourceRevocationInvalidateExactDisplayCache() async throws {
         let f = try await certifiedDisplayFixture()
         let vm = f.window.agentModeViewModel, session = f.session

@@ -1722,8 +1722,10 @@ The UI synchronization owner prepares one derived presentation keyed by exact se
 base presentation revision and internal display-mask revision. Getters never rebuild it. Every
 archive install/reset invalidates it; unchanged reads reuse the same archived array buffer.
 Terminal sealing only changes membership/revision and requests the existing transcript-runtime
-refresh. Inline UI synchronization during the terminal barrier waits for its existing phase-end
-signal before preparing a mask; hiding never bumps the canonical presentation revision.
+refresh. Only quiet-relevant UI synchronization during the terminal barrier defers mask preparation;
+ordinary turns without live quiet history still publish normally. An actual deferral requests a refresh
+at phase end even if the attempt or last live marker has retired. Hiding never bumps the canonical
+presentation revision.
 
 Masks follow positively retained source anchors, including a synthetic conclusion's original source
 ID. Mixed groups retain ordinary siblings and rebuild counts/narration/anchors with the existing

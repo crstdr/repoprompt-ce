@@ -231,7 +231,7 @@
             /// Use the actual window manager and existing workspace-adoption owner BEFORE
             /// creating/binding/beginning the session. A VM-only endpoint manager does not
             /// establish the pane owner needed by window readers and published hydration.
-            static func assembled(agent: AgentProviderKind = .claudeCode) async throws -> Fixture {
+            static func assembled(agent: AgentProviderKind = .claudeCode, routine: Bool = true) async throws -> Fixture {
                 let window = WindowState()
                 let manager = window.workspaceManager
                 let vm = window.agentModeViewModel
@@ -247,7 +247,7 @@
                 await vm.test_waitForSessionListCacheRefresh()
                 vm.test_setCurrentTabIDOverride(tabID)
                 XCTAssertEqual(vm.currentPaneOwner?.workspaceID, model.id)
-                return try Fixture(preparedWindow: window, preparedTabID: tabID, agent: agent)
+                return try Fixture(routine: routine, preparedWindow: window, preparedTabID: tabID, agent: agent)
             }
 
             func beginNextAttempt() throws {
