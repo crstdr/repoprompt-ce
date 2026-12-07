@@ -21,6 +21,7 @@ final class CodexIntegratedAgentModeRunner {
         session: AgentTabSession,
         origin: AgentSessionRuntimeStore.Command,
         providerLaunchInput: AgentProviderLaunchInput? = nil,
+        dispatchObservation: AgentRunDispatchObservation? = nil,
         initialMessageForRun: String,
         attachments: [AgentFileAttachment],
         fallbackContext: AgentTabSession.CodexFallbackSubmissionContext?,
@@ -123,6 +124,7 @@ final class CodexIntegratedAgentModeRunner {
                     autoEffortSelection: autoEffortSelection,
                     selfCompactDispatchID: selfCompactDispatchID,
                     providerLaunchInput: providerLaunchInput,
+                    dispatchObservation: dispatchObservation,
                     computerUseAttempt: computerUseAttempt
                 )
                 // Explicit cancellation can terminalize the original run before its

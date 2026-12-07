@@ -312,11 +312,21 @@ enum AgentSessionHydrationRuntime {
         guard !session.pendingHydratedComposerQueueRecovery.isEmpty else { return }
         let entries = session.pendingHydratedComposerQueueRecovery
         session.pendingHydratedComposerQueueRecovery.removeAll()
-        let existingTagIDs = Set(session.pendingTaggedFileAttachments.map(\.id))
-        var seenNewTagIDs = existingTagIDs
-        let restoredTags = entries.flatMap(\.taggedFileAttachments).filter { seenNewTagIDs.insert($0.id).inserted }
-        if !restoredTags.isEmpty {
-            session.pendingTaggedFileAttachments.append(contentsOf: restoredTags)
+        let restoredTags = scope.queuedComposer.mergeRestoredTaggedFiles(
+            entries.flatMap(\.taggedFileAttachments),
+            into: session,
+            prepend: false
+        )
+        var restoredWorkflow: AgentWorkflowDefinition?
+        if session.selectedWorkflow == nil {
+            for entry in entries {
+                guard let workflowID = entry.workflowID,
+                      let resolved = scope.queuedComposer.resolveWorkflow(id: workflowID)
+                else { continue }
+                session.selectedWorkflow = resolved
+                restoredWorkflow = resolved
+                break
+            }
         }
         let combinedDraft = entries
             .map(\.rawDraftText)
@@ -330,6 +340,18 @@ enum AgentSessionHydrationRuntime {
                 message: AgentTabSession.restartedQueueRecoveryMessage,
                 strategy: .prependAlways
             )
+        } else if !restoredTags.isEmpty || restoredWorkflow != nil {
+            scope.drafts.restore(
+                tabID: session.tabID,
+                text: scope.drafts.text(for: session.tabID),
+                message: AgentTabSession.restartedQueueRecoveryMessage,
+                strategy: .replaceAlways
+            )
+        }
+        if !restoredTags.isEmpty || restoredWorkflow != nil {
+            session.isDirty = true
+            scope.presentation.bindingChanged(session)
+            scope.presentation.requestUIRefresh(for: session, urgent: true)
         }
     }
 

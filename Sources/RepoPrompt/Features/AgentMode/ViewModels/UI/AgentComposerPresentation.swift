@@ -130,6 +130,7 @@ enum AgentComposerProjection {
             // restoration event can be overwritten by another tab before CC's throttled refresh.
             draftText: draft?.text ?? (current ? nil : session?.draftText),
             canQueueWhileRunning: session.map { vm?.canQueueComposerMessage(for: $0) == true } ?? false,
+            hasSelectedWorkflow: (current ? vm?.selectedWorkflow : session?.selectedWorkflow) != nil,
             queuedMessages: session.map {
                 $0.userQueuedComposerMessages(
                     canPromoteUnreserved: vm?.canPromoteQueuedComposerMessage(for: $0) == true

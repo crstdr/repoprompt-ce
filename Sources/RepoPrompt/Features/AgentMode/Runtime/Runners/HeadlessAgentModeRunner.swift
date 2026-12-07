@@ -28,8 +28,11 @@ final class HeadlessAgentModeRunner {
         localComposerCandidate: UUID? = nil
     ) async -> AgentRunResourceRequest? {
         var candidateTransferred = false
+        var dispatchObservationTransferred = false
+        let dispatchObservation = providerLaunchInput?.dispatchObservation ?? startOutcome?.dispatchObservation
         defer {
             if !candidateTransferred { session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained) }
+            if !dispatchObservationTransferred { dispatchObservation?.confirmNotAttempted() }
         }
         guard stopFence?.permitsStart(of: session) ?? true,
               await providerLaunchInput?.validate(for: session) ?? true,
@@ -90,6 +93,7 @@ final class HeadlessAgentModeRunner {
                 && providerLaunchInput?.isCurrent(for: session) != false
         }
         let refuse: () async -> Void = { [self] in
+            dispatchObservation?.confirmNotAttempted()
             session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
             if session.currentRestorationBindingToken == binding,
                session.activeRunOwnership == ownership, session.runID == runID, session.runState.isActive
@@ -108,6 +112,7 @@ final class HeadlessAgentModeRunner {
             await lease.cancelAndCleanup()
         }
         candidateTransferred = true
+        dispatchObservationTransferred = true
         return .headless(
             agent: session.selectedAgent,
             model: session.selectedModelRaw == AgentModel.defaultModel.rawValue ? nil : session.selectedModelRaw,
@@ -124,7 +129,9 @@ final class HeadlessAgentModeRunner {
                         provider, session: session, runID: runID, ownership: ownership,
                         initialMessageForRun: initialMessageForRun, attachments: attachments,
                         attachmentReservationID: attachmentReservationID, lease: lease,
-                        providerLaunchInput: providerLaunchInput, startupIsCurrent: stillCurrent,
+                        providerLaunchInput: providerLaunchInput,
+                        dispatchObservation: dispatchObservation,
+                        startupIsCurrent: stillCurrent,
                         localComposerCandidate: localComposerCandidate
                     )
                     startOutcome?.recordAccepted()
@@ -144,6 +151,7 @@ final class HeadlessAgentModeRunner {
         attachmentReservationID: UUID?,
         lease: MCPBootstrapLease,
         providerLaunchInput: AgentProviderLaunchInput?,
+        dispatchObservation: AgentRunDispatchObservation?,
         startupIsCurrent: @escaping @MainActor () -> Bool,
         localComposerCandidate: UUID?
     ) {
@@ -167,6 +175,7 @@ final class HeadlessAgentModeRunner {
         }
 
         session.agentTask = Task { [weak self, weak session] in
+            defer { dispatchObservation?.finish() }
             guard let session else { return }
             defer { session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained) }
             guard let self else { return }
@@ -177,6 +186,7 @@ final class HeadlessAgentModeRunner {
                     acquired = false
                 }
                 guard acquired else {
+                    dispatchObservation?.confirmNotAttempted()
                     await self.handleAcquireFailure(
                         session: session,
                         lease: lease,
@@ -207,7 +217,9 @@ final class HeadlessAgentModeRunner {
                     attachments: attachments,
                     attachmentReservationID: attachmentReservationID,
                     lease: lease,
-                    providerLaunchInput: providerLaunchInput, startupIsCurrent: startupIsCurrent,
+                    providerLaunchInput: providerLaunchInput,
+                    dispatchObservation: dispatchObservation,
+                    startupIsCurrent: startupIsCurrent,
                     localComposerCandidate: localComposerCandidate
                 )
             } onCancel: {}
@@ -249,6 +261,7 @@ final class HeadlessAgentModeRunner {
         attachmentReservationID: UUID?,
         lease: MCPBootstrapLease,
         providerLaunchInput: AgentProviderLaunchInput?,
+        dispatchObservation: AgentRunDispatchObservation?,
         startupIsCurrent: @escaping @MainActor () -> Bool,
         localComposerCandidate: UUID?
     ) async {
@@ -294,10 +307,26 @@ final class HeadlessAgentModeRunner {
                 hooks.providerInput.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, .headlessRun(runID: runID))
                 throw CancellationError()
             }
+            if let dispatchObservation {
+                let retired = await dispatchObservation.preparePhysicalWrite()
+                guard retired, !Task.isCancelled,
+                      session.isCurrentRunAttempt(ownership, expectedRunID: runID),
+                      startupIsCurrent(),
+                      providerLaunchInput?.isCurrent(for: session) != false
+                else {
+                    dispatchObservation.confirmNotAttempted()
+                    hooks.providerInput.recordAgentSessionLinkPhysicalDispatchNotAttempted(
+                        session,
+                        .headlessRun(runID: runID)
+                    )
+                    throw CancellationError()
+                }
+            }
             guard hooks.providerInput.acquireAgentSessionLinkPhysicalDispatch(
                 session,
                 .headlessRun(runID: runID)
             ) else {
+                dispatchObservation?.confirmNotAttempted()
                 hooks.providerInput.recordAgentSessionLinkPhysicalDispatchNotAttempted(
                     session,
                     .headlessRun(runID: runID)
@@ -305,11 +334,16 @@ final class HeadlessAgentModeRunner {
                 throw CancellationError()
             }
             let released = hooks.providerInput.handoffAgentSessionLinkProviderInput(session, .headlessRun(runID: runID), monitoring.claim, proof)
-            guard !released.mustAbortDispatch else { throw CancellationError() }
+            guard !released.mustAbortDispatch else {
+                dispatchObservation?.confirmNotAttempted()
+                throw CancellationError()
+            }
             let oracle = session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(lease))
             defer { session.oracleBackgroundAwareness.release(oracle) }
             let outbound = released.message(initialMessage)
+            dispatchObservation?.beginAttempt()
             let stream = try await provider.streamAgentMessage(oracle?.decorating(outbound) ?? outbound, runID: runID)
+            dispatchObservation?.confirmDispatch()
             session.oracleBackgroundAwareness.accept(oracle)
             // Successful stream creation is the acceptance signal for every headless provider,
             // including Claude headless. A throwing creation leaves the claim pending for the retry.

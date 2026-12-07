@@ -207,11 +207,24 @@ final class AgentRunDispatchObservation {
     }
 
     private let sink = AgentSessionLinkManagedSteerSink()
+    private let beforePhysicalWrite: (@MainActor () async -> Bool)?
     private let onBeginAttempt: (@MainActor () -> Void)?
     private var attempted = false
 
-    init(onBeginAttempt: (@MainActor () -> Void)? = nil) {
+    init(
+        beforePhysicalWrite: (@MainActor () async -> Bool)? = nil,
+        onBeginAttempt: (@MainActor () -> Void)? = nil
+    ) {
+        self.beforePhysicalWrite = beforePhysicalWrite
         self.onBeginAttempt = onBeginAttempt
+    }
+
+    /// Optional async pre-write fence (e.g. durable retirement of persisted restart-recovery
+    /// records before the physical provider write). Returns `false` if pre-write retirement fails
+    /// so callers refuse before attempting any transport write.
+    func preparePhysicalWrite() async -> Bool {
+        guard let beforePhysicalWrite else { return true }
+        return await beforePhysicalWrite()
     }
 
     func beginAttempt() {

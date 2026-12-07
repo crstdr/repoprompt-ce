@@ -1091,7 +1091,9 @@ struct AgentComposerView: View, Equatable {
     }
 
     private var canTriggerQueueButton: Bool {
-        props.canQueueWhileRunning && (!isInputEmpty || hasPendingAttachments)
+        props.canQueueWhileRunning
+            && !hasPendingFileAttachments
+            && (!isInputEmpty || hasPendingTaggedFileAttachments || props.hasSelectedWorkflow)
     }
 
     private var queueMessageChip: some View {

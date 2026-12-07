@@ -2122,6 +2122,18 @@ final class ClaudeAgentModeCoordinator {
                     hostCapabilities.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, promptDispatchID)
                     return .superseded
                 }
+                let resolvedDispatchObservation = dispatchObservation ?? providerLaunchInput?.dispatchObservation
+                if let resolvedDispatchObservation {
+                    let retired = await resolvedDispatchObservation.preparePhysicalWrite()
+                    guard retired, !Task.isCancelled, inputResourcesAreCurrent(),
+                          intentIsCurrent(intent, for: session),
+                          sessionOwnsClaudeController(controller, for: session)
+                    else {
+                        resolvedDispatchObservation.confirmNotAttempted()
+                        hostCapabilities.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, promptDispatchID)
+                        return .superseded
+                    }
+                }
                 guard hostCapabilities.acquireAgentSessionLinkPhysicalDispatch(
                     session,
                     promptDispatchID
@@ -2163,7 +2175,6 @@ final class ClaudeAgentModeCoordinator {
                 let priorCompactedAt = session.contextCompactedAt
                 let installation = controllerListeners[session.tabID]?.installationWitness
                 var withdrawnVouchRevision: UInt64?
-                let resolvedDispatchObservation = dispatchObservation ?? providerLaunchInput?.dispatchObservation
                 let turnID: UUID
                 do {
                     defer { withdrawnVouchRevision = invalidateWakeUsageAfterSend(controller, previousVouch: previousVouch) }

@@ -728,14 +728,26 @@ final class AgentTabSession: ObservableObject {
         }
     }
 
-    /// Exact ID of the `pendingInstructions` entry reserved by an active terminal commit.
-    /// While reserved, `Cancel` and `Send now` must not mutate or steal this entry.
-    var reservedPendingInstructionID: UUID? {
+    /// Exact per-terminal-commit reservation binding a unique transfer ID to the reserved
+    /// `pendingInstructions` entry. Keeping transfer identity separate from instruction identity
+    /// lets a legitimately requeued Claude successor be reserved and consumed on a subsequent
+    /// terminal revision while still enforcing exactly-once delivery per terminal commit.
+    struct PendingInstructionReservation: Equatable {
+        let transferID: UUID
+        let instructionID: UUID
+    }
+
+    var reservedPendingInstruction: PendingInstructionReservation? {
         didSet {
-            if oldValue != reservedPendingInstructionID {
+            if oldValue != reservedPendingInstruction {
                 noteMonitorObservationInputsChanged()
             }
         }
+    }
+
+    /// Convenience view of the currently reserved instruction ID (`Cancel`/`Send now` gate).
+    var reservedPendingInstructionID: UUID? {
+        reservedPendingInstruction?.instructionID
     }
 
     /// Unattempted deferred composer turns currently owned by a continuation producer or a
@@ -754,6 +766,27 @@ final class AgentTabSession: ObservableObject {
         }
     }
 
+    /// Authoritative per-session dispatch disposition for deferred local-composer queue entries
+    /// across all live runtime holders (`pendingInstructions`, `reservedPendingInstruction`,
+    /// `scheduledACPFollowUp`, `continuationOwnedQueuedTurns`, promoted `Send now`, and Codex).
+    private var attemptedQueuedComposerIDs: Set<UUID> = []
+    private var attemptedQueuedComposerOrder: [UUID] = []
+    private static let maxAttemptedQueuedComposerIDs = 512
+
+    /// Queue entry IDs currently executing their pre-write durable retirement flush.
+    /// Excluded from `unattemptedPersistedComposerQueueRecovery` during the flush so disk
+    /// records retirement before the physical provider write begins.
+    private var retiringBeforeWriteQueuedComposerIDs: Set<UUID> = []
+
+    /// Queue entry IDs known to be present in the last committed (or hydrated) on-disk
+    /// `pendingComposerQueueRecovery` payload for this session.
+    private(set) var persistedComposerQueueRecoveryIDsOnDisk: Set<UUID> = []
+
+    /// Pre-dispatch `.user` row IDs materialized for deferred composer turns that have NOT yet
+    /// reached physical provider write. Excluded from persistence snapshots so a pre-write crash
+    /// never leaves a phantom `.user` row alongside an unattempted recovery record.
+    private(set) var pendingPreDispatchMaterializedUserItemIDs: [UUID: UUID] = [:]
+
     /// Persisted restart recovery entries carried forward until explicitly sent or cleared.
     /// Never auto-executed on restore.
     var persistedQueuedComposerRecovery: [AgentPersistedQueuedComposerTurn] = []
@@ -764,6 +797,7 @@ final class AgentTabSession: ObservableObject {
 
     @discardableResult
     func adoptPersistedComposerQueueRecovery(_ entries: [AgentPersistedQueuedComposerTurn]) -> [AgentPersistedQueuedComposerTurn] {
+        recordPersistedComposerQueueRecoveryOnDisk(entries)
         var existingIDs = Set(persistedQueuedComposerRecovery.map(\.id))
         var pendingIDs = Set(pendingHydratedComposerQueueRecovery.map(\.id))
         var newlyAdopted: [AgentPersistedQueuedComposerTurn] = []
@@ -783,6 +817,10 @@ final class AgentTabSession: ObservableObject {
         return newlyAdopted
     }
 
+    func recordPersistedComposerQueueRecoveryOnDisk(_ entries: [AgentPersistedQueuedComposerTurn]) {
+        persistedComposerQueueRecoveryIDsOnDisk = Set(entries.map(\.id))
+    }
+
     @discardableResult
     func dischargePersistedComposerQueueRecovery() -> Bool {
         guard !persistedQueuedComposerRecovery.isEmpty || !pendingHydratedComposerQueueRecovery.isEmpty else {
@@ -794,14 +832,67 @@ final class AgentTabSession: ObservableObject {
         return true
     }
 
+    @discardableResult
+    func dischargePersistedComposerQueueRecoveryIfComposerEmpty(draftText: String) -> Bool {
+        guard draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              pendingTaggedFileAttachments.isEmpty,
+              pendingFileAttachments.isEmpty,
+              selectedWorkflow == nil
+        else { return false }
+        return dischargePersistedComposerQueueRecovery()
+    }
+
+    func isQueuedComposerWriteAttempted(id: UUID) -> Bool {
+        attemptedQueuedComposerIDs.contains(id)
+    }
+
+    func beginRetiringQueuedComposerRecoveryBeforeWrite(id: UUID) {
+        retiringBeforeWriteQueuedComposerIDs.insert(id)
+    }
+
+    func cancelRetiringQueuedComposerRecoveryBeforeWrite(id: UUID) {
+        retiringBeforeWriteQueuedComposerIDs.remove(id)
+    }
+
+    func registerPreDispatchMaterializedUserItem(queueID: UUID, userItemID: UUID) {
+        guard !attemptedQueuedComposerIDs.contains(queueID) else { return }
+        pendingPreDispatchMaterializedUserItemIDs[queueID] = userItemID
+    }
+
+    func clearPreDispatchMaterializedUserItem(queueID: UUID) {
+        pendingPreDispatchMaterializedUserItemIDs.removeValue(forKey: queueID)
+    }
+
+    func markQueuedComposerWriteAttempted(id: UUID) {
+        if attemptedQueuedComposerIDs.insert(id).inserted {
+            attemptedQueuedComposerOrder.append(id)
+            while attemptedQueuedComposerOrder.count > Self.maxAttemptedQueuedComposerIDs {
+                let expired = attemptedQueuedComposerOrder.removeFirst()
+                attemptedQueuedComposerIDs.remove(expired)
+            }
+        }
+        retiringBeforeWriteQueuedComposerIDs.remove(id)
+        pendingPreDispatchMaterializedUserItemIDs.removeValue(forKey: id)
+        if let index = continuationOwnedQueuedTurns.firstIndex(where: { $0.id == id }) {
+            continuationOwnedQueuedTurns[index].writeAttempted = true
+        }
+        if var inFlight = codexFallbackDispatchInFlight, inFlight.id == id {
+            inFlight.writeAttempted = true
+            codexFallbackDispatchInFlight = inFlight
+        }
+    }
+
     func registerContinuationOwnedQueuedTurn(id: UUID, turn: AgentQueuedComposerTurn) {
         guard !continuationOwnedQueuedTurns.contains(where: { $0.id == id }) else { return }
-        continuationOwnedQueuedTurns.append(.init(id: id, turn: turn))
+        continuationOwnedQueuedTurns.append(.init(
+            id: id,
+            turn: turn,
+            writeAttempted: attemptedQueuedComposerIDs.contains(id)
+        ))
     }
 
     func markContinuationOwnedQueuedTurnWriteAttempted(id: UUID) {
-        guard let index = continuationOwnedQueuedTurns.firstIndex(where: { $0.id == id }) else { return }
-        continuationOwnedQueuedTurns[index].writeAttempted = true
+        markQueuedComposerWriteAttempted(id: id)
     }
 
     @discardableResult
@@ -814,7 +905,7 @@ final class AgentTabSession: ObservableObject {
     /// and Codex (`codexFallbackQueue`, `codexFallbackDispatchInFlight`) queues.
     var hasPendingQueuedFollowUps: Bool {
         !pendingInstructions.isEmpty
-            || reservedPendingInstructionID != nil
+            || reservedPendingInstruction != nil
             || !continuationOwnedQueuedTurns.isEmpty
             || !codexFallbackQueue.isEmpty
             || codexFallbackDispatchInFlight != nil
@@ -830,7 +921,7 @@ final class AgentTabSession: ObservableObject {
     /// True when a producer is actively draining/promoting a queued follow-up, distinct from
     /// inert queued siblings waiting in FIFO order behind it.
     var hasActiveQueuedFollowUpDispatch: Bool {
-        reservedPendingInstructionID != nil
+        reservedPendingInstruction != nil
             || scheduledACPFollowUp != nil
             || !continuationOwnedQueuedTurns.isEmpty
             || codexFallbackDispatchInFlight != nil
@@ -839,41 +930,45 @@ final class AgentTabSession: ObservableObject {
 
     /// All unattempted deferred local-composer turns across every live runtime holder plus any
     /// unconsumed restart recovery entries, deduplicated in FIFO order. Entries past write attempt
-    /// are excluded so uncertain writes can never auto-recover on restart.
+    /// or actively retiring before write are excluded across EVERY holder so uncertain writes can
+    /// never auto-recover on restart.
     var unattemptedPersistedComposerQueueRecovery: [AgentPersistedQueuedComposerTurn] {
         var result: [AgentPersistedQueuedComposerTurn] = []
         var seenIDs = Set<UUID>()
-        func appendIfNew(_ entry: AgentPersistedQueuedComposerTurn) {
-            guard seenIDs.insert(entry.id).inserted else { return }
+        func appendIfEligible(_ entry: AgentPersistedQueuedComposerTurn) {
+            guard !attemptedQueuedComposerIDs.contains(entry.id),
+                  !retiringBeforeWriteQueuedComposerIDs.contains(entry.id),
+                  seenIDs.insert(entry.id).inserted
+            else { return }
             result.append(entry)
         }
         // 1. Unconsumed restart recovery carried forward until user sends or clears draft
         //    (including pre-hydration pending recovery so metadata/rename saves never wipe it).
         for recovered in persistedQueuedComposerRecovery {
-            appendIfNew(recovered)
+            appendIfEligible(recovered)
         }
         for pending in pendingHydratedComposerQueueRecovery {
-            appendIfNew(pending)
+            appendIfEligible(pending)
         }
         // 2. Continuation-owned / promoted Send-now turns not yet past write attempt.
         for owned in continuationOwnedQueuedTurns where !owned.writeAttempted {
-            appendIfNew(owned.turn.persistedRecoveryRepresentation(id: owned.id))
+            appendIfEligible(owned.turn.persistedRecoveryRepresentation(id: owned.id))
         }
         // 3. Scheduled ACP follow-up batch (head + queued instructions).
         if let scheduled = scheduledACPFollowUp {
             if let turn = scheduled.instruction.deferredComposerTurn {
-                appendIfNew(turn.persistedRecoveryRepresentation(id: scheduled.instruction.id))
+                appendIfEligible(turn.persistedRecoveryRepresentation(id: scheduled.instruction.id))
             }
             for queued in scheduled.queuedInstructions {
                 if let turn = queued.instruction.deferredComposerTurn {
-                    appendIfNew(turn.persistedRecoveryRepresentation(id: queued.instruction.id))
+                    appendIfEligible(turn.persistedRecoveryRepresentation(id: queued.instruction.id))
                 }
             }
         }
         // 4. Non-Codex pending FIFO (includes any reserved successor before dispatch).
         for instruction in pendingInstructions {
             if let turn = instruction.deferredComposerTurn {
-                appendIfNew(turn.persistedRecoveryRepresentation(id: instruction.id))
+                appendIfEligible(turn.persistedRecoveryRepresentation(id: instruction.id))
             }
         }
         // 5. Codex unattempted in-flight entry.
@@ -881,12 +976,12 @@ final class AgentTabSession: ObservableObject {
            !inFlight.writeAttempted,
            let turn = inFlight.deferredComposerTurn
         {
-            appendIfNew(turn.persistedRecoveryRepresentation(id: inFlight.id))
+            appendIfEligible(turn.persistedRecoveryRepresentation(id: inFlight.id))
         }
         // 6. Codex fallback FIFO (includes .queued and .eligibleForSuccessor).
         for entry in codexFallbackQueue where !entry.writeAttempted {
             if let turn = entry.deferredComposerTurn {
-                appendIfNew(turn.persistedRecoveryRepresentation(id: entry.id))
+                appendIfEligible(turn.persistedRecoveryRepresentation(id: entry.id))
             }
         }
         return result
@@ -902,7 +997,7 @@ final class AgentTabSession: ObservableObject {
                     id: entry.id,
                     displayText: turn.displayText,
                     taggedFileCount: turn.taggedFileAttachments.count,
-                    workflowName: turn.workflow?.displayName,
+                    workflowName: turn.bubbleWorkflow?.displayName,
                     isReserved: isReserved,
                     canPromoteNow: !isReserved && canPromoteUnreserved
                 )
@@ -915,7 +1010,7 @@ final class AgentTabSession: ObservableObject {
                 id: instruction.id,
                 displayText: turn.displayText,
                 taggedFileCount: turn.taggedFileAttachments.count,
-                workflowName: turn.workflow?.displayName,
+                workflowName: turn.bubbleWorkflow?.displayName,
                 isReserved: isReserved,
                 canPromoteNow: !isReserved && canPromoteUnreserved
             )

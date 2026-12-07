@@ -522,6 +522,7 @@ final class AgentSessionPersistenceRuntime {
             case let .committed(committed):
                 receipt = committed
                 committedAcceptedID = committed.payload.providerSwitchAcceptedID
+                session.recordPersistedComposerQueueRecoveryOnDisk(committed.payload.pendingComposerQueueRecovery ?? [])
             }
             guard permits(expectation, tabID: tabID) else {
                 return .deferred("The originating writer changed after persistence committed.")
@@ -563,6 +564,10 @@ final class AgentSessionPersistenceRuntime {
             print("[AgentSessionPersistenceRuntime] Failed to save session: \(failure.message)")
             return .failed(failure)
         }
+    }
+
+    func hasInFlightSave(sessionID: UUID) -> Bool {
+        queue.inFlightSessionIDs.contains(sessionID)
     }
 
     func waitForInFlightSave(sessionID: UUID) async {
@@ -700,6 +705,7 @@ final class AgentSessionPersistenceRuntime {
             )
             switch outcome {
             case let .committed(receipt):
+                session.recordPersistedComposerQueueRecoveryOnDisk(receipt.payload.pendingComposerQueueRecovery ?? [])
                 guard !Task.isCancelled else {
                     session.isDirty = true
                     return .failure(.init(operation: .save, tabID: session.tabID, message: "The provider-switch confirmation was cancelled before live application."))

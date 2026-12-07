@@ -74,13 +74,13 @@ final class AgentSessionQueuedComposerRuntime {
                 let draft = turn.repromptedText ?? turn.rawDraftText
                 guard !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     || !turn.taggedFileAttachments.isEmpty
-                    || turn.workflow != nil
+                    || turn.selectedWorkflow != nil
                 else { return nil }
                 return RestorableEntry(
                     id: instruction.id,
                     rawDraftText: draft,
                     taggedFileAttachments: turn.taggedFileAttachments,
-                    workflow: turn.workflow,
+                    workflow: turn.selectedWorkflow,
                     workflowMutationGeneration: turn.workflowMutationGeneration
                 )
             }
@@ -92,6 +92,7 @@ final class AgentSessionQueuedComposerRuntime {
         case ordinarySubmission(
             userItem: AgentChatItem,
             rawDraftText: String,
+            hasSubstantiveUserText: Bool,
             isLocalComposerInput: Bool,
             managedTurn: AgentNoncomposerTurn?,
             codexAttemptID: UUID?,
@@ -104,11 +105,13 @@ final class AgentSessionQueuedComposerRuntime {
             repromptAudit: AgentAutomationTurnAudit.Reprompt?,
             modelRouterSettingsStore: GlobalSettingsStore? = nil,
             cancelsPendingWake: Bool,
+            dischargesRestartRecovery: Bool = true,
             onAfterAppendShouldAbort: ((_ publicationStillOwnsRow: Bool) -> Bool)? = nil
         )
         /// Materializing a deferred local-composer turn at turn-boundary continuation or Codex fallback dispatch.
         case deferredQueueMaterialization(
             turn: AgentQueuedComposerTurn,
+            preDispatchQueueID: UUID? = nil,
             modelRouterSettingsStore: GlobalSettingsStore? = nil
         )
         /// Materializing a deferred local-composer turn at an explicit `wait_for_instruction` boundary.
@@ -121,11 +124,169 @@ final class AgentSessionQueuedComposerRuntime {
     /// Optional presentation-side hook to mirror tagged-file auto-selection in workspace context.
     var autoSelectTaggedFiles: (@MainActor (_ tabID: UUID, _ text: String, _ taggedFiles: [AgentTaggedFileAttachment]) -> Void)?
     var modelRouterSettingsStore: GlobalSettingsStore = .shared
+    var workflowResolver: @MainActor (String) -> AgentWorkflowDefinition? = {
+        AgentWorkflowStore.shared.resolveWorkflow($0)
+    }
 
     private weak var scope: AgentSessionRuntimeStore.Scope?
 
     init(scope: AgentSessionRuntimeStore.Scope) {
         self.scope = scope
+    }
+
+    func resolveWorkflow(id: String) -> AgentWorkflowDefinition? {
+        workflowResolver(id)
+    }
+
+    /// Unified tagged-file deduplication across live FIFO restoration and restart hydration.
+    /// Deduplicates by `relativePath` so duplicate references never accumulate.
+    @discardableResult
+    func mergeRestoredTaggedFiles(
+        _ incoming: [AgentTaggedFileAttachment],
+        into session: AgentTabSession,
+        prepend: Bool
+    ) -> [AgentTaggedFileAttachment] {
+        guard !incoming.isEmpty else { return [] }
+        var seenPaths = Set(session.pendingTaggedFileAttachments.map(\.relativePath))
+        let restored = incoming.filter { seenPaths.insert($0.relativePath).inserted }
+        guard !restored.isEmpty else { return [] }
+        if prepend {
+            session.pendingTaggedFileAttachments = restored + session.pendingTaggedFileAttachments
+        } else {
+            session.pendingTaggedFileAttachments.append(contentsOf: restored)
+        }
+        return restored
+    }
+
+    /// Durably retires a previously-persisted unsent queue recovery record BEFORE the physical
+    /// provider write executes, so a crash after write can never resurrect an attempted message.
+    /// Fast-paths in O(1) with zero disk I/O when `id` has never been persisted to disk and no
+    /// save is currently in flight for the session.
+    func retireQueuedComposerRecoveryBeforeWrite(
+        id: UUID,
+        session: AgentTabSession
+    ) async -> Bool {
+        guard let owner = scope, owner.sessions[session.tabID] === session else { return false }
+        let binding = BindingFence(session: session)
+        session.beginRetiringQueuedComposerRecoveryBeforeWrite(id: id)
+        var succeeded = false
+        defer {
+            if !succeeded, !session.isQueuedComposerWriteAttempted(id: id) {
+                session.cancelRetiringQueuedComposerRecoveryBeforeWrite(id: id)
+            }
+        }
+        guard let sessionID = session.activeAgentSessionID else {
+            succeeded = true
+            return true
+        }
+        if owner.persistence.hasInFlightSave(sessionID: sessionID) {
+            await owner.persistence.waitForInFlightSave(sessionID: sessionID)
+            guard owner.sessions[session.tabID] === session, binding.matches(session) else {
+                return false
+            }
+        }
+        guard session.persistedComposerQueueRecoveryIDsOnDisk.contains(id) else {
+            succeeded = true
+            return true
+        }
+        await owner.persistence.flushSave(for: session.tabID)
+        guard owner.sessions[session.tabID] === session, binding.matches(session) else {
+            return false
+        }
+        if session.persistedComposerQueueRecoveryIDsOnDisk.contains(id) {
+            return false
+        }
+        succeeded = true
+        return true
+    }
+
+    /// Shared scope-owned deferred continuation launch settlement used by both canonical and
+    /// compatibility launch compositions: pre-flight gates, deferred `.user` materialization,
+    /// pre-write durable retirement, dispatch observation, and exact pre-write rollback.
+    func runDeferredLaunch(
+        session: AgentTabSession,
+        instruction: AgentRunPendingInstruction,
+        turn: AgentQueuedComposerTurn,
+        outcome: AgentRunStartOutcomeRecorder,
+        preFlight: @MainActor () -> Bool = { true },
+        start: @MainActor (_ options: AgentDirectRunStartOptions) async -> CodexAgentModeCoordinator.NativeSendOutcome?
+    ) async {
+        let restorationBinding = BindingFence(session: session)
+        let stopFence = instruction.stopFence ?? AgentRunStartStopFence(session: session)
+        guard preFlight(),
+              stopFence.permitsStart(of: session),
+              session.pendingHandoff.providerSwitchDelivery == nil
+              || session.pendingHandoff.providerSwitchAcceptedID != nil
+        else {
+            outcome.deferredTurnHandledByLauncher = true
+            outcome.deferredTurnRestorationEntry = RestorableEntry.from(instruction)
+            outcome.recordStartFailure(message: "Queued message could not start on this session.")
+            return
+        }
+        let accepted = acceptTurn(
+            session: session,
+            mode: .deferredQueueMaterialization(turn: turn, preDispatchQueueID: instruction.id)
+        )
+        let dispatchObservation = AgentRunDispatchObservation(
+            beforePhysicalWrite: { [weak self, weak session] in
+                guard let self, let session else { return false }
+                return await retireQueuedComposerRecoveryBeforeWrite(id: instruction.id, session: session)
+            },
+            onBeginAttempt: { [weak self, weak session] in
+                guard let session else { return }
+                session.markQueuedComposerWriteAttempted(id: instruction.id)
+                session.isDirty = true
+                self?.scope?.persistence.scheduleSave(for: session)
+            }
+        )
+        outcome.dispatchObservation = dispatchObservation
+        let nativeOutcome = await start(
+            .init(
+                skipsSlashExpansion: turn.skipsSlashExpansion,
+                stopFence: stopFence,
+                localComposerCandidate: accepted.localComposerCandidate,
+                initialUserItemID: accepted.userItem.id,
+                restorationDraftText: turn.repromptedText ?? turn.rawDraftText,
+                defersCandidateSettlementToCaller: true
+            )
+        )
+        let physicalDispatch: AgentRunDispatchObservation.Outcome
+        if let nativeOutcome {
+            switch nativeOutcome {
+            case .sent, .queuedFallback:
+                physicalDispatch = .dispatched
+            case .preDispatchRejected, .failed, .stale, .cancelled:
+                dispatchObservation.finish()
+                physicalDispatch = await dispatchObservation.outcome()
+            }
+        } else if outcome.outcome.didStart {
+            physicalDispatch = await dispatchObservation.outcome()
+        } else {
+            dispatchObservation.finish()
+            physicalDispatch = await dispatchObservation.outcome()
+        }
+        outcome.deferredTurnHandledByLauncher = true
+        switch physicalDispatch {
+        case .dispatched, .queued:
+            session.clearPreDispatchMaterializedUserItem(queueID: instruction.id)
+            session.settleLocalComposerOrigin(accepted.localComposerCandidate, disposition: .retained)
+            outcome.deferredTurnRestorationEntry = nil
+        case .notAttempted:
+            session.cancelRetiringQueuedComposerRecoveryBeforeWrite(id: instruction.id)
+            session.clearPreDispatchMaterializedUserItem(queueID: instruction.id)
+            _ = rollbackExactMaterializedTurn(
+                session: session,
+                accepted: accepted,
+                expectedBinding: restorationBinding
+            )
+            outcome.deferredTurnRestorationEntry = session.isQueuedComposerWriteAttempted(id: instruction.id)
+                ? nil : RestorableEntry.from(instruction)
+            outcome.recordStartFailure(message: "Queued message was not dispatched to the provider.")
+        case .unconfirmed:
+            session.clearPreDispatchMaterializedUserItem(queueID: instruction.id)
+            session.settleLocalComposerOrigin(accepted.localComposerCandidate, disposition: .retained)
+            outcome.deferredTurnRestorationEntry = nil
+        }
     }
 
     /// Single scope-owned composer acceptance seam shared across ordinary submission,
@@ -136,9 +297,9 @@ final class AgentSessionQueuedComposerRuntime {
     ) -> AcceptedTurn {
         guard let owner = scope else {
             let fallbackItem: AgentChatItem = switch mode {
-            case let .ordinarySubmission(userItem, _, _, _, _, _, _, _, _, _, _, _, _, _, _):
+            case let .ordinarySubmission(userItem, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _):
                 userItem
-            case let .deferredQueueMaterialization(turn, _),
+            case let .deferredQueueMaterialization(turn, _, _),
                  let .instructionWaitDelivery(turn, _):
                 makeDeferredUserItem(from: turn, session: session)
             }
@@ -153,6 +314,7 @@ final class AgentSessionQueuedComposerRuntime {
         }
 
         let userItem: AgentChatItem
+        let hasSubstantiveUserText: Bool
         let isLocalComposerInput: Bool
         let isManagedTurn: Bool
         let hasCodexAttemptID: Bool
@@ -168,14 +330,17 @@ final class AgentSessionQueuedComposerRuntime {
         let rawTextForAutoSelect: String
         let cancelsPendingWake: Bool
         let dischargesRestartRecovery: Bool
+        let preDispatchQueueID: UUID?
         let onAfterAppendShouldAbort: ((_ publicationStillOwnsRow: Bool) -> Bool)?
 
         switch mode {
         case let .ordinarySubmission(
-            item, rawDraftText, localInput, managed, codexAttemptID, origin,
-            restorationWorkflow, publication, host, rAudit, aeAudit, rpAudit, routerSettings, shouldCancelWake, abortCheck
+            item, rawDraftText, substantiveText, localInput, managed, codexAttemptID, origin,
+            restorationWorkflow, publication, host, rAudit, aeAudit, rpAudit, routerSettings,
+            shouldCancelWake, shouldDischargeRecovery, abortCheck
         ):
             userItem = item
+            hasSubstantiveUserText = substantiveText
             isLocalComposerInput = localInput
             isManagedTurn = managed != nil
             hasCodexAttemptID = codexAttemptID != nil
@@ -190,16 +355,19 @@ final class AgentSessionQueuedComposerRuntime {
             taggedFilesForAutoSelect = item.taggedFileAttachments
             rawTextForAutoSelect = rawDraftText
             cancelsPendingWake = shouldCancelWake
-            dischargesRestartRecovery = localInput && managed == nil && codexAttemptID == nil
+            dischargesRestartRecovery = shouldDischargeRecovery && localInput && managed == nil && codexAttemptID == nil
+            preDispatchQueueID = nil
             onAfterAppendShouldAbort = abortCheck
 
-        case let .deferredQueueMaterialization(turn, routerSettings):
+        case let .deferredQueueMaterialization(turn, queueID, routerSettings):
             userItem = makeDeferredUserItem(from: turn, session: session)
+            hasSubstantiveUserText = !(turn.repromptedText ?? turn.rawDraftText)
+                .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             isLocalComposerInput = true
             isManagedTurn = false
             hasCodexAttemptID = false
             composerOrigin = .localComposer
-            restorationSelectedWorkflow = turn.workflow
+            restorationSelectedWorkflow = turn.selectedWorkflow
             canonicalPublication = nil
             canonicalHost = nil
             routerAudit = nil
@@ -210,15 +378,18 @@ final class AgentSessionQueuedComposerRuntime {
             rawTextForAutoSelect = turn.rawDraftText
             cancelsPendingWake = true
             dischargesRestartRecovery = false
+            preDispatchQueueID = queueID
             onAfterAppendShouldAbort = nil
 
         case let .instructionWaitDelivery(turn, routerSettings):
             userItem = makeDeferredUserItem(from: turn, session: session)
+            hasSubstantiveUserText = !(turn.repromptedText ?? turn.rawDraftText)
+                .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             isLocalComposerInput = true
             isManagedTurn = false
             hasCodexAttemptID = false
             composerOrigin = .localComposer
-            restorationSelectedWorkflow = turn.workflow
+            restorationSelectedWorkflow = turn.selectedWorkflow
             canonicalPublication = nil
             canonicalHost = nil
             routerAudit = nil
@@ -229,6 +400,7 @@ final class AgentSessionQueuedComposerRuntime {
             rawTextForAutoSelect = turn.rawDraftText
             cancelsPendingWake = true
             dischargesRestartRecovery = false
+            preDispatchQueueID = nil
             onAfterAppendShouldAbort = nil
         }
 
@@ -240,6 +412,9 @@ final class AgentSessionQueuedComposerRuntime {
         session.noteAcceptedTaskInput()
 
         let anchorRollback = owner.turnTiming.recordAgentTurnUserAnchor(for: session, userItem: userItem)
+        if let preDispatchQueueID {
+            session.registerPreDispatchMaterializedUserItem(queueID: preDispatchQueueID, userItemID: userItem.id)
+        }
         session.appendItem(userItem)
         if isLocalComposerInput, !isManagedTurn, !hasCodexAttemptID {
             session.composerStartCancellation?.recordOptimisticInput(
@@ -252,9 +427,8 @@ final class AgentSessionQueuedComposerRuntime {
                 && session.sourceItemsRevision == $0.expectedSourceRevision
                 && session.items.last == $0.item
         } ?? true
-        let hasSubstantiveText = !userItem.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let localComposerCandidate = composerOrigin == .localComposer && isLocalComposerInput
-            && !isManagedTurn && !hasCodexAttemptID && hasSubstantiveText && publicationStillOwnsRow
+            && !isManagedTurn && !hasCodexAttemptID && hasSubstantiveUserText && publicationStillOwnsRow
             ? session.registerLocalComposerCandidate(itemID: userItem.id, at: session.items.count - 1)
             : nil
 
@@ -315,7 +489,9 @@ final class AgentSessionQueuedComposerRuntime {
 
         session.isDirty = true
         owner.presentation.bindingChanged(session)
-        owner.persistence.scheduleSave(for: session)
+        if preDispatchQueueID == nil {
+            owner.persistence.scheduleSave(for: session)
+        }
 
         return AcceptedTurn(
             userItem: userItem,
@@ -380,13 +556,11 @@ final class AgentSessionQueuedComposerRuntime {
               expectedBinding.matches(session)
         else { return }
 
-        var seenPaths = Set(session.pendingTaggedFileAttachments.map(\.relativePath))
-        let restoredTags = entries
-            .flatMap(\.taggedFileAttachments)
-            .filter { seenPaths.insert($0.relativePath).inserted }
-        if !restoredTags.isEmpty {
-            session.pendingTaggedFileAttachments = restoredTags + session.pendingTaggedFileAttachments
-        }
+        _ = mergeRestoredTaggedFiles(
+            entries.flatMap(\.taggedFileAttachments),
+            into: session,
+            prepend: true
+        )
 
         if session.selectedWorkflow == nil,
            let workflowEntry = entries.first(where: { $0.workflow != nil }),
@@ -423,7 +597,7 @@ final class AgentSessionQueuedComposerRuntime {
             attachments: [],
             taggedFileAttachments: turn.taggedFileAttachments,
             sequenceIndex: session.nextSequenceIndex,
-            workflow: turn.workflow,
+            workflow: turn.bubbleWorkflow,
             dispatchedProviderText: turn.repromptedText != nil ? turn.composedBaseText : nil
         )
     }

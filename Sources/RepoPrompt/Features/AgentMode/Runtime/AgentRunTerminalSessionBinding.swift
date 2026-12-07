@@ -15,6 +15,14 @@ enum AgentRunFollowUpReleaseReason: Equatable {
     case retryBudgetExhausted(String)
 }
 
+/// Distinguishes one terminal commit's transfer attempt (`transferID`) from the stable queued
+/// instruction identity (`instructionID`) so a legitimately requeued successor can be reserved
+/// and consumed on a subsequent terminal revision while keeping each terminal commit once-only.
+struct AgentRunTerminalFollowUpReservation: Equatable {
+    let transferID: UUID
+    let instructionID: UUID
+}
+
 @MainActor
 struct AgentRunTerminalSessionBinding {
     struct Hooks {
@@ -66,9 +74,9 @@ struct AgentRunTerminalSessionBinding {
     private let queuedFollowUpProvider: @MainActor () -> String?
     private let followUpPendingSetter: @MainActor (Bool) -> Void
     private let firstQueuedFollowUpRemover: @MainActor () -> AgentRunPendingInstruction?
-    private let firstQueuedFollowUpReserver: (@MainActor () -> UUID?)?
-    private let reservedQueuedFollowUpTaker: (@MainActor (UUID) -> AgentRunPendingInstruction?)?
-    private let reservedQueuedFollowUpReleaser: (@MainActor (UUID, AgentRunFollowUpReleaseReason) -> Void)?
+    private let firstQueuedFollowUpReserver: (@MainActor () -> AgentRunTerminalFollowUpReservation?)?
+    private let reservedQueuedFollowUpTaker: (@MainActor (AgentRunTerminalFollowUpReservation) -> AgentRunPendingInstruction?)?
+    private let reservedQueuedFollowUpReleaser: (@MainActor (AgentRunTerminalFollowUpReservation, AgentRunFollowUpReleaseReason) -> Void)?
     private let failureQueuedFollowUpsAbandoner: (@MainActor () -> Void)?
     private let errorAppender: @MainActor (String) -> Void
     private let activeStateFinisher: @MainActor (AgentRunOwnership, AgentSessionRunState, String) -> Void
@@ -87,9 +95,9 @@ struct AgentRunTerminalSessionBinding {
         queuedFollowUp: @escaping @MainActor () -> String?,
         setFollowUpPending: @escaping @MainActor (Bool) -> Void,
         removeFirstQueuedFollowUp: @escaping @MainActor () -> AgentRunPendingInstruction?,
-        reserveFirstQueuedFollowUp: (@MainActor () -> UUID?)? = nil,
-        takeReservedQueuedFollowUp: (@MainActor (UUID) -> AgentRunPendingInstruction?)? = nil,
-        releaseReservedQueuedFollowUp: (@MainActor (UUID, AgentRunFollowUpReleaseReason) -> Void)? = nil,
+        reserveFirstQueuedFollowUp: (@MainActor () -> AgentRunTerminalFollowUpReservation?)? = nil,
+        takeReservedQueuedFollowUp: (@MainActor (AgentRunTerminalFollowUpReservation) -> AgentRunPendingInstruction?)? = nil,
+        releaseReservedQueuedFollowUp: (@MainActor (AgentRunTerminalFollowUpReservation, AgentRunFollowUpReleaseReason) -> Void)? = nil,
         abandonQueuedFollowUpsOnFailure: (@MainActor () -> Void)? = nil,
         appendError: @escaping @MainActor (String) -> Void,
         finishActiveState: @escaping @MainActor (AgentRunOwnership, AgentSessionRunState, String) -> Void,
@@ -148,16 +156,19 @@ struct AgentRunTerminalSessionBinding {
         firstQueuedFollowUpReserver != nil && reservedQueuedFollowUpTaker != nil
     }
 
-    func reserveFirstQueuedFollowUp() -> UUID? {
+    func reserveFirstQueuedFollowUp() -> AgentRunTerminalFollowUpReservation? {
         firstQueuedFollowUpReserver?()
     }
 
-    func takeReservedQueuedFollowUp(id: UUID) -> AgentRunPendingInstruction? {
-        reservedQueuedFollowUpTaker?(id)
+    func takeReservedQueuedFollowUp(_ reservation: AgentRunTerminalFollowUpReservation) -> AgentRunPendingInstruction? {
+        reservedQueuedFollowUpTaker?(reservation)
     }
 
-    func releaseReservedQueuedFollowUp(id: UUID, reason: AgentRunFollowUpReleaseReason) {
-        reservedQueuedFollowUpReleaser?(id, reason)
+    func releaseReservedQueuedFollowUp(
+        _ reservation: AgentRunTerminalFollowUpReservation,
+        reason: AgentRunFollowUpReleaseReason
+    ) {
+        reservedQueuedFollowUpReleaser?(reservation, reason)
     }
 
     func abandonQueuedFollowUpsOnFailure() {

@@ -8,14 +8,37 @@ struct AgentQueuedComposerTurn: Equatable {
     let displayText: String
     let composedBaseText: String
     let taggedFileAttachments: [AgentTaggedFileAttachment]
-    let workflow: AgentWorkflowDefinition?
+    /// Explicitly selected composer workflow (never a display-only slash skill pill).
+    let selectedWorkflow: AgentWorkflowDefinition?
+    /// Transcript bubble display workflow (`selectedWorkflow` or display-only slash skill metadata).
+    let bubbleWorkflow: AgentWorkflowDefinition?
     let workflowMutationGeneration: UInt64?
     let repromptedText: String?
     let repromptAudit: AgentAutomationTurnAudit.Reprompt?
     let skipsSlashExpansion: Bool
 
-    var persistedRecoveryRepresentation: AgentPersistedQueuedComposerTurn {
-        persistedRecoveryRepresentation(id: UUID())
+    init(
+        rawDraftText: String,
+        displayText: String,
+        composedBaseText: String,
+        taggedFileAttachments: [AgentTaggedFileAttachment] = [],
+        selectedWorkflow: AgentWorkflowDefinition? = nil,
+        bubbleWorkflow: AgentWorkflowDefinition? = nil,
+        workflowMutationGeneration: UInt64? = nil,
+        repromptedText: String? = nil,
+        repromptAudit: AgentAutomationTurnAudit.Reprompt? = nil,
+        skipsSlashExpansion: Bool = false
+    ) {
+        self.rawDraftText = rawDraftText
+        self.displayText = displayText
+        self.composedBaseText = composedBaseText
+        self.taggedFileAttachments = taggedFileAttachments
+        self.selectedWorkflow = selectedWorkflow
+        self.bubbleWorkflow = bubbleWorkflow ?? selectedWorkflow
+        self.workflowMutationGeneration = workflowMutationGeneration
+        self.repromptedText = repromptedText
+        self.repromptAudit = repromptAudit
+        self.skipsSlashExpansion = skipsSlashExpansion
     }
 
     func persistedRecoveryRepresentation(id: UUID) -> AgentPersistedQueuedComposerTurn {
@@ -23,7 +46,7 @@ struct AgentQueuedComposerTurn: Equatable {
             id: id,
             rawDraftText: repromptedText ?? rawDraftText,
             taggedFileAttachments: taggedFileAttachments,
-            workflowID: workflow?.id
+            workflowID: selectedWorkflow?.id
         )
     }
 }

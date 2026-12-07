@@ -14,6 +14,7 @@ extension AgentModeViewModel {
             || session.runState == .waitingForApproval
             || session.runState == .waitingForQuestion,
             session.purpose == nil,
+            !session.isComposerSubmissionInFlight,
             !session.isPreparingInitialWorktree,
             !session.isChangingExecutionLocation,
             !session.bindingTransitionInProgress,
@@ -152,7 +153,8 @@ extension AgentModeViewModel {
             displayText: displayText,
             composedBaseText: composedBaseText,
             taggedFileAttachments: taggedFiles,
-            workflow: bubbleWorkflow,
+            selectedWorkflow: activeWorkflow,
+            bubbleWorkflow: bubbleWorkflow,
             workflowMutationGeneration: workflowGeneration,
             repromptedText: nil,
             repromptAudit: nil,
@@ -220,7 +222,7 @@ extension AgentModeViewModel {
                 id: id,
                 rawDraftText: removedTurn.repromptedText ?? removedTurn.rawDraftText,
                 taggedFileAttachments: removedTurn.taggedFileAttachments,
-                workflow: removedTurn.workflow,
+                workflow: removedTurn.selectedWorkflow,
                 workflowMutationGeneration: removedTurn.workflowMutationGeneration
             )],
             to: session,
@@ -267,12 +269,12 @@ extension AgentModeViewModel {
         guard case let .claimed(claim) = claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false) else {
             return .blocked(message: "Another submission is already in progress.")
         }
-        defer { releaseComposerSubmitClaim(claim) }
 
         let restorationBinding = AgentSessionQueuedComposerRuntime.BindingFence(session: session)
         let promotedTurn: AgentQueuedComposerTurn
         if session.selectedAgent == .codexExec {
             guard let turn = codexCoordinator.takeUnreservedUserQueuedTurnForPromotion(id: id, session: session) else {
+                releaseComposerSubmitClaim(claim)
                 return .blocked(message: "This queued message is already starting.")
             }
             promotedTurn = turn
@@ -281,6 +283,7 @@ extension AgentModeViewModel {
                   let index = session.pendingInstructions.firstIndex(where: { $0.id == id }),
                   case let .deferredLocalComposer(turn) = session.pendingInstructions[index].payload
             else {
+                releaseComposerSubmitClaim(claim)
                 return .blocked(message: "This queued message is already starting.")
             }
             session.pendingInstructions.remove(at: index)
@@ -289,8 +292,37 @@ extension AgentModeViewModel {
         }
 
         session.registerContinuationOwnedQueuedTurn(id: id, turn: promotedTurn)
-        defer { session.releaseContinuationOwnedQueuedTurn(id: id) }
 
+        @MainActor func settlePromotion(_ outcome: UserTurnSubmissionResult) {
+            releaseComposerSubmitClaim(claim)
+            session.releaseContinuationOwnedQueuedTurn(id: id)
+            if case let .blocked(message) = outcome {
+                if !session.isQueuedComposerWriteAttempted(id: id) {
+                    runtimeSessionStore.queuedComposer.restoreQueuedTurnsFIFO(
+                        [.init(
+                            id: id,
+                            rawDraftText: promotedTurn.repromptedText ?? promotedTurn.rawDraftText,
+                            taggedFileAttachments: promotedTurn.taggedFileAttachments,
+                            workflow: promotedTurn.selectedWorkflow,
+                            workflowMutationGeneration: promotedTurn.workflowMutationGeneration
+                        )],
+                        to: session,
+                        expectedBinding: restorationBinding,
+                        message: message
+                    )
+                    if currentTabID == tabID {
+                        selectedWorkflow = session.selectedWorkflow
+                    }
+                }
+            } else {
+                session.markQueuedComposerWriteAttempted(id: id)
+            }
+            updateBindingsFromSession(session)
+            persistenceRuntime.scheduleSave(for: tabID)
+            requestUIRefresh(tabID: tabID, urgent: true)
+        }
+
+        var asyncTaskTransferred = false
         let trimmed = promotedTurn.rawDraftText.trimmingCharacters(in: .whitespacesAndNewlines)
         let result = submitPreparedUserTurn(
             tabID: tabID,
@@ -298,37 +330,33 @@ extension AgentModeViewModel {
             trimmedText: trimmed,
             attachmentsToSend: [],
             taggedFilesToSend: promotedTurn.taggedFileAttachments,
-            activeWorkflow: promotedTurn.workflow,
+            activeWorkflow: promotedTurn.selectedWorkflow,
             rawDraftText: promotedTurn.repromptedText ?? promotedTurn.rawDraftText,
             composerOrigin: .localComposer,
             repromptedText: promotedTurn.repromptedText,
             repromptAudit: promotedTurn.repromptAudit,
-            restorationSelectedWorkflow: promotedTurn.workflow,
+            restorationSelectedWorkflow: promotedTurn.selectedWorkflow,
             restorationSelectedWorkflowMutationGeneration: promotedTurn.workflowMutationGeneration,
             stopFence: AgentRunStartStopFence(session: session),
             isLocalComposerInput: true,
-            providerSwitchClaim: claim
-        )
-        if case let .blocked(message) = result {
-            runtimeSessionStore.queuedComposer.restoreQueuedTurnsFIFO(
-                [.init(
-                    id: id,
-                    rawDraftText: promotedTurn.repromptedText ?? promotedTurn.rawDraftText,
-                    taggedFileAttachments: promotedTurn.taggedFileAttachments,
-                    workflow: promotedTurn.workflow,
-                    workflowMutationGeneration: promotedTurn.workflowMutationGeneration
-                )],
-                to: session,
-                expectedBinding: restorationBinding,
-                message: message
-            )
-            if currentTabID == tabID {
-                selectedWorkflow = session.selectedWorkflow
+            providerSwitchClaim: claim,
+            dischargesRestartRecovery: false,
+            clearsLiveComposerStateOnPreparedSend: false,
+            scheduledProviderSwitchSubmission: { [self] task in
+                asyncTaskTransferred = true
+                runtimeSessionStore.continuation.trackProducer(for: session) {
+                    let asyncResult = await task.value
+                    settlePromotion(asyncResult)
+                }
             }
+        )
+        if !asyncTaskTransferred {
+            settlePromotion(result)
+        } else {
+            updateBindingsFromSession(session)
+            persistenceRuntime.scheduleSave(for: tabID)
+            requestUIRefresh(tabID: tabID, urgent: true)
         }
-        updateBindingsFromSession(session)
-        persistenceRuntime.scheduleSave(for: tabID)
-        requestUIRefresh(tabID: tabID, urgent: true)
         return result
     }
 }

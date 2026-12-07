@@ -30,7 +30,11 @@ struct AgentRunTerminalCommitRevision: Equatable {
     let mcpPublicationEnvelope: AgentRunTerminalPublicationEnvelope?
     let successorKind: AgentRunEpochTransitionKind?
     let providerSuccessorID: UUID?
-    let followUpSuccessorID: UUID?
+    let followUpReservation: AgentRunTerminalFollowUpReservation?
+
+    var followUpSuccessorID: UUID? {
+        followUpReservation?.transferID
+    }
 
     init(
         commitID: UUID,
@@ -44,7 +48,7 @@ struct AgentRunTerminalCommitRevision: Equatable {
         mcpPublicationEnvelope: AgentRunTerminalPublicationEnvelope?,
         successorKind: AgentRunEpochTransitionKind?,
         providerSuccessorID: UUID?,
-        followUpSuccessorID: UUID? = nil
+        followUpReservation: AgentRunTerminalFollowUpReservation? = nil
     ) {
         self.commitID = commitID
         self.ownership = ownership
@@ -57,7 +61,7 @@ struct AgentRunTerminalCommitRevision: Equatable {
         self.mcpPublicationEnvelope = mcpPublicationEnvelope
         self.successorKind = successorKind
         self.providerSuccessorID = providerSuccessorID
-        self.followUpSuccessorID = followUpSuccessorID
+        self.followUpReservation = followUpReservation
     }
 }
 
@@ -343,18 +347,18 @@ final class AgentRunTerminalCommitBarrier {
             return nil
         }
 
-        let reservedFollowUpID: UUID?
+        let reservedFollowUp: AgentRunTerminalFollowUpReservation?
         let hasQueuedFollowUp: Bool
         if request.terminalState == .completed, request.supportsFollowUp {
             if binding.usesExactFollowUpReservation {
-                reservedFollowUpID = binding.reserveFirstQueuedFollowUp()
-                hasQueuedFollowUp = reservedFollowUpID != nil
+                reservedFollowUp = binding.reserveFirstQueuedFollowUp()
+                hasQueuedFollowUp = reservedFollowUp != nil
             } else {
-                reservedFollowUpID = nil
+                reservedFollowUp = nil
                 hasQueuedFollowUp = binding.queuedFollowUp != nil
             }
         } else {
-            reservedFollowUpID = nil
+            reservedFollowUp = nil
             hasQueuedFollowUp = false
         }
         assert(
@@ -422,7 +426,7 @@ final class AgentRunTerminalCommitBarrier {
             ),
             successorKind: successorKind,
             providerSuccessorID: providerSuccessor?.id,
-            followUpSuccessorID: reservedFollowUpID
+            followUpReservation: reservedFollowUp
         )
         lifecycle.stageTerminalRevision(revision)
 
@@ -540,39 +544,39 @@ final class AgentRunTerminalCommitBarrier {
               revision.providerSuccessorID == nil,
               let publicationResult
         else { return nil }
-        let exactID = revision.followUpSuccessorID
+        let reservation = revision.followUpReservation
         switch publicationResult {
         case let .accepted(successorEpoch):
             guard binding.hooks.permitsTerminalSuccessor(revision, publicationResult) else {
-                if let exactID {
-                    cancelFollowUpPublicationRetry(for: exactID)
-                    binding.releaseReservedQueuedFollowUp(id: exactID, reason: .stalePublication)
+                if let reservation {
+                    cancelFollowUpPublicationRetry(for: reservation.transferID)
+                    binding.releaseReservedQueuedFollowUp(reservation, reason: .stalePublication)
                     binding.setFollowUpPending(false)
                 }
                 return nil
             }
             if revision.mcpPublicationEnvelope != nil, successorEpoch == nil {
-                if let exactID {
-                    cancelFollowUpPublicationRetry(for: exactID)
+                if let reservation {
+                    cancelFollowUpPublicationRetry(for: reservation.transferID)
                     binding.releaseReservedQueuedFollowUp(
-                        id: exactID,
+                        reservation,
                         reason: .permanentRejection("missing_successor_epoch")
                     )
                     binding.setFollowUpPending(false)
                 }
                 return nil
             }
-            if let exactID {
-                guard !consumedFollowUpSuccessorIDs.contains(exactID) else {
+            if let reservation {
+                guard !consumedFollowUpSuccessorIDs.contains(reservation.transferID) else {
                     return nil
                 }
-                guard let instruction = binding.takeReservedQueuedFollowUp(id: exactID) else {
-                    cancelFollowUpPublicationRetry(for: exactID)
+                guard let instruction = binding.takeReservedQueuedFollowUp(reservation) else {
+                    cancelFollowUpPublicationRetry(for: reservation.transferID)
                     binding.setFollowUpPending(false)
                     return nil
                 }
-                recordConsumedFollowUpSuccessor(exactID)
-                cancelFollowUpPublicationRetry(for: exactID)
+                recordConsumedFollowUpSuccessor(reservation.transferID)
+                cancelFollowUpPublicationRetry(for: reservation.transferID)
                 return instruction
             }
             guard binding.queuedFollowUp != nil else {
@@ -581,12 +585,12 @@ final class AgentRunTerminalCommitBarrier {
             }
             return binding.removeFirstQueuedFollowUp()
         case let .rejected(reason):
-            guard let exactID else { return nil }
-            guard !consumedFollowUpSuccessorIDs.contains(exactID) else { return nil }
+            guard let reservation else { return nil }
+            guard !consumedFollowUpSuccessorIDs.contains(reservation.transferID) else { return nil }
             if !Self.publicationRejectionIsRetryable(reason) {
-                cancelFollowUpPublicationRetry(for: exactID)
+                cancelFollowUpPublicationRetry(for: reservation.transferID)
                 binding.releaseReservedQueuedFollowUp(
-                    id: exactID,
+                    reservation,
                     reason: .permanentRejection(reason)
                 )
                 binding.setFollowUpPending(false)
@@ -594,15 +598,15 @@ final class AgentRunTerminalCommitBarrier {
                 scheduleFollowUpPublicationRetryIfNeeded(
                     binding: binding,
                     revision: revision,
-                    followUpID: exactID,
+                    reservation: reservation,
                     initialReason: reason
                 )
             }
             return nil
         case .stale:
-            if let exactID {
-                cancelFollowUpPublicationRetry(for: exactID)
-                binding.releaseReservedQueuedFollowUp(id: exactID, reason: .stalePublication)
+            if let reservation {
+                cancelFollowUpPublicationRetry(for: reservation.transferID)
+                binding.releaseReservedQueuedFollowUp(reservation, reason: .stalePublication)
             } else {
                 _ = binding.removeFirstQueuedFollowUp()
             }
@@ -611,37 +615,38 @@ final class AgentRunTerminalCommitBarrier {
         }
     }
 
-    private func recordConsumedFollowUpSuccessor(_ id: UUID) {
-        consumedFollowUpSuccessorIDs.insert(id)
-        consumedFollowUpSuccessorOrder.append(id)
+    private func recordConsumedFollowUpSuccessor(_ transferID: UUID) {
+        consumedFollowUpSuccessorIDs.insert(transferID)
+        consumedFollowUpSuccessorOrder.append(transferID)
         while consumedFollowUpSuccessorOrder.count > maxConsumedProviderSuccessorTombstones {
             let expiredID = consumedFollowUpSuccessorOrder.removeFirst()
             consumedFollowUpSuccessorIDs.remove(expiredID)
         }
     }
 
-    private func cancelFollowUpPublicationRetry(for id: UUID) {
-        followUpPublicationRetryTasks.removeValue(forKey: id)?.cancel()
+    private func cancelFollowUpPublicationRetry(for transferID: UUID) {
+        followUpPublicationRetryTasks.removeValue(forKey: transferID)?.cancel()
     }
 
     private func scheduleFollowUpPublicationRetryIfNeeded(
         binding: AgentRunTerminalSessionBinding,
         revision: AgentRunTerminalCommitRevision,
-        followUpID: UUID,
+        reservation: AgentRunTerminalFollowUpReservation,
         initialReason: String
     ) {
-        guard followUpPublicationRetryTasks[followUpID] == nil else { return }
+        let transferID = reservation.transferID
+        guard followUpPublicationRetryTasks[transferID] == nil else { return }
         if maxFollowUpPublicationRetries == 0 {
             binding.releaseReservedQueuedFollowUp(
-                id: followUpID,
+                reservation,
                 reason: .retryBudgetExhausted(initialReason)
             )
             binding.setFollowUpPending(false)
             return
         }
-        followUpPublicationRetryTasks[followUpID] = Task { @MainActor [weak self] in
+        followUpPublicationRetryTasks[transferID] = Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { followUpPublicationRetryTasks.removeValue(forKey: followUpID) }
+            defer { followUpPublicationRetryTasks.removeValue(forKey: transferID) }
             var retryDelayNanos = initialFollowUpRetryDelayNanos
             var latestReason = initialReason
             for _ in 0 ..< maxFollowUpPublicationRetries {
@@ -652,10 +657,10 @@ final class AgentRunTerminalCommitBarrier {
                 guard !Task.isCancelled,
                       binding.lifecycle.lastTerminalCommitRevision == revision,
                       binding.lifecycle.lastTerminalPublicationResult?.isResolved != true,
-                      !consumedFollowUpSuccessorIDs.contains(followUpID)
+                      !consumedFollowUpSuccessorIDs.contains(transferID)
                 else { return }
                 guard binding.hooks.permitsTerminalSuccessor(revision, .accepted(successorEpoch: nil)) else {
-                    binding.releaseReservedQueuedFollowUp(id: followUpID, reason: .stalePublication)
+                    binding.releaseReservedQueuedFollowUp(reservation, reason: .stalePublication)
                     binding.setFollowUpPending(false)
                     return
                 }
@@ -665,7 +670,7 @@ final class AgentRunTerminalCommitBarrier {
                 )
                 guard !Task.isCancelled,
                       binding.lifecycle.lastTerminalCommitRevision == revision,
-                      !consumedFollowUpSuccessorIDs.contains(followUpID)
+                      !consumedFollowUpSuccessorIDs.contains(transferID)
                 else { return }
                 binding.lifecycle.recordTerminalPublicationResult(retriedResult)
                 if let followUpInstruction = takeQueuedFollowUpIfReady(
@@ -689,10 +694,10 @@ final class AgentRunTerminalCommitBarrier {
             guard !Task.isCancelled,
                   binding.lifecycle.lastTerminalCommitRevision == revision,
                   binding.lifecycle.lastTerminalPublicationResult?.isResolved != true,
-                  !consumedFollowUpSuccessorIDs.contains(followUpID)
+                  !consumedFollowUpSuccessorIDs.contains(transferID)
             else { return }
             binding.releaseReservedQueuedFollowUp(
-                id: followUpID,
+                reservation,
                 reason: .retryBudgetExhausted(latestReason)
             )
             binding.setFollowUpPending(false)

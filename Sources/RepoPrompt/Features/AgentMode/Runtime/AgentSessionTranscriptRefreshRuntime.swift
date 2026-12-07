@@ -78,14 +78,33 @@ enum AgentSessionTranscriptRefreshRuntime {
                 transcript: session.transcript
             )
         }
-        let canReusePresentation = !shouldRefreshAfterPreparation
+        let hiddenPreDispatchIDs = Set(session.pendingPreDispatchMaterializedUserItemIDs.values)
+        let hasHiddenPreDispatchRows = !hiddenPreDispatchIDs.isEmpty
+        let canReusePresentation = !hasHiddenPreDispatchRows
+            && !shouldRefreshAfterPreparation
             && canReuseDerivedTranscriptForSave(
                 for: session,
                 projectionProtection: projectionProtection
             )
         let builtPresentation: AgentBuiltTranscriptPresentation?
         let persistableSnapshot: AgentPersistableTranscriptSnapshot
-        if canReusePresentation {
+        if hasHiddenPreDispatchRows {
+            // Exclude pre-dispatch materialized `.user` rows from disk snapshots so a crash before
+            // physical write never persists a phantom `.user` row alongside an unattempted recovery record.
+            let filteredWorkingItems = workingItemsSnapshot.filter { !hiddenPreDispatchIDs.contains($0.id) }
+            var filteredExistingTranscript = existingTranscript
+            filteredExistingTranscript.turns.removeAll { turn in
+                turn.retentionTier == .full && turn.request.map { hiddenPreDispatchIDs.contains($0.id) } == true
+            }
+            builtPresentation = nil
+            persistableSnapshot = persistableTranscriptSnapshot(
+                for: session,
+                workingItems: filteredWorkingItems,
+                existingTranscript: filteredExistingTranscript,
+                importPolicy: importPolicy,
+                projectionProtection: projectionProtection
+            )
+        } else if canReusePresentation {
             let reusedPresentation = builtTranscriptPresentationSnapshot(for: session)
             builtPresentation = reusedPresentation
             persistableSnapshot = AgentPersistableTranscriptSnapshot(

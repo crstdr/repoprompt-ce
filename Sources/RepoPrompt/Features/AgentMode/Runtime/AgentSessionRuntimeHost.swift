@@ -394,7 +394,10 @@ final class AgentSessionRuntimeHost {
         approvalStore: ApplyEditsApprovalStore,
         links: AgentSessionLinkExecutionRuntime,
         mcpServerEnabler: @escaping AgentRunExecutionContracts.MCPServerEnabler,
-        modelRouterSettingsStore: GlobalSettingsStore
+        modelRouterSettingsStore: GlobalSettingsStore,
+        autoSelectTaggedFiles: (@MainActor (_ tabID: UUID, _ text: String, _ taggedFiles: [AgentTaggedFileAttachment]) -> Void)? = nil,
+        fallbackWorkspacePaths: (@MainActor () -> [String])? = nil,
+        fallbackInputWorkspace: (@MainActor (AgentTabSession) -> AgentSessionProviderInputRuntime.WorkspaceSource?)? = nil
     ) {
         let interactions = scope.interactions(routeID: routeID, approvalStore: approvalStore)
         coordinator.installInteractionRuntime(interactions)
@@ -410,7 +413,75 @@ final class AgentSessionRuntimeHost {
             modelRouterSettingsStore: modelRouterSettingsStore
         )
         scope.queuedComposer.modelRouterSettingsStore = modelRouterSettingsStore
+        if let autoSelectTaggedFiles {
+            scope.queuedComposer.autoSelectTaggedFiles = autoSelectTaggedFiles
+        }
         coordinator.installQueuedComposerRuntime(scope.queuedComposer)
+        coordinator.augmentDeferredCodexProviderText = { [weak self, weak scope, weak links] turn, session, isCurrent in
+            guard let scope, let links, scope.sessions[session.tabID] === session, isCurrent() else {
+                return nil
+            }
+            var taggedFileFailures: [AgentSessionProviderInputRuntime.ExplicitFileFailure] = []
+            let workspacePaths: [String]
+            let workspaceProvider: @MainActor () async throws -> AgentSessionProviderInputRuntime.WorkspaceSource?
+            if let self, let activation = workspaceActivation, activation.isCurrent, !route.isClosing,
+               let workspaceID = activation.key.owner.workspaceID,
+               let command = try? scope.admit(session: session, expectedWorkspaceID: workspaceID),
+               let rootIDs = try? await activation.loadedRootIDs(for: command, route: route),
+               let resources = try? await captureStartupResources(for: command, rootIDs: rootIDs)
+            {
+                guard isCurrent(), resources.isCurrent else { return nil }
+                workspacePaths = resources.workspacePaths
+                workspaceProvider = { try await resources.inputWorkspace(for: session) }
+            } else {
+                let linkPaths = links.commands.workspacePaths()
+                workspacePaths = linkPaths.isEmpty ? (fallbackWorkspacePaths?() ?? []) : linkPaths
+                let expectedWorkspaceID = links.commands.workspaceID(session)
+                if let command = try? scope.admit(session: session, expectedWorkspaceID: expectedWorkspaceID) {
+                    workspaceProvider = {
+                        if let resolved = try await links.commands.inputWorkspace(session, command) {
+                            return resolved
+                        }
+                        return fallbackInputWorkspace?(session)
+                    }
+                } else {
+                    workspaceProvider = { fallbackInputWorkspace?(session) }
+                }
+            }
+            do {
+                let resolvedWorkspace = try await workspaceProvider()
+                guard isCurrent() else { return nil }
+                if !turn.taggedFileAttachments.isEmpty, resolvedWorkspace == nil, workspacePaths.isEmpty {
+                    return nil
+                }
+                let augmented = await links.commands.input.augmentUserMessage(
+                    turn.composedBaseText,
+                    attachments: [],
+                    taggedFileAttachments: turn.taggedFileAttachments,
+                    agent: session.selectedAgent,
+                    workspacePaths: workspacePaths,
+                    workspace: { resolvedWorkspace },
+                    session: session,
+                    handoff: scope.handoff,
+                    ignoresPendingHandoff: false,
+                    skipsSlashExpansion: turn.skipsSlashExpansion,
+                    isCurrent: isCurrent,
+                    onTaggedFileFailures: { taggedFileFailures = $0 }
+                )
+                guard isCurrent() else { return nil }
+                if !taggedFileFailures.isEmpty {
+                    AgentSessionProviderInputRuntime.recordTaggedFileFailures(
+                        taggedFileFailures,
+                        session: session,
+                        scope: scope
+                    )
+                    return nil
+                }
+                return augmented
+            } catch {
+                return nil
+            }
+        }
     }
 
     func makeExecution(

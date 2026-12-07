@@ -419,6 +419,7 @@ struct AgentComposerProps: Equatable {
     let fileTagLookupContextIdentity: AgentWorkspaceLookupContextIdentity
     var draftText: String?
     var canQueueWhileRunning: Bool = false
+    var hasSelectedWorkflow: Bool = false
     var queuedMessages: [AgentQueuedComposerMessageProps] = []
 
     func backgroundStopTarget(inputText: String) -> OracleBackgroundCancelTarget? {

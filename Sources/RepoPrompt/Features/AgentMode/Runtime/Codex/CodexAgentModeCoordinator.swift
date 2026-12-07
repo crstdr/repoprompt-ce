@@ -3544,9 +3544,17 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             return false
         }
         var baseProviderText = liveEntry.providerText
-        if let deferredTurn = liveEntry.deferredComposerTurn,
-           let augment = augmentDeferredCodexProviderText
-        {
+        if let deferredTurn = liveEntry.deferredComposerTurn {
+            guard let augment = augmentDeferredCodexProviderText else {
+                linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: promptDispatchID)
+                await failCodexFallbackDispatch(
+                    session: session, entry: liveEntry,
+                    message: "Codex queued follow-up could not prepare its workspace context before dispatch.",
+                    restoresFailedEntry: true,
+                    expectedBinding: restorationBinding
+                )
+                return false
+            }
             let augmented = await augment(deferredTurn, session) {
                 ownsFallbackDispatch() && !Task.isCancelled && (liveEntry.stopFence?.permitsStart(of: session) ?? true)
             }
@@ -3617,6 +3625,36 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             )
             return false
         }
+        if liveEntry.deferredComposerTurn != nil {
+            let retired = await queuedComposerRuntime?.retireQueuedComposerRecoveryBeforeWrite(
+                id: liveEntry.id,
+                session: session
+            ) ?? true
+            guard ownsFallbackDispatch() else {
+                linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchNotAttempted(
+                    for: session,
+                    dispatchID: promptDispatchID
+                )
+                return false
+            }
+            guard retired,
+                  !Task.isCancelled,
+                  liveEntry.externalInputFence?.isCurrent() != false,
+                  liveEntry.stopFence?.permitsStart(of: session) ?? true
+            else {
+                linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchNotAttempted(
+                    for: session,
+                    dispatchID: promptDispatchID
+                )
+                await failCodexFallbackDispatch(
+                    session: session, entry: liveEntry,
+                    message: Task.isCancelled ? nil : "Codex queued follow-up could not retire recovery state before dispatch.",
+                    restoresFailedEntry: true,
+                    expectedBinding: restorationBinding
+                )
+                return false
+            }
+        }
         let acquiredPhysicalDispatch = linkExecutionRuntime?.agentSessionLinkAcquirePhysicalDispatch(
             for: session,
             dispatchID: promptDispatchID
@@ -3653,7 +3691,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                 if let queuedComposerRuntime {
                     accepted = queuedComposerRuntime.acceptTurn(
                         session: session,
-                        mode: .deferredQueueMaterialization(turn: deferredTurn)
+                        mode: .deferredQueueMaterialization(turn: deferredTurn, preDispatchQueueID: liveEntry.id)
                     )
                 } else {
                     let fallbackUserItem = AgentChatItem.user(
@@ -3661,9 +3699,10 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                         attachments: [],
                         taggedFileAttachments: deferredTurn.taggedFileAttachments,
                         sequenceIndex: session.nextSequenceIndex,
-                        workflow: deferredTurn.workflow,
+                        workflow: deferredTurn.bubbleWorkflow,
                         dispatchedProviderText: deferredTurn.repromptedText != nil ? deferredTurn.composedBaseText : nil
                     )
+                    session.registerPreDispatchMaterializedUserItem(queueID: liveEntry.id, userItemID: fallbackUserItem.id)
                     session.appendItem(fallbackUserItem)
                     accepted = .init(
                         userItem: fallbackUserItem,
@@ -3691,12 +3730,8 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             defer { session.oracleBackgroundAwareness.release(oracle) }
             let ordinaryText = released?.text(baseProviderText) ?? monitoring?.text ?? baseProviderText
             liveEntry.writeAttempted = true
-            if var currentInFlight = session.codexFallbackDispatchInFlight,
-               currentInFlight.id == liveEntry.id
-            {
-                currentInFlight.writeAttempted = true
-                session.codexFallbackDispatchInFlight = currentInFlight
-            }
+            session.markQueuedComposerWriteAttempted(id: liveEntry.id)
+            persistenceRuntime?.scheduleSave(for: session)
             _ = try await controller.startUserTurn(
                 text: oracle?.decorating(ordinaryText) ?? ordinaryText,
                 attachments: liveEntry.attachments,
@@ -3756,12 +3791,15 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             let didAttemptWrite = liveEntry.writeAttempted
                 || session.codexFallbackDispatchInFlight?.writeAttempted == true
             if !didAttemptWrite, let accepted = materializedAccepted {
+                session.cancelRetiringQueuedComposerRecoveryBeforeWrite(id: liveEntry.id)
+                session.clearPreDispatchMaterializedUserItem(queueID: liveEntry.id)
                 _ = queuedComposerRuntime?.rollbackExactMaterializedTurn(
                     session: session,
                     accepted: accepted,
                     expectedBinding: restorationBinding
                 )
             } else if let accepted = materializedAccepted {
+                session.clearPreDispatchMaterializedUserItem(queueID: liveEntry.id)
                 session.settleLocalComposerOrigin(accepted.localComposerCandidate, disposition: .retained)
             }
             await failCodexFallbackDispatch(
@@ -3862,7 +3900,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                     id: entry.id,
                     rawDraftText: deferredTurn.repromptedText ?? deferredTurn.rawDraftText,
                     taggedFileAttachments: deferredTurn.taggedFileAttachments,
-                    workflow: deferredTurn.workflow,
+                    workflow: deferredTurn.selectedWorkflow,
                     workflowMutationGeneration: deferredTurn.workflowMutationGeneration
                 ))
             } else if case .manual = entry.origin,
@@ -8209,6 +8247,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         autoEffortSelection: AutoEffortTurnSelection? = nil,
         selfCompactDispatchID: AgentSelfCompactionDispatchID? = nil,
         providerLaunchInput: AgentProviderLaunchInput? = nil,
+        dispatchObservation: AgentRunDispatchObservation? = nil,
         computerUseAttempt: ComputerUseHelperAttempt? = nil,
         inputResourcesAreCurrent callerResourcesAreCurrent: @escaping @MainActor () -> Bool = { true },
         validateInputResources: (@MainActor () async -> Bool)? = nil,
@@ -8270,10 +8309,11 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         let auditTurnID = fallbackContext?.optimisticUserItemID
             ?? session.pendingTurnRuntimeAnchors.first?.userItemID
         let wasRunAlreadyActive = session.runState.isActive
+        let resolvedDispatchObservation = dispatchObservation ?? providerLaunchInput?.dispatchObservation
         var attemptedPhysicalSend = false {
             didSet {
                 inputAttemptChanged?(attemptedPhysicalSend)
-                if attemptedPhysicalSend { providerLaunchInput?.dispatchObservation?.beginAttempt() }
+                if attemptedPhysicalSend { resolvedDispatchObservation?.beginAttempt() }
             }
         }
         let priorAuthRetryTurn = session.codexPendingAuthRetryTurn
@@ -8840,6 +8880,15 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                 do {
                     defer {
                         if let hookGateDispatchOwnerToken {
+                            if !dispatched,
+                               session.codexHookGateDispatchOwnerToken == hookGateDispatchOwnerToken,
+                               session.codexFallbackQueue.contains(where: { $0.state == .queued && $0.blockingTurn == nil })
+                            {
+                                abandonCodexFallbackQueue(
+                                    session: session,
+                                    reason: "Codex queued follow-ups were cancelled because the active turn failed before starting."
+                                )
+                            }
                             session.finishCodexHookGateOwnerDispatch(
                                 token: hookGateDispatchOwnerToken,
                                 succeeded: dispatched
@@ -8893,6 +8942,14 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                         let proof = await linkExecutionRuntime?.agentSessionLinkProveProviderInput(for: session, claim: monitoring?.claim)
                         guard ownsPhysicalSendAfterProof(allowSelfNote: isSelfNote)
                         else { throw CancellationError() }
+                        if let resolvedDispatchObservation {
+                            guard await resolvedDispatchObservation.preparePhysicalWrite(),
+                                  ownsPhysicalSendAfterProof(allowSelfNote: isSelfNote)
+                            else {
+                                resolvedDispatchObservation.confirmNotAttempted()
+                                throw CancellationError()
+                            }
+                        }
                         // Read proof can suspend after acquisition. Assert the same frozen switch
                         // evidence again at this final synchronous release fence, never re-fit it.
                         guard linkExecutionRuntime?.providerSwitchAcquirePhysicalDispatch(session: session, dispatchID: promptDispatchID)
@@ -8996,6 +9053,14 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                     let proof = await linkExecutionRuntime?.agentSessionLinkProveProviderInput(for: session, claim: monitoring?.claim)
                     guard ownsPhysicalSendAfterProof(allowSelfNote: false)
                     else { throw CancellationError() }
+                    if let resolvedDispatchObservation {
+                        guard await resolvedDispatchObservation.preparePhysicalWrite(),
+                              ownsPhysicalSendAfterProof(allowSelfNote: false)
+                        else {
+                            resolvedDispatchObservation.confirmNotAttempted()
+                            throw CancellationError()
+                        }
+                    }
                     guard acquireFinalizedAgentSessionLinkDispatch() else { throw CancellationError() }
                     if let parkedNote {
                         guard session.selfCompactNoteDispatchIsCurrent(parkedNote.dispatchID) else {

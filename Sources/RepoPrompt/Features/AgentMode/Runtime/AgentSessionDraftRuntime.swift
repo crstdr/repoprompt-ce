@@ -171,8 +171,7 @@ final class AgentSessionDraftRuntime {
         if let scope,
            let session = scope.sessions[tabID],
            !previousText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           storedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           session.dischargePersistedComposerQueueRecovery()
+           session.dischargePersistedComposerQueueRecoveryIfComposerEmpty(draftText: storedText)
         {
             scope.persistence.scheduleSave(for: session)
         }

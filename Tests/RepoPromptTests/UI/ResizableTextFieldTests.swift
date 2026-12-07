@@ -1,6 +1,7 @@
 import AppKit
 import KeyboardShortcuts
 @testable import RepoPromptApp
+import RepoPromptSettingsCore
 import SwiftUI
 import XCTest
 
@@ -477,10 +478,46 @@ final class ResizableTextFieldTests: XCTestCase {
         fixture.textView.setSelectedRange(NSRange(location: textBeforeIdleOptionReturn.utf16.count, length: 0))
         try fixture.sendReturn(modifiers: .option)
         XCTAssertEqual(queueCalls, 2)
-        XCTAssertTrue(
-            fixture.textView.string.contains("\n"),
+        XCTAssertEqual(
+            fixture.textView.string,
+            textBeforeIdleOptionReturn + "\n",
             "Idle Option+Return must fall through to AppKit newline insertion"
         )
+
+        // Saved conflicting shortcut assignment: Rewrite (onCommandReturn) retains priority over Queue (onQueueReturn).
+        let originalRewrite = KeyboardShortcuts.getShortcut(for: .repromptDraft)
+        let originalQueue = KeyboardShortcuts.getShortcut(for: .queueMessage)
+        let originalMaster = GlobalSettingsStore.shared.enableKeyboardShortcuts()
+        defer {
+            KeyboardShortcuts.setShortcut(originalRewrite, for: .repromptDraft)
+            KeyboardShortcuts.setShortcut(originalQueue, for: .queueMessage)
+            GlobalSettingsStore.shared.setEnableKeyboardShortcuts(originalMaster)
+        }
+        GlobalSettingsStore.shared.setEnableKeyboardShortcuts(true)
+        let conflictingShortcut = KeyboardShortcuts.Shortcut(.return, modifiers: .command)
+        KeyboardShortcuts.setShortcut(conflictingShortcut, for: .repromptDraft)
+        KeyboardShortcuts.setShortcut(conflictingShortcut, for: .queueMessage)
+
+        var conflictRewriteCalls = 0
+        var conflictQueueCalls = 0
+        let conflictFixture = try ResizableTextFieldHostingFixture(
+            initialText: "conflict test",
+            onCommandReturn: {
+                conflictRewriteCalls += 1
+                return true
+            },
+            commandReturnMatcher: { event in LocalKeyboardShortcut.matches(event, .repromptDraft) },
+            onQueueReturn: {
+                conflictQueueCalls += 1
+                return true
+            },
+            queueReturnMatcher: { event in LocalKeyboardShortcut.matches(event, .queueMessage) }
+        )
+        defer { conflictFixture.tearDown() }
+
+        try conflictFixture.sendReturn(modifiers: .command)
+        XCTAssertEqual(conflictRewriteCalls, 1, "Rewrite must win when queueMessage is assigned the same shortcut")
+        XCTAssertEqual(conflictQueueCalls, 0)
     }
 
     func testNativeSnapshotTracksVisibleTextAndCompositionForTheRenderedIdentity() throws {

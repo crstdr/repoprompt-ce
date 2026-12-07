@@ -1625,16 +1625,30 @@ final class ACPIntegratedAgentModeRunner {
         if session.selectedAgent == .antigravity, !antigravityHostIsDrained(runID) {
             session.noteAcceptedTaskInput()
         }
+        let dispatchObservation = providerLaunchInput?.dispatchObservation ?? startOutcome?.dispatchObservation
+        if let dispatchObservation {
+            let retired = await dispatchObservation.preparePhysicalWrite()
+            guard retired, !Task.isCancelled,
+                  isStartupStillCurrent(session: session, runID: runID, runAttemptID: runAttemptID),
+                  receipt.disposition(for: session) == .current
+            else {
+                dispatchObservation.confirmNotAttempted()
+                hooks.providerInput.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, oversightDispatch)
+                return .cancelled
+            }
+        }
         log("controller.prompt begin", runID: runID)
         let released = inputProof.map { hooks.providerInput.handoffAgentSessionLinkProviderInput(session, oversightDispatch, monitoring?.claim, $0) }
-        guard released?.mustAbortDispatch != true else { return .cancelled }
+        guard released?.mustAbortDispatch != true else {
+            dispatchObservation?.confirmNotAttempted()
+            return .cancelled
+        }
         // The stream buffers bootstrap/preparation events. Start its consumer only after every
         // pre-dispatch refusal, so an unsent turn cannot leave a task awaiting a terminal event.
         #if DEBUG
             testPromptConsumerCreated?()
         #endif
         let consumeTask = makeEventConsumer(events, session: session, runID: runID, runAttemptID: runAttemptID)
-        let dispatchObservation = providerLaunchInput?.dispatchObservation ?? startOutcome?.dispatchObservation
         let writeReceipt = dispatchObservation.map { _ in ACPAgentSessionController.PromptWriteReceipt() }
         do {
             let oracle = carry.exactNote ? nil : session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
