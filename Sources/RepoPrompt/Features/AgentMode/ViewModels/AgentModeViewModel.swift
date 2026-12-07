@@ -3004,6 +3004,22 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             installWorktreeComposition(runtimeSessionStore.worktrees)
             installLegacyLinkExecution()
             configureCodexRuntime(codexCoordinator)
+            runtimeSessionStore.queuedComposer.modelRouterSettingsStore = modelRouterSettingsStore
+            runtimeSessionStore.queuedComposer.autoSelectTaggedFiles = { [weak self] tabID, text, taggedFiles in
+                self?.autoSelectTaggedFilesForTurn(tabID: tabID, text: text, taggedFileAttachments: taggedFiles)
+            }
+            codexCoordinator.installQueuedComposerRuntime(runtimeSessionStore.queuedComposer)
+            codexCoordinator.augmentDeferredCodexProviderText = { [weak self] turn, session, isCurrent in
+                guard let self else { return nil }
+                return await augmentUserMessageForProviderSend(
+                    turn.composedBaseText,
+                    taggedFileAttachments: turn.taggedFileAttachments,
+                    agent: session.selectedAgent,
+                    session: session,
+                    skipsSlashExpansion: turn.skipsSlashExpansion,
+                    shouldPublishCatalog: isCurrent
+                )
+            }
             observeCodexComputerUseSetting()
             claudeCoordinator.installHostCapabilities(
                 makeClaudeCoordinatorHostCapabilities(),
@@ -3608,14 +3624,91 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     private func makeFollowUpLaunch() -> AgentSessionRunContinuationRuntime.Launch {
         let environment = makeRunStartEnvironment()
         let startup = runtimeSessionStore.startup
+        let queuedComposer = runtimeSessionStore.queuedComposer
         let coordinator = claudeCoordinator
         let links = linkExecutionRuntime
         return .init { session, instruction, outcome in
-            _ = await startup.start(
-                session: session, initialMessage: instruction.providerText,
-                directStartOptions: .init(skipsSlashExpansion: instruction.skipsSlashExpansion, stopFence: instruction.stopFence),
-                startOutcome: outcome, claudeCoordinator: coordinator, links: links, environment: environment
-            )
+            switch instruction.payload {
+            case let .materialized(providerText, _, skipsSlashExpansion):
+                _ = await startup.start(
+                    session: session,
+                    initialMessage: providerText,
+                    directStartOptions: .init(skipsSlashExpansion: skipsSlashExpansion, stopFence: instruction.stopFence),
+                    startOutcome: outcome,
+                    claudeCoordinator: coordinator,
+                    links: links,
+                    environment: environment
+                )
+            case let .deferredLocalComposer(turn):
+                let restorationBinding = AgentSessionQueuedComposerRuntime.BindingFence(session: session)
+                let stopFence = instruction.stopFence ?? AgentRunStartStopFence(session: session)
+                guard stopFence.permitsStart(of: session),
+                      session.pendingHandoff.providerSwitchDelivery == nil
+                      || session.pendingHandoff.providerSwitchAcceptedID != nil
+                else {
+                    outcome.deferredTurnHandledByLauncher = true
+                    outcome.deferredTurnRestorationEntry = AgentSessionQueuedComposerRuntime.RestorableEntry.from(instruction)
+                    outcome.recordStartFailure(message: "Queued message could not start on this session.")
+                    return
+                }
+                let accepted = queuedComposer.acceptTurn(
+                    session: session,
+                    mode: .deferredQueueMaterialization(turn: turn)
+                )
+                let dispatchObservation = AgentRunDispatchObservation(onBeginAttempt: { [weak session] in
+                    session?.markContinuationOwnedQueuedTurnWriteAttempted(id: instruction.id)
+                })
+                outcome.dispatchObservation = dispatchObservation
+                let nativeOutcome = await startup.start(
+                    session: session,
+                    initialMessage: turn.composedBaseText,
+                    taggedFileAttachments: turn.taggedFileAttachments,
+                    directStartOptions: .init(
+                        skipsSlashExpansion: turn.skipsSlashExpansion,
+                        stopFence: stopFence,
+                        localComposerCandidate: accepted.localComposerCandidate,
+                        initialUserItemID: accepted.userItem.id,
+                        restorationDraftText: turn.repromptedText ?? turn.rawDraftText,
+                        defersCandidateSettlementToCaller: true
+                    ),
+                    startOutcome: outcome,
+                    claudeCoordinator: coordinator,
+                    links: links,
+                    environment: environment
+                )
+                let physicalDispatch: AgentRunDispatchObservation.Outcome
+                if let nativeOutcome {
+                    switch nativeOutcome {
+                    case .sent, .queuedFallback:
+                        physicalDispatch = .dispatched
+                    case .preDispatchRejected, .failed, .stale, .cancelled:
+                        dispatchObservation.finish()
+                        physicalDispatch = await dispatchObservation.outcome()
+                    }
+                } else if outcome.outcome.didStart {
+                    physicalDispatch = await dispatchObservation.outcome()
+                } else {
+                    dispatchObservation.finish()
+                    physicalDispatch = await dispatchObservation.outcome()
+                }
+                outcome.deferredTurnHandledByLauncher = true
+                switch physicalDispatch {
+                case .dispatched, .queued:
+                    session.settleLocalComposerOrigin(accepted.localComposerCandidate, disposition: .retained)
+                    outcome.deferredTurnRestorationEntry = nil
+                case .notAttempted:
+                    _ = queuedComposer.rollbackExactMaterializedTurn(
+                        session: session,
+                        accepted: accepted,
+                        expectedBinding: restorationBinding
+                    )
+                    outcome.deferredTurnRestorationEntry = AgentSessionQueuedComposerRuntime.RestorableEntry.from(instruction)
+                    outcome.recordStartFailure(message: "Queued message was not dispatched to the provider.")
+                case .unconfirmed:
+                    session.settleLocalComposerOrigin(accepted.localComposerCandidate, disposition: .retained)
+                    outcome.deferredTurnRestorationEntry = nil
+                }
+            }
         }
     }
 
@@ -16201,7 +16294,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     @discardableResult
-    private func submitPreparedUserTurn(
+    func submitPreparedUserTurn(
         tabID: UUID,
         session: TabSession,
         trimmedText originalText: String,
@@ -16459,15 +16552,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         let codexCompactionInFlight = session.selectedAgent == .codexExec
             && codexCoordinator.isCodexCompactionInFlight(session: session)
 
-        // Mentions in an overseer's words must not change the target user's file selection.
-        if managedTurn == nil {
-            autoSelectTaggedFilesForTurn(
-                tabID: tabID,
-                text: originalText,
-                taggedFileAttachments: taggedFilesToSend
-            )
-        }
-
         if session.runState.isActive,
            session.runState != .waitingForUser
         {
@@ -16475,8 +16559,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
 
         // An accepted local or managed steer owns the boundary before its user row is published.
-        agentSelfCompactCancelForAcceptedLocalInput(session)
-        session.noteAcceptedTaskInput()
         var userItem = AgentChatItem.user(
             bubbleText,
             attachments: attachmentsToSend,
@@ -16497,20 +16579,34 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             canonicalPublication = publication
         } else { canonicalPublication = nil }
         let acceptedSwitchPreparation = providerSwitchPreparation?.accepting(userItem.id, session: session)
-        let turnRuntimeAnchorRollback = recordAgentTurnUserAnchor(for: session, userItem: userItem)
-        session.appendItem(userItem)
-        if isLocalComposerInput, managedTurn == nil, codexAttemptID == nil {
-            session.composerStartCancellation?.recordOptimisticInput(userItem.id, on: session, workflow: restorationSelectedWorkflow)
-        }
-        // Only the validated composer ingress supplies this positive token. Shared MCP/API
-        // defaults and attachment-only synthetic bubble labels never qualify.
-        let publicationStillOwnsRow = canonicalPublication.map {
-            canonicalHost?.scope.membership(of: session)?.identity == $0.membership.identity
-                && session.sourceItemsRevision == $0.expectedSourceRevision && session.items.last == $0.item
-        } ?? true
-        let localComposerCandidate = composerOrigin == .localComposer && isLocalComposerInput
-            && managedTurn == nil && codexAttemptID == nil && !trimmedText.isEmpty && publicationStillOwnsRow
-            ? session.registerLocalComposerCandidate(itemID: userItem.id, at: session.items.count - 1) : nil
+        let acceptedTurn = runtimeSessionStore.queuedComposer.acceptTurn(
+            session: session,
+            mode: .ordinarySubmission(
+                userItem: userItem,
+                rawDraftText: originalText,
+                isLocalComposerInput: isLocalComposerInput,
+                managedTurn: managedTurn,
+                codexAttemptID: codexAttemptID,
+                composerOrigin: composerOrigin,
+                restorationSelectedWorkflow: restorationSelectedWorkflow,
+                canonicalPublication: canonicalPublication,
+                canonicalHost: canonicalHost,
+                routerAudit: routerAudit,
+                autoEffortAudit: autoEffortAudit,
+                repromptAudit: repromptAudit,
+                modelRouterSettingsStore: modelRouterSettingsStore,
+                cancelsPendingWake: true,
+                onAfterAppendShouldAbort: { publicationStillOwnsRow in
+                    guard canonicalLocalDispatch, let originalHost = canonicalHost, let claim = providerSwitchClaim else {
+                        return false
+                    }
+                    return !publicationStillOwnsRow || !originalHost.scope.submissions.isCurrent(claim)
+                        || originalHost.workspaceActivation?.isCurrent != true || claim.command?.isCurrent != true
+                }
+            )
+        )
+        let turnRuntimeAnchorRollback = acceptedTurn.anchorRollback
+        let localComposerCandidate = acceptedTurn.localComposerCandidate
         func dispatchCanonicalPreparedTurn() -> UserTurnSubmissionResult {
             guard let claim = providerSwitchClaim, let originalHost = canonicalHost,
                   let publication = canonicalPublication else { return .blocked(message: Self.staleComposerSubmitTargetMessage) }
@@ -16551,59 +16647,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 )
             }
         }
-        if canonicalLocalDispatch, let originalHost = canonicalHost, let claim = providerSwitchClaim,
-           !publicationStillOwnsRow || !originalHost.scope.submissions.isCurrent(claim)
-           || originalHost.workspaceActivation?.isCurrent != true || claim.command?.isCurrent != true
-        {
-            // Synchronous publication may revoke admission. Handle its original receipt before
-            // any subsequent acceptance notifications; no provider is dispatched on this path.
+        if acceptedTurn.abortedBeforeNotifications {
             return dispatchCanonicalPreparedTurn()
         }
-        if managedTurn == nil, isLocalComposerInput,
-           let endpoint = linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID)
-        {
-            session.observerWaitRelease = (
-                session.runID, session.activeRunAttemptID,
-                AgentSessionLinkRuntimeBridge.shared.acceptLocalInput(for: endpoint)
-            )
-        }
         managedTurn?.sink.noteAppended(itemID: userItem.id)
-        let routerConfiguration = modelRouterSettingsStore.modelRouterConfiguration()
-        let defaultRouterAudit = AgentAutomationTurnAudit.Feature(
-            configured: routerConfiguration.enabled,
-            eligible: false,
-            judgmentRequested: false,
-            decision: routerConfiguration.enabled ? .ineligible : .disabled
-        )
-        let autoEffortEnabled = modelRouterSettingsStore.autoEffortEnabled()
-        let defaultAutoAudit = AgentAutomationTurnAudit.Feature(
-            configured: autoEffortEnabled,
-            eligible: false,
-            judgmentRequested: false,
-            decision: autoEffortEnabled ? .ineligible : .disabled
-        )
-        session.appendAutomationAudit(
-            AgentAutomationTurnAudit(
-                turnID: userItem.id,
-                createdAt: userItem.timestamp,
-                router: routerAudit ?? defaultRouterAudit,
-                autoEffort: autoEffortAudit ?? defaultAutoAudit,
-                acceptedProviderRaw: session.selectedAgent.rawValue,
-                acceptedModelRaw: session.selectedModelRaw,
-                acceptedEffortRaw: session.selectedReasoningEffortRaw,
-                reprompt: repromptAudit
-            )
-        )
-        session.clearAgentSessionLinkWaitingOnAfterAcceptedTurn()
-        // This is the single acceptance point for every local user turn, including waiting-instruction
-        // continuations, and deliberately so: it is where the local user takes the submission gate.
-        // A wake that has not yet reached its own dispatch boundary loses here and is released with
-        // no provider call and no row — its queued content simply rides this turn instead. A wake
-        // that already owns the gate is left alone: its physical call may be in flight, so the user's
-        // turn queues behind it as the next accepted successor rather than racing it.
-        if let observerEndpoint = linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID) {
-            linkExecutionRuntime.cancelAgentSessionLinkAutoWake(for: observerEndpoint, reason: .localUserWon)
-        }
         updateBindingsFromSession(session)
         persistenceRuntime.scheduleSave(for: tabID)
 
@@ -17336,7 +17383,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         return result
     }
 
-    private func resolvedNativeSlashCommand(
+    func resolvedNativeSlashCommand(
         in text: String,
         session: TabSession,
         destination: AgentProviderKind? = nil
@@ -17449,7 +17496,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         return nil
     }
 
-    private func validateSlashSkillUsage(
+    func validateSlashSkillUsage(
         in text: String,
         activeWorkflow: AgentWorkflowDefinition?,
         agentKind: AgentProviderKind
@@ -17507,7 +17554,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     static let attachmentPathNoteHeader = AgentSessionProviderInputRuntime.attachmentPathNoteHeader
 
     @MainActor
-    private func autoSelectTaggedFilesForTurn(
+    func autoSelectTaggedFilesForTurn(
         tabID: UUID,
         text: String,
         taggedFileAttachments: [AgentTaggedFileAttachment]
@@ -18368,34 +18415,60 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         guard command.isCurrent else { throw MCPError.invalidParams("The Agent session changed while replacing its wait.") }
         let waitID = UUID()
 
-        // Check for queued instructions first
-        if !session.pendingInstructions.isEmpty {
-            let queuedText = session.pendingInstructions.removeFirst()
+        // Check for unreserved queued instructions first
+        if let unreservedIndex = session.pendingInstructions.firstIndex(where: { $0.id != session.reservedPendingInstructionID }) {
+            let queuedInstruction = session.pendingInstructions.remove(at: unreservedIndex)
             let inputFence = AgentRunStartStopFence(session: session)
+            let restorationBinding = AgentSessionQueuedComposerRuntime.BindingFence(session: session)
+            if case let .deferredLocalComposer(turn) = queuedInstruction.payload {
+                session.registerContinuationOwnedQueuedTurn(id: queuedInstruction.id, turn: turn)
+            }
             var returnedInstruction = false
             defer {
+                session.releaseContinuationOwnedQueuedTurn(id: queuedInstruction.id)
                 // Dequeue owns this original input until physical return, including both
                 // augmentation and optional Read proof. Never restore into a rebound payload.
                 if !returnedInstruction, sessions[session.tabID] === session,
                    inputFence.binding == session.persistentSessionBindingIdentity
                 {
                     if inputFence.permitsStart(of: session) {
-                        session.pendingInstructions.insert(queuedText, at: 0)
+                        let insertIndex = min(unreservedIndex, session.pendingInstructions.count)
+                        session.pendingInstructions.insert(queuedInstruction, at: insertIndex)
                         session.isDirty = true
-                    } else if let draft = queuedText.localDraftText {
-                        restoreComposerDraft(
-                            tabID: session.tabID, text: draft,
-                            message: "Restored local queued instruction after refused preparation",
-                            strategy: .prependAlways
+                        updateBindingsFromSession(session)
+                        persistenceRuntime.scheduleSave(for: session.tabID)
+                    } else {
+                        runtimeSessionStore.queuedComposer.restoreQueuedInstructionsFIFO(
+                            [queuedInstruction],
+                            to: session,
+                            expectedBinding: restorationBinding,
+                            message: "Restored local queued instruction after refused preparation"
                         )
                     }
                 }
             }
+            let baseText: String
+            let taggedFiles: [AgentTaggedFileAttachment]
+            let skipsSlashExpansion: Bool
+            let deferredTurn: AgentQueuedComposerTurn?
+            switch queuedInstruction.payload {
+            case let .materialized(providerText, _, skips):
+                baseText = providerText
+                taggedFiles = []
+                skipsSlashExpansion = skips
+                deferredTurn = nil
+            case let .deferredLocalComposer(turn):
+                baseText = turn.composedBaseText
+                taggedFiles = turn.taggedFileAttachments
+                skipsSlashExpansion = turn.skipsSlashExpansion
+                deferredTurn = turn
+            }
             let text = await augmentUserMessageForProviderSend(
-                queuedText.providerText,
+                baseText,
+                taggedFileAttachments: taggedFiles,
                 agent: session.selectedAgent,
                 session: session,
-                skipsSlashExpansion: queuedText.skipsSlashExpansion
+                skipsSlashExpansion: skipsSlashExpansion
             )
             guard command.isCurrent, sessions[tabID] === session, session.currentRestorationBindingToken == bindingToken,
                   session.operationAdmissionFailureMessage == nil
@@ -18419,6 +18492,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             // This immediate return genuinely bypasses the installed continuation's handoff.
             let released = linkExecutionRuntime.agentSessionLinkHandoffProviderInput(for: session, dispatchID: dispatchID, claim: monitoring.claim, proof: proof)
             guard !released.mustAbortDispatch else { throw CancellationError() }
+            if let deferredTurn {
+                let accepted = runtimeSessionStore.queuedComposer.acceptTurn(
+                    session: session,
+                    mode: .instructionWaitDelivery(turn: deferredTurn)
+                )
+                session.settleLocalComposerOrigin(accepted.localComposerCandidate, disposition: .retained)
+            }
             let response = UserInstructionResponse(text: released.text(text), timedOut: false, elapsedSeconds: 0)
             linkExecutionRuntime.acceptAgentSessionLinkPromptClaim(released.claim)
             returnedInstruction = true

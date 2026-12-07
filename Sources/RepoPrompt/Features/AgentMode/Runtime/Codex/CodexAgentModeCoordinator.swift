@@ -286,6 +286,14 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     private var usageRuntime = AgentSessionUsageRuntime()
     private var presentationRuntime = AgentSessionPresentationRuntime()
     private var persistenceRuntime: AgentSessionPersistenceRuntime?
+    private var queuedComposerRuntime: AgentSessionQueuedComposerRuntime?
+    var augmentDeferredCodexProviderText: (
+        @MainActor (
+            _ turn: AgentQueuedComposerTurn,
+            _ session: AgentTabSession,
+            _ isCurrent: @escaping @MainActor () -> Bool
+        ) async -> String?
+    )?
     private weak var interactions: AgentSessionInteractionRuntime?
     private var attachmentRuntime: AgentSessionAttachmentRuntime?
     private var mcpRuntime: AgentSessionMCPRuntime?
@@ -534,6 +542,10 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
 
     func installModelRouterSettingsStore(_ store: GlobalSettingsStore) {
         modelRouterSettingsStore = store
+    }
+
+    func installQueuedComposerRuntime(_ runtime: AgentSessionQueuedComposerRuntime) {
+        queuedComposerRuntime = runtime
     }
 
     func installUsageRuntime(_ runtime: AgentSessionUsageRuntime) {
@@ -3032,6 +3044,128 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         }
     }
 
+    enum UserQueuedCodexAdmissionResult: Equatable {
+        case queued(UUID)
+        case refused(String)
+    }
+
+    func canAcceptUserQueuedTurn(session: AgentTabSession) -> Bool {
+        guard session.selectedAgent == .codexExec,
+              session.runState.isActive,
+              session.purpose == nil,
+              session.codexControllerFeatureState?.computerUseEnabled != true,
+              session.codexController != nil,
+              session.codexConversationID != nil,
+              session.runID != nil,
+              session.activeRunAttemptID != nil
+        else { return false }
+        return recoverableCodexFallbackBlockingTurn(session: session) != nil
+            || session.codexHookGateDispatchOwnerToken != nil
+    }
+
+    func canImmediatelySteerActiveTurn(session: AgentTabSession) -> Bool {
+        guard session.selectedAgent == .codexExec,
+              session.runState.isActive,
+              session.codexController != nil,
+              session.codexControllerFeatureState?.computerUseEnabled != true
+        else { return false }
+        if case .steer = codexTurnDispatchPlan(wasRunAlreadyActive: true, session: session) {
+            return true
+        }
+        return false
+    }
+
+    /// Admits an explicit user-queued deferred composer turn onto `session.codexFallbackQueue`.
+    /// Validates Computer Use and blocking-turn/hook-gate lineage BEFORE any composer state is cleared,
+    /// does not touch `pendingAutoWake`, does not claim a monitoring dispatch context at enqueue time,
+    /// and does not signal MCP instruction delivery until actual turn-boundary dispatch.
+    func enqueueUserQueuedTurn(
+        session: AgentTabSession,
+        turn: AgentQueuedComposerTurn,
+        stopFence: AgentRunStartStopFence
+    ) -> UserQueuedCodexAdmissionResult {
+        if session.codexControllerFeatureState?.computerUseEnabled == true {
+            return .refused("Computer Use sessions cannot queue follow-up turns; steer the active operation instead.")
+        }
+        guard stopFence.permitsStart(of: session),
+              session.selectedAgent == .codexExec,
+              session.runState.isActive,
+              session.purpose == nil,
+              let controller = session.codexController,
+              let threadID = session.codexConversationID,
+              let runID = session.runID,
+              let runAttemptID = session.activeRunAttemptID
+        else {
+            return .refused("Cannot queue a follow-up message right now; wait for the active turn to establish or finish.")
+        }
+        let blockingTurn = recoverableCodexFallbackBlockingTurn(session: session)
+        guard blockingTurn != nil || session.codexHookGateDispatchOwnerToken != nil else {
+            return .refused("Cannot queue a follow-up message before the active Codex turn is established.")
+        }
+        let queueID = UUID()
+        let selection = effectiveCodexSelection(for: session)
+        let entry = AgentTabSession.CodexFallbackQueueEntry(
+            id: queueID,
+            providerText: turn.composedBaseText,
+            attachments: [],
+            taggedFileAttachments: turn.taggedFileAttachments,
+            model: selection.model,
+            reasoningEffort: selection.reasoningEffort,
+            serviceTier: selection.serviceTier,
+            autoEffortApplied: false,
+            attachmentReservationID: nil,
+            optimisticUserItemID: nil,
+            draftText: turn.repromptedText ?? turn.rawDraftText,
+            origin: .manual,
+            fallbackReason: .userQueued,
+            originThreadID: threadID,
+            originControllerInstanceID: ObjectIdentifier(controller),
+            originControllerGeneration: session.codexControllerGeneration,
+            originRunID: runID,
+            originRunAttemptID: runAttemptID,
+            blockingTurn: blockingTurn,
+            state: .queued,
+            monitoringDispatchContext: nil,
+            stopFence: stopFence,
+            externalInputFence: nil,
+            payload: .deferredLocalComposer(turn, materializedUserItemID: nil)
+        )
+        session.codexFallbackQueue.append(entry)
+        session.isDirty = true
+        presentationRuntime.bindingChanged(session)
+        presentationRuntime.requestUIRefresh(for: session, urgent: true)
+        persistenceRuntime?.scheduleSave(for: session)
+        return .queued(queueID)
+    }
+
+    @discardableResult
+    func cancelUserQueuedTurn(id: UUID, session: AgentTabSession) -> AgentQueuedComposerTurn? {
+        guard let index = session.codexFallbackQueue.firstIndex(where: { $0.id == id }),
+              session.codexFallbackQueue[index].state == .queued,
+              let turn = session.codexFallbackQueue[index].deferredComposerTurn
+        else { return nil }
+        session.codexFallbackQueue.remove(at: index)
+        session.isDirty = true
+        presentationRuntime.bindingChanged(session)
+        presentationRuntime.requestUIRefresh(for: session, urgent: true)
+        persistenceRuntime?.scheduleSave(for: session)
+        return turn
+    }
+
+    func takeUnreservedUserQueuedTurnForPromotion(id: UUID, session: AgentTabSession) -> AgentQueuedComposerTurn? {
+        guard session.codexFallbackDispatchInFlight == nil,
+              let index = session.codexFallbackQueue.firstIndex(where: { $0.id == id }),
+              session.codexFallbackQueue[index].state == .queued,
+              let turn = session.codexFallbackQueue[index].deferredComposerTurn
+        else { return nil }
+        session.codexFallbackQueue.remove(at: index)
+        session.isDirty = true
+        presentationRuntime.bindingChanged(session)
+        presentationRuntime.requestUIRefresh(for: session, urgent: true)
+        persistenceRuntime?.scheduleSave(for: session)
+        return turn
+    }
+
     private func enqueueCodexFallback(
         session: AgentTabSession,
         context: AgentTabSession.CodexFallbackSubmissionContext?,
@@ -3336,45 +3470,56 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         session: AgentTabSession
     ) async -> Bool {
         guard session.codexFallbackDispatchInFlight?.id == head.id else { return false }
+        let bindingToken = session.currentRestorationBindingToken
+        let restorationBinding = AgentSessionQueuedComposerRuntime.BindingFence(session: session)
+        var liveEntry = head
+        var materializedAccepted: AgentSessionQueuedComposerRuntime.AcceptedTurn?
         // A published successor claims first and schedules a separate task. Recheck
         // before installing tool tracking or qualifying a provider route for that task.
-        if head.externalInputFence?.isCurrent() == false {
+        if liveEntry.externalInputFence?.isCurrent() == false {
             linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchNotAttempted(
                 for: session,
-                dispatchID: .codexFallback(queueID: head.id)
+                dispatchID: .codexFallback(queueID: liveEntry.id)
             )
-            await failCodexFallbackDispatch(session: session, entry: head, message: nil)
+            await failCodexFallbackDispatch(
+                session: session, entry: liveEntry, message: nil,
+                restoresFailedEntry: liveEntry.deferredComposerTurn != nil,
+                expectedBinding: restorationBinding
+            )
             return false
         }
         guard let controller = session.codexController,
-              ObjectIdentifier(controller) == head.originControllerInstanceID
+              ObjectIdentifier(controller) == liveEntry.originControllerInstanceID
         else {
             linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchNotAttempted(
                 for: session,
-                dispatchID: .codexFallback(queueID: head.id)
+                dispatchID: .codexFallback(queueID: liveEntry.id)
             )
             await failCodexFallbackDispatch(
                 session: session,
-                entry: head,
-                message: "Codex queued follow-up lost its controller before dispatch."
+                entry: liveEntry,
+                message: "Codex queued follow-up lost its controller before dispatch.",
+                restoresFailedEntry: liveEntry.deferredComposerTurn != nil,
+                expectedBinding: restorationBinding
             )
             return false
         }
         // The queue stored undecorated provider text. Compose here, immediately before the physical
         // fallback dispatch, so an entry that sat in the queue while the user added or removed an oversight link
         // ships the current membership revision rather than the one that was live at enqueue time.
-        let promptDispatchID = AgentSessionLinkPromptDispatchID.codexFallback(queueID: head.id)
+        let promptDispatchID = AgentSessionLinkPromptDispatchID.codexFallback(queueID: liveEntry.id)
         let dispatchAttemptID = session.activeRunAttemptID
         func ownsFallbackDispatch() -> Bool {
-            session.codexFallbackDispatchInFlight?.id == head.id
+            session.codexFallbackDispatchInFlight?.id == liveEntry.id
                 && session.activeRunAttemptID == dispatchAttemptID
-                && session.runID == head.originRunID
-                && session.codexController.map(ObjectIdentifier.init) == head.originControllerInstanceID
-                && session.codexControllerGeneration == head.originControllerGeneration
-                && session.codexConversationID == head.originThreadID
+                && session.runID == liveEntry.originRunID
+                && session.codexController.map(ObjectIdentifier.init) == liveEntry.originControllerInstanceID
+                && session.codexControllerGeneration == liveEntry.originControllerGeneration
+                && session.codexConversationID == liveEntry.originThreadID
+                && session.currentRestorationBindingToken == bindingToken
         }
         // A fallback successor bypasses normal session readiness, including its attempt-scoped observer registration.
-        await ensureCodexToolTrackingForReadySessionIfNeeded(for: session, runID: head.originRunID)
+        await ensureCodexToolTrackingForReadySessionIfNeeded(for: session, runID: liveEntry.originRunID)
         let qualification = await linkExecutionRuntime?.qualifyProviderInputRoute(for: session) ?? .unavailable
         // Qualification suspends. A replaced run/head/controller may not spend this old entry or
         // terminalize its successor; the queue's exact owner handles its own cancellation.
@@ -3384,26 +3529,54 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             return false
         }
         guard !Task.isCancelled,
-              head.externalInputFence?.isCurrent() != false,
-              head.stopFence?.permitsStart(of: session) ?? true,
+              liveEntry.externalInputFence?.isCurrent() != false,
+              liveEntry.stopFence?.permitsStart(of: session) ?? true,
               qualification.allowsDispatch,
               linkExecutionRuntime?.agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: qualification) == true
         else {
             linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: promptDispatchID)
             await failCodexFallbackDispatch(
-                session: session, entry: head,
-                message: Task.isCancelled ? nil : "Codex queued follow-up lost its exact RepoPrompt MCP route before dispatch."
+                session: session, entry: liveEntry,
+                message: Task.isCancelled ? nil : "Codex queued follow-up lost its exact RepoPrompt MCP route before dispatch.",
+                restoresFailedEntry: liveEntry.deferredComposerTurn != nil,
+                expectedBinding: restorationBinding
             )
             return false
         }
-        if let captured = head.monitoringDispatchContext, captured.isPeriodic,
+        var baseProviderText = liveEntry.providerText
+        if let deferredTurn = liveEntry.deferredComposerTurn,
+           let augment = augmentDeferredCodexProviderText
+        {
+            let augmented = await augment(deferredTurn, session) {
+                ownsFallbackDispatch() && !Task.isCancelled && (liveEntry.stopFence?.permitsStart(of: session) ?? true)
+            }
+            guard ownsFallbackDispatch() else {
+                linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: promptDispatchID)
+                return false
+            }
+            guard !Task.isCancelled,
+                  liveEntry.stopFence?.permitsStart(of: session) ?? true,
+                  let augmented
+            else {
+                linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: promptDispatchID)
+                await failCodexFallbackDispatch(
+                    session: session, entry: liveEntry,
+                    message: Task.isCancelled ? nil : "Codex queued follow-up could not prepare its workspace context before dispatch.",
+                    restoresFailedEntry: true,
+                    expectedBinding: restorationBinding
+                )
+                return false
+            }
+            baseProviderText = augmented
+        }
+        if let captured = liveEntry.monitoringDispatchContext, captured.isPeriodic,
            session.oversight.pendingAutoWake?.wakeID != captured.dispatchID.autoWakeID
         {
-            await failCodexFallbackDispatch(session: session, entry: head, message: nil)
+            await failCodexFallbackDispatch(session: session, entry: liveEntry, message: nil)
             return false
         }
         let monitoring = linkExecutionRuntime?.agentSessionLinkDecoratedProviderText(
-            head.providerText,
+            baseProviderText,
             session: session,
             dispatchID: promptDispatchID
         )
@@ -3415,7 +3588,11 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                 for: session,
                 dispatchID: promptDispatchID
             )
-            await failCodexFallbackDispatch(session: session, entry: head, message: nil)
+            await failCodexFallbackDispatch(
+                session: session, entry: liveEntry, message: nil,
+                restoresFailedEntry: liveEntry.deferredComposerTurn != nil,
+                expectedBinding: restorationBinding
+            )
             return false
         }
         session.noteAcceptedTaskInput() // Fallback replay on reused/new ownership remains ordinary.
@@ -3426,15 +3603,17 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: promptDispatchID)
             return false
         }
-        guard !Task.isCancelled, head.externalInputFence?.isCurrent() != false,
-              head.stopFence?.permitsStart(of: session) ?? true,
+        guard !Task.isCancelled, liveEntry.externalInputFence?.isCurrent() != false,
+              liveEntry.stopFence?.permitsStart(of: session) ?? true,
               linkExecutionRuntime?.agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: qualification) == true
         else {
             linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: promptDispatchID)
             await failCodexFallbackDispatch(
-                session: session, entry: head,
-                message: Task.isCancelled || !(head.stopFence?.permitsStart(of: session) ?? true)
-                    ? nil : "Codex queued follow-up lost its exact RepoPrompt MCP route before dispatch."
+                session: session, entry: liveEntry,
+                message: Task.isCancelled || !(liveEntry.stopFence?.permitsStart(of: session) ?? true)
+                    ? nil : "Codex queued follow-up lost its exact RepoPrompt MCP route before dispatch.",
+                restoresFailedEntry: liveEntry.deferredComposerTurn != nil,
+                expectedBinding: restorationBinding
             )
             return false
         }
@@ -3447,49 +3626,106 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                 for: session,
                 dispatchID: promptDispatchID
             )
-            await failCodexFallbackDispatch(session: session, entry: head, message: nil)
+            await failCodexFallbackDispatch(
+                session: session, entry: liveEntry, message: nil,
+                restoresFailedEntry: liveEntry.deferredComposerTurn != nil,
+                expectedBinding: restorationBinding
+            )
             return false
         }
         guard session.codexControllerFeatureState?.computerUseEnabled != true else {
-            await failCodexFallbackDispatch(session: session, entry: head, message: "Computer Use follow-ups must steer the existing operation, not start another companion turn.")
+            await failCodexFallbackDispatch(
+                session: session, entry: liveEntry,
+                message: "Computer Use follow-ups must steer the existing operation, not start another companion turn.",
+                restoresFailedEntry: liveEntry.deferredComposerTurn != nil,
+                expectedBinding: restorationBinding
+            )
             return false
         }
         do {
             updateCodexStallWatchdogState(for: session)
-            if let auditTurnID = head.optimisticUserItemID {
+            let released = inputProof.flatMap { linkExecutionRuntime?.agentSessionLinkHandoffProviderInput(for: session, dispatchID: promptDispatchID, claim: monitoring?.claim, proof: $0) }
+            guard released?.mustAbortDispatch != true, liveEntry.externalInputFence?.isCurrent() != false else {
+                throw CancellationError()
+            }
+            if let deferredTurn = liveEntry.deferredComposerTurn {
+                let accepted: AgentSessionQueuedComposerRuntime.AcceptedTurn
+                if let queuedComposerRuntime {
+                    accepted = queuedComposerRuntime.acceptTurn(
+                        session: session,
+                        mode: .deferredQueueMaterialization(turn: deferredTurn)
+                    )
+                } else {
+                    let fallbackUserItem = AgentChatItem.user(
+                        deferredTurn.displayText,
+                        attachments: [],
+                        taggedFileAttachments: deferredTurn.taggedFileAttachments,
+                        sequenceIndex: session.nextSequenceIndex,
+                        workflow: deferredTurn.workflow,
+                        dispatchedProviderText: deferredTurn.repromptedText != nil ? deferredTurn.composedBaseText : nil
+                    )
+                    session.appendItem(fallbackUserItem)
+                    accepted = .init(
+                        userItem: fallbackUserItem,
+                        localComposerCandidate: nil,
+                        anchorRollback: .init(
+                            userItemID: fallbackUserItem.id,
+                            previousActiveAgentRunStartedAt: session.activeAgentRunStartedAt
+                        )
+                    )
+                }
+                materializedAccepted = accepted
+                liveEntry.setMaterializedUserItemID(accepted.userItem.id)
+                if var currentInFlight = session.codexFallbackDispatchInFlight,
+                   currentInFlight.id == liveEntry.id
+                {
+                    currentInFlight.setMaterializedUserItemID(accepted.userItem.id)
+                    session.codexFallbackDispatchInFlight = currentInFlight
+                }
+            }
+            if let auditTurnID = liveEntry.optimisticUserItemID {
                 session.updateAutomationAudit(turnID: auditTurnID) { $0.recordCodexDispatch(.fallbackStart) }
                 persistenceRuntime?.scheduleSave(for: session)
             }
-            let released = inputProof.flatMap { linkExecutionRuntime?.agentSessionLinkHandoffProviderInput(for: session, dispatchID: promptDispatchID, claim: monitoring?.claim, proof: $0) }
-            guard released?.mustAbortDispatch != true, head.externalInputFence?.isCurrent() != false else {
-                throw CancellationError()
-            }
             let oracle = session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
             defer { session.oracleBackgroundAwareness.release(oracle) }
-            let ordinaryText = released?.text(head.providerText) ?? monitoring?.text ?? head.providerText
+            let ordinaryText = released?.text(baseProviderText) ?? monitoring?.text ?? baseProviderText
+            liveEntry.writeAttempted = true
+            if var currentInFlight = session.codexFallbackDispatchInFlight,
+               currentInFlight.id == liveEntry.id
+            {
+                currentInFlight.writeAttempted = true
+                session.codexFallbackDispatchInFlight = currentInFlight
+            }
             _ = try await controller.startUserTurn(
                 text: oracle?.decorating(ordinaryText) ?? ordinaryText,
-                attachments: head.attachments,
-                model: head.model,
-                reasoningEffort: head.reasoningEffort,
-                serviceTier: head.serviceTier
+                attachments: liveEntry.attachments,
+                model: liveEntry.model,
+                reasoningEffort: liveEntry.reasoningEffort,
+                serviceTier: liveEntry.serviceTier
             )
             session.oracleBackgroundAwareness.accept(oracle)
+            if let accepted = materializedAccepted {
+                session.settleLocalComposerOrigin(accepted.localComposerCandidate, disposition: .retained)
+            }
             // Acceptance is the non-throwing `startUserTurn` return that produces the enclosing `.sent`
             // path; the in-flight bookkeeping below is local state, not provider acceptance.
-            if let auditTurnID = head.optimisticUserItemID {
+            let resolvedAuditTurnID = session.codexFallbackDispatchInFlight?.id == liveEntry.id
+                ? (session.codexFallbackDispatchInFlight?.optimisticUserItemID ?? liveEntry.optimisticUserItemID)
+                : liveEntry.optimisticUserItemID
+            if let auditTurnID = resolvedAuditTurnID {
                 session.updateAutomationAudit(turnID: auditTurnID) {
                     $0.recordCodexStartAccepted(
-                        effortRaw: head.reasoningEffort,
-                        autoEffortApplied: head.autoEffortApplied
+                        effortRaw: liveEntry.reasoningEffort,
+                        autoEffortApplied: liveEntry.autoEffortApplied
                     )
                 }
                 persistenceRuntime?.scheduleSave(for: session)
             }
             linkExecutionRuntime?.acceptAgentSessionLinkDispatch(session: session, context: monitoring?.dispatchContext, claim: released == nil ? monitoring?.claim : released?.claim)
             guard var inFlight = session.codexFallbackDispatchInFlight,
-                  inFlight.id == head.id,
-                  session.codexController.map(ObjectIdentifier.init) == head.originControllerInstanceID
+                  inFlight.id == liveEntry.id,
+                  session.codexController.map(ObjectIdentifier.init) == liveEntry.originControllerInstanceID
             else { return true }
             if case .lifecycleStarted = inFlight.state {
                 session.codexFallbackDispatchInFlight = nil
@@ -3499,9 +3735,9 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             }
             await applySuccessfulCodexNativeSend(
                 for: session,
-                runID: session.runID ?? head.originRunID,
-                attachments: head.attachments,
-                attachmentReservationID: head.attachmentReservationID
+                runID: session.runID ?? liveEntry.originRunID,
+                attachments: liveEntry.attachments,
+                attachmentReservationID: liveEntry.attachmentReservationID
             )
             if let ownership = session.activeRunOwnership {
                 session.recordRunProgress(
@@ -3516,10 +3752,24 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                 for: session,
                 dispatchID: promptDispatchID
             )
+            guard ownsFallbackDispatch() else { return false }
+            let didAttemptWrite = liveEntry.writeAttempted
+                || session.codexFallbackDispatchInFlight?.writeAttempted == true
+            if !didAttemptWrite, let accepted = materializedAccepted {
+                _ = queuedComposerRuntime?.rollbackExactMaterializedTurn(
+                    session: session,
+                    accepted: accepted,
+                    expectedBinding: restorationBinding
+                )
+            } else if let accepted = materializedAccepted {
+                session.settleLocalComposerOrigin(accepted.localComposerCandidate, disposition: .retained)
+            }
             await failCodexFallbackDispatch(
                 session: session,
-                entry: head,
-                message: "Codex queued follow-up failed to start: \(error.localizedDescription)"
+                entry: liveEntry,
+                message: "Codex queued follow-up failed to start: \(error.localizedDescription)",
+                restoresFailedEntry: !didAttemptWrite && liveEntry.deferredComposerTurn != nil,
+                expectedBinding: restorationBinding
             )
             return false
         }
@@ -3528,8 +3778,11 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     private func failCodexFallbackDispatch(
         session: AgentTabSession,
         entry: AgentTabSession.CodexFallbackQueueEntry,
-        message: String?
+        message: String?,
+        restoresFailedEntry: Bool = false,
+        expectedBinding: AgentSessionQueuedComposerRuntime.BindingFence? = nil
     ) async {
+        let restorationBinding = expectedBinding ?? AgentSessionQueuedComposerRuntime.BindingFence(session: session)
         if session.codexFallbackQueue.first?.id == entry.id {
             session.codexFallbackQueue.removeFirst()
         }
@@ -3558,7 +3811,30 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             session.runState = .failed
             presentationRuntime.setAgentRunActive(session, isActive: false)
         }
-        if !session.codexFallbackQueue.isEmpty {
+        if restoresFailedEntry {
+            let remaining = session.codexFallbackQueue
+            session.codexFallbackQueue.removeAll()
+            let combined = [entry] + remaining
+            for item in remaining {
+                if case let .mcp(attemptID) = item.origin {
+                    session.codexSteerAckTracker.markStale(
+                        attemptID: attemptID,
+                        reason: "Codex queued follow-ups were cancelled after an earlier queued dispatch failed."
+                    )
+                }
+                if let optimisticUserItemID = item.optimisticUserItemID,
+                   let index = session.items.firstIndex(where: { $0.id == optimisticUserItemID })
+                {
+                    _ = session.removeItem(at: index)
+                }
+            }
+            restoreCodexFallbackEntriesFIFO(
+                combined,
+                session: session,
+                expectedBinding: restorationBinding,
+                reason: "Restored queued messages to draft after queued Codex dispatch failed."
+            )
+        } else if !session.codexFallbackQueue.isEmpty {
             abandonCodexFallbackQueue(
                 session: session,
                 reason: "Codex queued follow-ups were cancelled after an earlier queued dispatch failed."
@@ -3566,6 +3842,62 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         }
         presentationRuntime.requestUIRefresh(for: session, urgent: true)
         persistenceRuntime?.scheduleSave(for: session)
+    }
+
+    private func restoreCodexFallbackEntriesFIFO(
+        _ entries: [AgentTabSession.CodexFallbackQueueEntry],
+        session: AgentTabSession,
+        expectedBinding: AgentSessionQueuedComposerRuntime.BindingFence,
+        reason: String
+    ) {
+        var pendingAttachmentIDs = Set(session.pendingFileAttachments.map(\.id))
+        var restorableEntries: [AgentSessionQueuedComposerRuntime.RestorableEntry] = []
+        for entry in entries {
+            let newAttachments = entry.attachments.filter { pendingAttachmentIDs.insert($0.id).inserted }
+            if !newAttachments.isEmpty {
+                session.pendingFileAttachments.append(contentsOf: newAttachments)
+            }
+            if let deferredTurn = entry.deferredComposerTurn {
+                restorableEntries.append(.init(
+                    id: entry.id,
+                    rawDraftText: deferredTurn.repromptedText ?? deferredTurn.rawDraftText,
+                    taggedFileAttachments: deferredTurn.taggedFileAttachments,
+                    workflow: deferredTurn.workflow,
+                    workflowMutationGeneration: deferredTurn.workflowMutationGeneration
+                ))
+            } else if case .manual = entry.origin,
+                      !entry.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                      || !entry.taggedFileAttachments.isEmpty
+            {
+                restorableEntries.append(.init(
+                    id: entry.id,
+                    rawDraftText: entry.draftText,
+                    taggedFileAttachments: entry.taggedFileAttachments
+                ))
+            }
+        }
+        guard !restorableEntries.isEmpty else { return }
+        if let queuedComposerRuntime {
+            queuedComposerRuntime.restoreQueuedTurnsFIFO(
+                restorableEntries,
+                to: session,
+                expectedBinding: expectedBinding,
+                message: reason
+            )
+        } else {
+            var seenPaths = Set(session.pendingTaggedFileAttachments.map(\.relativePath))
+            let newTags = restorableEntries.flatMap(\.taggedFileAttachments).filter { seenPaths.insert($0.relativePath).inserted }
+            if !newTags.isEmpty {
+                session.pendingTaggedFileAttachments = newTags + session.pendingTaggedFileAttachments
+            }
+            let orderedDrafts = restorableEntries
+                .map(\.rawDraftText)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            if !orderedDrafts.isEmpty {
+                draftRecovery?.restoreDraftText(session, orderedDrafts.joined(separator: "\n"), reason, .prependAlways)
+            }
+        }
     }
 
     private enum CodexFallbackAbandonmentMode: Equatable {
@@ -3578,6 +3910,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         reason: String,
         mode: CodexFallbackAbandonmentMode = .restoreInput
     ) {
+        let restorationBinding = AgentSessionQueuedComposerRuntime.BindingFence(session: session)
         session.codexFallbackPumpTask?.cancel()
         session.codexFallbackPumpTask = nil
         session.codexFallbackSuccessorRetryTask?.cancel()
@@ -3602,21 +3935,14 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             {
                 _ = session.removeItem(at: index)
             }
-            if mode == .restoreInput {
-                let pendingAttachmentIDs = Set(session.pendingFileAttachments.map(\.id))
-                session.pendingFileAttachments.append(contentsOf: entry.attachments.filter {
-                    !pendingAttachmentIDs.contains($0.id)
-                })
-                let pendingTaggedIDs = Set(session.pendingTaggedFileAttachments.map(\.id))
-                session.pendingTaggedFileAttachments.append(contentsOf: entry.taggedFileAttachments.filter {
-                    !pendingTaggedIDs.contains($0.id)
-                })
-                if case .manual = entry.origin,
-                   !entry.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                {
-                    draftRecovery?.restoreDraftText(session, entry.draftText, reason, .prependAlways)
-                }
-            }
+        }
+        if mode == .restoreInput, !queued.isEmpty {
+            restoreCodexFallbackEntriesFIFO(
+                queued,
+                session: session,
+                expectedBinding: restorationBinding,
+                reason: reason
+            )
         }
         if let inFlight = session.codexFallbackDispatchInFlight {
             if case let .mcp(attemptID) = inFlight.origin {

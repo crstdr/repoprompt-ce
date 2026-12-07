@@ -1,6 +1,12 @@
+import AppKit
+import Carbon.HIToolbox
 import Combine
 import Foundation
+import KeyboardShortcuts
+import RepoPromptAIContracts
 @testable import RepoPromptApp
+import RepoPromptCodexProvider
+import RepoPromptDomainRuntime
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 import XCTest
@@ -1222,5 +1228,871 @@ actor AgentRepromptCapturedPublisher {
 
     func emit(_ text: String) async throws {
         try await publication?(text)
+    }
+}
+
+@MainActor
+final class AgentComposerQueueTests: XCTestCase {
+    private func makeTestVM() -> AgentModeViewModel {
+        let vm = AgentModeViewModel(
+            testWindowID: 1,
+            codexControllerFactory: { _, _, _, _, _, _ in
+                LifecycleNoopCodexController(recorder: LifecycleRecorder())
+            }
+        )
+        let tabID = UUID()
+        _ = vm.session(for: tabID)
+        vm.test_setCurrentTabIDOverride(tabID)
+        return vm
+    }
+
+    private func makeDeferredTurn(
+        _ text: String,
+        taggedFiles: [AgentTaggedFileAttachment] = [],
+        workflow: AgentWorkflowDefinition? = nil,
+        workflowMutationGeneration: UInt64? = nil
+    ) -> AgentQueuedComposerTurn {
+        AgentQueuedComposerTurn(
+            rawDraftText: text,
+            displayText: text,
+            composedBaseText: text,
+            taggedFileAttachments: taggedFiles,
+            workflow: workflow,
+            workflowMutationGeneration: workflowMutationGeneration,
+            repromptedText: nil,
+            repromptAudit: nil,
+            skipsSlashExpansion: workflow != nil
+        )
+    }
+
+    private func makeTaggedFile(_ path: String) -> AgentTaggedFileAttachment {
+        AgentTaggedFileAttachment(
+            relativePath: path,
+            displayName: (path as NSString).lastPathComponent
+        )
+    }
+
+    private func makeScopeWithSession(
+        agent: AgentProviderKind = .claudeCode,
+        runState: AgentSessionRunState = .running
+    ) -> (AgentModeViewModel, AgentSessionRuntimeStore.Scope, AgentTabSession) {
+        let vm = makeTestVM()
+        let scope = vm.runtimeSessionStore
+        let session = vm.session(for: UUID())
+        session.selectedAgent = agent
+        session.runState = runState
+        session.hasLoadedPersistedState = true
+        return (vm, scope, session)
+    }
+
+    private func makeTerminalHooks(
+        scope: AgentSessionRuntimeStore.Scope,
+        publish: @escaping @MainActor (AgentTabSession, AgentRunTerminalCommitRevision, AgentRunEpochTransitionKind?) async -> AgentRunTerminalPublicationResult,
+        startFollowUp: @escaping @MainActor (AgentTabSession, AgentTabSession.PendingInstruction) -> Void
+    ) -> AgentModeRunService.Hooks {
+        AgentModeRunService.Hooks(
+            usage: .init(
+                estimateRuntimeTokens: { _ in 1 },
+                addUserInputTokensToActiveNonCodexTurn: { _, _ in },
+                startNonCodexTurnAccountingIfNeeded: { _, _ in },
+                finalizeNonCodexTurnUsage: { _, _, _, _ in }
+            ),
+            attachments: .init(
+                reserveAttachmentsForTurn: { _, _ in nil },
+                markAttachmentsConsumed: { _, _ in },
+                stageConsumedAttachmentFilesForDeferredCleanup: { _, _ in },
+                consumeDeferredAttachmentCleanup: { _, _ in },
+                finalizeAttachmentsForTurn: { _, _, _ in }
+            ),
+            presentation: .init(
+                setAgentRunActive: { _, _ in },
+                requestUIRefresh: { _, _ in },
+                notifyAgentTurnComplete: { _ in }
+            ),
+            bindingObservation: .init(updateBindings: { _ in }),
+            queuedWorkRecovery: scope.drafts.makeRunHooks(),
+            persistence: .init(scheduleSave: { _ in }),
+            transcript: .init(
+                handleHeadlessStreamResult: { _, _, _, _ in },
+                finalizeStreamingItems: { _ in },
+                finalizePendingToolCalls: { _, _ in },
+                finalizePendingToolCallsWithUpperBound: { _, _, _ in },
+                flushPendingAssistantDelta: { _ in },
+                beginClaudeProviderOutputSegment: { _ in },
+                clearPendingAssistantDelta: { _ in }
+            ),
+            providerInput: .init(
+                buildHeadlessAgentMessage: { _, text, _, _ in AgentMessage(userMessage: text) },
+                augmentUserMessageForProviderSend: { text, _, _, _, _, _ in .init(text: text) },
+                stageResumeRecoveryHandoffIfNeeded: { _ in true },
+                prependPendingHandoffIfNeeded: { text, _ in text },
+                recordPendingHandoffSendOutcome: { _, _ in },
+                claimAgentSessionLinkPrompt: { _, _ in .nothingOwed },
+                acquireAgentSessionLinkPhysicalDispatch: { _, _ in true },
+                recordAgentSessionLinkPhysicalDispatchNotAttempted: { _, _ in },
+                recordAgentSessionLinkPhysicalDispatchFailure: { _, _ in },
+                acceptAgentSessionLinkPrompt: { _, _, _ in }
+            ),
+            interactions: .init(
+                cancelPendingQuestion: { _ in },
+                cancelPendingApproval: { _ in },
+                cancelPendingApplyEditsReview: { _, _ in },
+                cancelPendingWorktreeMergeReview: { _, _ in }
+            ),
+            terminalSettlement: .init(
+                prepareTerminalPublication: { _ in },
+                makeTerminalPublicationEnvelope: { _, _, _, _, _ in nil },
+                publishTerminalCommit: publish
+            ),
+            continuation: .init(
+                startFollowUpRun: startFollowUp,
+                startTypedACPFollowUpRun: startFollowUp,
+                signalMCPInstructionDelivered: { _ in }
+            )
+        )
+    }
+
+    // MARK: - 1. Exact Reservation & Retryable Rejection
+
+    func testTerminalBarrierExactReservationPreventsDuplicateConsumptionAndProtectsReservedHead() async {
+        let (vm, scope, session) = makeScopeWithSession(agent: .claudeCode, runState: .running)
+        defer { _ = vm }
+        let ownership = session.beginRunAttempt(source: "test")
+        let itemA = AgentRunPendingInstruction(deferredTurn: makeDeferredTurn("First follow-up"), stopFence: AgentRunStartStopFence(session: session))
+        let itemB = AgentRunPendingInstruction(deferredTurn: makeDeferredTurn("Second follow-up"), stopFence: AgentRunStartStopFence(session: session))
+        session.pendingInstructions = [itemA, itemB]
+
+        var started: [AgentRunPendingInstruction] = []
+        var publicationGate: CheckedContinuation<AgentRunTerminalPublicationResult, Never>?
+        let hooks = makeTerminalHooks(
+            scope: scope,
+            publish: { _, _, _ in
+                await withCheckedContinuation { continuation in
+                    publicationGate = continuation
+                }
+            },
+            startFollowUp: { _, instruction in
+                started.append(instruction)
+            }
+        )
+        let barrier = AgentRunTerminalCommitBarrier()
+        let binding = hooks.bindTerminalSession(session)
+        let request = AgentRunTerminalCommitBarrier.Request(
+            binding: binding,
+            ownership: ownership,
+            expectedRunID: nil,
+            terminalState: .completed,
+            source: "test",
+            attachmentDisposition: .keepFiles,
+            finalizeNonCodexUsage: false,
+            supportsFollowUp: true,
+            notifyTurnComplete: false
+        )
+
+        let commitTask = Task { @MainActor in
+            await barrier.commit(request)
+        }
+        while publicationGate == nil {
+            await Task.yield()
+        }
+
+        // Head A is reserved; tail B can still be cancelled while reserved A cannot.
+        XCTAssertEqual(session.reservedPendingInstructionID, itemA.id)
+        let projected = session.userQueuedComposerMessages(canPromoteUnreserved: true)
+        XCTAssertEqual(projected.map(\.id), [itemA.id, itemB.id])
+        XCTAssertEqual(projected[0].isReserved, true)
+        XCTAssertEqual(projected[0].canPromoteNow, false)
+        XCTAssertEqual(projected[1].isReserved, false)
+        XCTAssertEqual(projected[1].canPromoteNow, true)
+
+        // Removing tail B leaves reserved A intact.
+        session.pendingInstructions.removeAll { $0.id == itemB.id }
+
+        publicationGate?.resume(returning: .accepted(successorEpoch: nil))
+        let revision = await commitTask.value
+        XCTAssertEqual(revision?.followUpSuccessorID, itemA.id)
+        XCTAssertEqual(started.map(\.id), [itemA.id])
+        XCTAssertNil(session.reservedPendingInstructionID)
+        XCTAssertTrue(session.pendingInstructions.isEmpty)
+
+        // Duplicate commit must NOT consume a second time or touch newly queued work.
+        let itemC = AgentRunPendingInstruction(deferredTurn: makeDeferredTurn("Third follow-up"), stopFence: AgentRunStartStopFence(session: session))
+        session.pendingInstructions = [itemC]
+        _ = await barrier.commit(request)
+        XCTAssertEqual(started.map(\.id), [itemA.id])
+        XCTAssertEqual(session.pendingInstructions.map(\.id), [itemC.id])
+    }
+
+    func testTerminalBarrierRetryableRejectionSettlesAfterRetryExhaustionAndRestoresFIFO() async {
+        let (vm, scope, session) = makeScopeWithSession(agent: .claudeCode, runState: .running)
+        defer { _ = vm }
+        let ownership = session.beginRunAttempt(source: "test")
+        let itemA = AgentRunPendingInstruction(deferredTurn: makeDeferredTurn("Alpha"), stopFence: AgentRunStartStopFence(session: session))
+        let itemB = AgentRunPendingInstruction(deferredTurn: makeDeferredTurn("Beta"), stopFence: AgentRunStartStopFence(session: session))
+        session.pendingInstructions = [itemA, itemB]
+        scope.drafts.write(tabID: session.tabID, text: "Newer draft")
+
+        var publishAttempts = 0
+        let hooks = makeTerminalHooks(
+            scope: scope,
+            publish: { _, _, _ in
+                publishAttempts += 1
+                return .rejected(reason: "transient_busy")
+            },
+            startFollowUp: { _, _ in
+                XCTFail("Follow-up must not start when publication stays rejected")
+            }
+        )
+        let barrier = AgentRunTerminalCommitBarrier(
+            maxFollowUpPublicationRetries: 2,
+            initialFollowUpRetryDelayNanos: 1_000_000
+        )
+        let binding = hooks.bindTerminalSession(session)
+        let request = AgentRunTerminalCommitBarrier.Request(
+            binding: binding,
+            ownership: ownership,
+            expectedRunID: nil,
+            terminalState: .completed,
+            source: "test",
+            attachmentDisposition: .keepFiles,
+            finalizeNonCodexUsage: false,
+            supportsFollowUp: true,
+            notifyTurnComplete: false
+        )
+
+        _ = await barrier.commit(request)
+        for _ in 0 ..< 80 {
+            if !session.mcpFollowUpRunPending, session.reservedPendingInstructionID == nil { break }
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+
+        XCTAssertEqual(publishAttempts, 3, "Initial commit + 2 bounded retries")
+        XCTAssertFalse(session.mcpFollowUpRunPending)
+        XCTAssertNil(session.reservedPendingInstructionID)
+        XCTAssertTrue(session.pendingInstructions.isEmpty)
+        XCTAssertEqual(scope.drafts.text(for: session.tabID), "Alpha\nBeta\nNewer draft")
+    }
+
+    func testTerminalBarrierFailedTurnAbandonsAndRestoresQueuedItemsInFIFOOrder() async {
+        let (vm, scope, session) = makeScopeWithSession(agent: .claudeCode, runState: .running)
+        defer { _ = vm }
+        let ownership = session.beginRunAttempt(source: "test")
+        let tagA = makeTaggedFile("Sources/A.swift")
+        let tagB = makeTaggedFile("Sources/B.swift")
+        let itemA = AgentRunPendingInstruction(deferredTurn: makeDeferredTurn("First", taggedFiles: [tagA]), stopFence: AgentRunStartStopFence(session: session))
+        let itemB = AgentRunPendingInstruction(deferredTurn: makeDeferredTurn("Second", taggedFiles: [tagB]), stopFence: AgentRunStartStopFence(session: session))
+        session.pendingInstructions = [itemA, itemB]
+        scope.drafts.write(tabID: session.tabID, text: "Third")
+
+        let hooks = makeTerminalHooks(
+            scope: scope,
+            publish: { _, _, _ in .accepted(successorEpoch: nil) },
+            startFollowUp: { _, _ in XCTFail("Failed turn must not start follow-up") }
+        )
+        let barrier = AgentRunTerminalCommitBarrier()
+        _ = await barrier.commit(.init(
+            binding: hooks.bindTerminalSession(session),
+            ownership: ownership,
+            expectedRunID: nil,
+            terminalState: .failed,
+            source: "test",
+            attachmentDisposition: .keepFiles,
+            finalizeNonCodexUsage: false,
+            supportsFollowUp: true,
+            notifyTurnComplete: false
+        ))
+
+        XCTAssertTrue(session.pendingInstructions.isEmpty)
+        XCTAssertEqual(scope.drafts.text(for: session.tabID), "First\nSecond\nThird")
+        XCTAssertEqual(session.pendingTaggedFileAttachments.map(\.relativePath), ["Sources/A.swift", "Sources/B.swift"])
+    }
+
+    // MARK: - 2. Lossless Ownership, Rollback & Binding Fences
+
+    func testContinuationPreWriteFailureRollsBackRowAndRestoresFIFOAndUncertainWriteDoesNotReplay() async {
+        let (vm, scope, session) = makeScopeWithSession(agent: .claudeCode, runState: .completed)
+        defer { _ = vm }
+        let fence = AgentRunStartStopFence(session: session)
+        let tagA = makeTaggedFile("Sources/Alpha.swift")
+        let itemA = AgentRunPendingInstruction(deferredTurn: makeDeferredTurn("Alpha", taggedFiles: [tagA]), stopFence: fence)
+        let itemB = AgentRunPendingInstruction(deferredTurn: makeDeferredTurn("Beta"), stopFence: fence)
+        session.pendingInstructions = [itemB]
+        scope.drafts.write(tabID: session.tabID, text: "Gamma")
+
+        let bindingFence = AgentSessionQueuedComposerRuntime.BindingFence(session: session)
+        let notAttemptedLaunch = AgentSessionRunContinuationRuntime.Launch { original, instruction, outcome in
+            guard case let .deferredLocalComposer(turn) = instruction.payload else { return }
+            let accepted = scope.queuedComposer.acceptTurn(
+                session: original,
+                mode: .deferredQueueMaterialization(turn: turn)
+            )
+            XCTAssertEqual(original.items.last?.id, accepted.userItem.id)
+            _ = scope.queuedComposer.rollbackExactMaterializedTurn(
+                session: original,
+                accepted: accepted,
+                expectedBinding: bindingFence
+            )
+            outcome.deferredTurnHandledByLauncher = true
+            outcome.deferredTurnRestorationEntry = AgentSessionQueuedComposerRuntime.RestorableEntry.from(instruction)
+            outcome.recordStartFailure(message: "not attempted")
+        }
+
+        await scope.continuation.startFollowUp(session: session, instruction: itemA, launch: notAttemptedLaunch)
+
+        XCTAssertTrue(session.items.isEmpty, "Exact materialized row must be rolled back on .notAttempted")
+        XCTAssertTrue(session.pendingInstructions.isEmpty)
+        XCTAssertTrue(session.continuationOwnedQueuedTurns.isEmpty)
+        XCTAssertEqual(scope.drafts.text(for: session.tabID), "Alpha\nBeta\nGamma")
+        XCTAssertEqual(session.pendingTaggedFileAttachments.map(\.relativePath), ["Sources/Alpha.swift"])
+
+        // Now test uncertain write (.unconfirmed): row MUST remain and MUST NOT restore/replay.
+        scope.drafts.write(tabID: session.tabID, text: "Existing")
+        let uncertainA = AgentRunPendingInstruction(deferredTurn: makeDeferredTurn("UncertainA"), stopFence: AgentRunStartStopFence(session: session))
+        let tailB = AgentRunPendingInstruction(deferredTurn: makeDeferredTurn("TailB"), stopFence: AgentRunStartStopFence(session: session))
+        session.pendingInstructions = [tailB]
+
+        let unconfirmedLaunch = AgentSessionRunContinuationRuntime.Launch { original, instruction, outcome in
+            guard case let .deferredLocalComposer(turn) = instruction.payload else { return }
+            let accepted = scope.queuedComposer.acceptTurn(
+                session: original,
+                mode: .deferredQueueMaterialization(turn: turn)
+            )
+            original.settleLocalComposerOrigin(accepted.localComposerCandidate, disposition: .retained)
+            outcome.deferredTurnHandledByLauncher = true
+            outcome.deferredTurnRestorationEntry = nil
+            outcome.recordStartFailure(message: "unconfirmed")
+        }
+
+        await scope.continuation.startFollowUp(session: session, instruction: uncertainA, launch: unconfirmedLaunch)
+
+        XCTAssertEqual(session.items.map(\.text), ["UncertainA"], "Uncertain write must keep its materialized row")
+        XCTAssertEqual(scope.drafts.text(for: session.tabID), "TailB\nExisting", "Uncertain head must not be restored; unsent tail restores FIFO")
+    }
+
+    func testBindingReplacementPreventsCrossSessionRestore() {
+        let (vm, scope, session) = makeScopeWithSession(agent: .claudeCode, runState: .completed)
+        defer { _ = vm }
+        let originalFence = AgentSessionQueuedComposerRuntime.BindingFence(session: session)
+        scope.drafts.write(tabID: session.tabID, text: "New session draft")
+
+        // Simulate in-place rebind onto a new persistent session.
+        _ = session.beginPersistentBindingTransition()
+
+        scope.queuedComposer.restoreQueuedTurnsFIFO(
+            [.init(rawDraftText: "Old session queued text")],
+            to: session,
+            expectedBinding: originalFence,
+            message: "Should be blocked"
+        )
+
+        XCTAssertEqual(scope.drafts.text(for: session.tabID), "New session draft")
+    }
+
+    // MARK: - 3. Restart Persistence & Hydration Recovery
+
+    func testRestartPersistenceHydrationPreservesRecoveryAcrossSecondRestartAndDischargesOnExplicitClearOrSend() {
+        let (vm, scope, session) = makeScopeWithSession(agent: .claudeCode, runState: .running)
+        defer { _ = vm }
+        let tag = makeTaggedFile("Sources/Recovery.swift")
+        let persistedEntries = [
+            AgentPersistedQueuedComposerTurn(id: UUID(), rawDraftText: "First queued", taggedFileAttachments: [tag], workflowID: nil),
+            AgentPersistedQueuedComposerTurn(id: UUID(), rawDraftText: "Second queued", taggedFileAttachments: [], workflowID: nil)
+        ]
+
+        // Pre-hydration metadata save must preserve pending recovery instead of wiping it.
+        session.pendingHydratedComposerQueueRecovery = persistedEntries
+        XCTAssertEqual(session.unattemptedPersistedComposerQueueRecovery, persistedEntries)
+
+        // Hydration adopts recovery without making it auto-executable, then restores into draft.
+        session.adoptPersistedComposerQueueRecovery(persistedEntries)
+        XCTAssertTrue(session.pendingInstructions.isEmpty)
+        XCTAssertTrue(session.codexFallbackQueue.isEmpty)
+
+        AgentSessionHydrationRuntime.restoreAdoptedComposerQueueRecoveryIfNeeded(for: session, scope: scope)
+        XCTAssertEqual(scope.drafts.text(for: session.tabID), "First queued\nSecond queued")
+        XCTAssertEqual(session.pendingTaggedFileAttachments.map(\.relativePath), ["Sources/Recovery.swift"])
+        // Second restart before explicit user consumption still keeps recovery payload!
+        XCTAssertEqual(session.unattemptedPersistedComposerQueueRecovery, persistedEntries)
+
+        // Explicit user clear to empty discharges persisted recovery.
+        let restoredSnapshot = scope.drafts.loadSnapshot(tabID: session.tabID)
+        XCTAssertEqual(restoredSnapshot.text, "First queued\nSecond queued")
+        scope.drafts.store(
+            tabID: session.tabID,
+            text: "",
+            acknowledgingThrough: restoredSnapshot.restorationSequence
+        )
+        XCTAssertTrue(session.unattemptedPersistedComposerQueueRecovery.isEmpty)
+
+        // Re-adopt and verify explicit user send also discharges persisted recovery.
+        session.adoptPersistedComposerQueueRecovery(persistedEntries)
+        AgentSessionHydrationRuntime.restoreAdoptedComposerQueueRecoveryIfNeeded(for: session, scope: scope)
+        XCTAssertEqual(session.unattemptedPersistedComposerQueueRecovery, persistedEntries)
+        let userItem = AgentChatItem.user("Sent now", sequenceIndex: session.nextSequenceIndex)
+        _ = scope.queuedComposer.acceptTurn(
+            session: session,
+            mode: .ordinarySubmission(
+                userItem: userItem,
+                rawDraftText: "Sent now",
+                isLocalComposerInput: true,
+                managedTurn: nil,
+                codexAttemptID: nil,
+                composerOrigin: .localComposer,
+                restorationSelectedWorkflow: nil,
+                canonicalPublication: nil,
+                canonicalHost: nil,
+                routerAudit: nil,
+                autoEffortAudit: nil,
+                repromptAudit: nil,
+                cancelsPendingWake: false
+            )
+        )
+        XCTAssertTrue(session.unattemptedPersistedComposerQueueRecovery.isEmpty)
+    }
+
+    func testAgentSessionCodableRoundTripIsAdditiveForPendingComposerQueueRecovery() throws {
+        let entry = AgentPersistedQueuedComposerTurn(
+            id: UUID(),
+            rawDraftText: "Follow up after restart",
+            taggedFileAttachments: [makeTaggedFile("Sources/App.swift")],
+            workflowID: "wf-1"
+        )
+        let session = AgentSession(
+            workspaceID: UUID(),
+            name: "Test",
+            agentKind: AgentProviderKind.claudeCode.rawValue,
+            agentModel: "claude-sonnet",
+            pendingComposerQueueRecovery: [entry]
+        )
+        let data = try JSONEncoder().encode(session)
+        let decoded = try JSONDecoder().decode(AgentSession.self, from: data)
+        XCTAssertEqual(decoded.pendingComposerQueueRecovery, [entry])
+    }
+
+    // MARK: - 4. Compatibility Dispatch Observation
+
+    func testCompatibilityLaunchWiresDispatchObservationWithoutExternalInputFence() async throws {
+        let vm = makeTestVM()
+        let tabID = try XCTUnwrap(vm.currentTabID)
+        let session = try XCTUnwrap(vm.sessions[tabID])
+        session.selectedAgent = .claudeCode
+        session.runState = .completed
+        session.hasLoadedPersistedState = true
+
+        let instruction = AgentRunPendingInstruction(
+            deferredTurn: makeDeferredTurn("Compatibility queued item"),
+            stopFence: AgentRunStartStopFence(session: session)
+        )
+        let outcome = AgentRunStartOutcomeRecorder()
+        let environment = AgentSessionRunStartRuntime.Environment(
+            currentWorkspaceID: { nil },
+            prepareSession: { _ in },
+            availabilityFailure: { _ in "Refused before write" },
+            bindSession: { _ in nil },
+            providerSwitchRefusal: { _ in "blocked" },
+            input: vm.providerInputRuntime,
+            workspacePaths: { [] },
+            inputWorkspace: { _ in nil },
+            initialThreadInput: { _ in nil },
+            composition: { preconditionFailure("Composition must not be reached on pre-write refusal") }
+        )
+        let observation = AgentRunDispatchObservation()
+        outcome.dispatchObservation = observation
+
+        _ = await vm.runtimeSessionStore.startup.start(
+            session: session,
+            initialMessage: instruction.providerText,
+            directStartOptions: .init(stopFence: instruction.stopFence, defersCandidateSettlementToCaller: true),
+            startOutcome: outcome,
+            claudeCoordinator: vm.claudeCoordinator,
+            links: vm.linkExecutionRuntime,
+            environment: environment
+        )
+
+        let physical = await observation.outcome()
+        XCTAssertEqual(physical, .notAttempted)
+    }
+
+    // MARK: - 5. Send Now Contention & Active Draft Preservation
+
+    func testSendNowBlockedByContentionAndProviderSwitchAndLeavesActiveDraftUntouched() throws {
+        let vm = makeTestVM()
+        let tabID = try XCTUnwrap(vm.currentTabID)
+        let session = try XCTUnwrap(vm.sessions[tabID])
+        session.selectedAgent = .claudeCode
+        session.runState = .running
+        session.hasLoadedPersistedState = true
+
+        let itemA = AgentRunPendingInstruction(deferredTurn: makeDeferredTurn("Queued A"), stopFence: AgentRunStartStopFence(session: session))
+        let itemB = AgentRunPendingInstruction(deferredTurn: makeDeferredTurn("Queued B"), stopFence: AgentRunStartStopFence(session: session))
+        session.pendingInstructions = [itemA, itemB]
+        vm.storeDraftText(for: tabID, "In-progress composer draft")
+
+        // Blocked while another queued item is reserved.
+        session.reservedPendingInstructionID = itemA.id
+        XCTAssertFalse(vm.canPromoteQueuedComposerMessage(for: session))
+        let blockedByReserved = vm.promoteQueuedComposerMessageToSteer(tabID: tabID, id: itemB.id)
+        if case .blocked = blockedByReserved {} else {
+            XCTFail("Expected Send now to be blocked while another item is reserved")
+        }
+        XCTAssertEqual(vm.draftRuntime.text(for: tabID), "In-progress composer draft")
+        XCTAssertEqual(session.pendingInstructions.map(\.id), [itemA.id, itemB.id])
+
+        // Blocked while provider-switch delivery is unaccepted.
+        session.reservedPendingInstructionID = nil
+        session.pendingHandoff.providerSwitchDelivery = .ready
+        XCTAssertFalse(vm.canPromoteQueuedComposerMessage(for: session))
+        let blockedBySwitch = vm.promoteQueuedComposerMessageToSteer(tabID: tabID, id: itemA.id)
+        if case .blocked = blockedBySwitch {} else {
+            XCTFail("Expected Send now to respect provider-switch refusal")
+        }
+        XCTAssertEqual(vm.draftRuntime.text(for: tabID), "In-progress composer draft")
+    }
+
+    // MARK: - 6. Self-Compact Successors & Oversight Wake
+
+    func testSelfCompactCompletingIntoBothMCPAndNonMCPSuccessorsParksNoteCleanly() {
+        let mcpEpoch = DomainAgentRunTurnEpoch(
+            runtimeID: UUID(),
+            runtimeGeneration: 1,
+            sessionID: UUID(),
+            activationID: UUID(),
+            registrationGeneration: 1,
+            id: UUID(),
+            ordinal: 2,
+            continuityGeneration: 1,
+            transitionKind: .relatedFollowUp
+        )
+        for successorEpoch: DomainAgentRunTurnEpoch? in [nil, mcpEpoch] {
+            var state = AgentSelfCompactState()
+            let owner = AgentSelfCompactOwner(
+                windowID: 1, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
+                persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1,
+                runID: UUID(), runAttemptID: UUID()
+            )
+            let compactRunID = UUID()
+            let compactAttemptID = UUID()
+            _ = state.reserve(
+                note: "Continue after compact",
+                idempotencyKey: "k-\(successorEpoch?.ordinal ?? 0)",
+                maximumNoteUTF8Bytes: AgentSessionSelfCompactNotePolicy.fallbackMaximumUTF8Bytes,
+                owner: owner
+            )
+            state.active?.admittedSupport = .claudeCode
+            state.active?.phase = .dispatchingCompact
+            state.active?.compactRunID = compactRunID
+            state.active?.compactRunAttemptID = compactAttemptID
+
+            let coordinator = AgentSelfCompactNativeCompletionCoordinator(
+                load: { state },
+                store: { state = $0 },
+                isCurrentOwner: { _ in true },
+                dispatchNote: { _, _ in true },
+                sleep: { _ in },
+                now: { ContinuousClock.now },
+                verifyOverflow: { _ in true }
+            )
+            let revision = AgentRunTerminalCommitRevision(
+                commitID: UUID(),
+                ownership: AgentRunOwnership(
+                    attemptID: compactAttemptID,
+                    binding: AgentRunBindingIdentity(tabID: owner.tabID, persistentSessionID: owner.sessionID)
+                ),
+                terminalState: .completed,
+                failureReason: nil,
+                expectedRunID: compactRunID,
+                sourceItemsRevision: 0,
+                assistantDeltaFlushGeneration: 0,
+                providerDrainGeneration: 0,
+                mcpPublicationEnvelope: nil,
+                successorKind: .relatedFollowUp,
+                providerSuccessorID: nil
+            )
+
+            coordinator.compactTurnSettled(
+                revision: revision,
+                publication: .accepted(successorEpoch: successorEpoch),
+                teardownSettled: { true }
+            )
+
+            XCTAssertEqual(
+                state.active?.phase,
+                .parked,
+                "Compaction completing into successor (epoch=\(String(describing: successorEpoch))) must park its note instead of settling unverified"
+            )
+        }
+    }
+
+    func testEnqueueNeverRetractsPreparingOrDispatchingAutoWake() throws {
+        let vm = makeTestVM()
+        let tabID = try XCTUnwrap(vm.currentTabID)
+        let session = try XCTUnwrap(vm.sessions[tabID])
+        session.selectedAgent = .claudeCode
+        session.runState = .running
+        session.hasLoadedPersistedState = true
+        let endpoint = DomainAgentSessionLinkEndpointIdentity(
+            windowID: 1,
+            workspaceID: UUID(),
+            tabID: tabID,
+            sessionID: UUID(),
+            persistentBindingGeneration: UUID(),
+            bindingTransitionGeneration: session.bindingTransitionGeneration
+        )
+        let wakeID = UUID()
+        session.oversight.pendingAutoWake = AgentSessionLinkAutoWakeAttempt(
+            wakeID: wakeID,
+            observerEndpoint: endpoint,
+            queueEpoch: nil,
+            queueRevision: 0,
+            wakeFingerprint: nil,
+            admissionBasis: .periodic,
+            attemptedFingerprint: nil,
+            physicalOutcome: .notAttempted,
+            phase: .preparingDispatch,
+            task: nil
+        )
+
+        let result = vm.enqueueComposerMessage(tabID: tabID, rawDraftSnapshot: "Queued follow-up")
+        XCTAssertEqual(result, .queued)
+        XCTAssertEqual(
+            session.oversight.pendingAutoWake?.wakeID,
+            wakeID,
+            "Enqueue must never retract a wake already in .preparingDispatch"
+        )
+        XCTAssertEqual(session.oversight.pendingAutoWake?.phase, .preparingDispatch)
+    }
+
+    // MARK: - 7. Codex Deferred Admission & Refusal Fencing
+
+    func testCodexDeferredEnqueueRefusesComputerUseAndMissingBlockerBeforeClearingDraft() throws {
+        let vm = makeTestVM()
+        let tabID = try XCTUnwrap(vm.currentTabID)
+        let session = try XCTUnwrap(vm.sessions[tabID])
+        session.selectedAgent = .codexExec
+        session.runState = .running
+        session.hasLoadedPersistedState = true
+        vm.storeDraftText(for: tabID, "Do not clear me")
+
+        // Missing controller / blocking turn -> notEligible, draft untouched.
+        XCTAssertFalse(vm.canQueueComposerMessage(for: session))
+        XCTAssertEqual(vm.enqueueComposerMessage(tabID: tabID), .notEligible)
+        XCTAssertEqual(vm.draftRuntime.text(for: tabID), "Do not clear me")
+
+        // Computer Use enabled -> exact verbatim refusal, draft untouched.
+        session.codexControllerFeatureState = .init(
+            computerUseEnabled: true,
+            goalSupportEnabled: false,
+            reasoningSummariesEnabled: false,
+            memoriesEnabled: false
+        )
+        XCTAssertEqual(
+            vm.enqueueComposerMessage(tabID: tabID),
+            .refused(message: "Computer Use sessions cannot queue follow-up turns; steer the active operation instead.")
+        )
+        XCTAssertEqual(vm.draftRuntime.text(for: tabID), "Do not clear me")
+    }
+
+    func testCodexUserQueuedSkipsWakeAndMonitoringRefusesNativeSlashAndNeverSelfBlocks() throws {
+        let vm = makeTestVM()
+        let tabID = try XCTUnwrap(vm.currentTabID)
+        let session = try XCTUnwrap(vm.sessions[tabID])
+        session.selectedAgent = .codexExec
+        session.runState = .running
+        session.hasLoadedPersistedState = true
+        let controller = LifecycleNoopCodexController(recorder: LifecycleRecorder())
+        let runID = UUID()
+        let ownership = session.beginRunAttempt(source: "codex-test")
+        session.codexController = controller
+        session.codexConversationID = "thread-1"
+        session.installRunID(runID)
+        session.codexAuthoritativeActiveTurn = AgentTabSession.CodexAuthoritativeTurnIdentity(
+            threadID: "thread-1",
+            turnID: "turn-1",
+            turnKind: .user,
+            controllerInstanceID: ObjectIdentifier(controller),
+            controllerGeneration: session.codexControllerGeneration,
+            runID: runID,
+            runAttemptID: ownership.attemptID
+        )
+
+        // Native /compact and /goal refused with exact verbatim copy without clearing draft.
+        vm.storeDraftText(for: tabID, "/compact")
+        XCTAssertEqual(
+            vm.enqueueComposerMessage(tabID: tabID),
+            .refused(message: "Run /compact after the current turn finishes.")
+        )
+        XCTAssertEqual(vm.draftRuntime.text(for: tabID), "/compact")
+
+        vm.storeDraftText(for: tabID, "/goal finish PR")
+        XCTAssertEqual(
+            vm.enqueueComposerMessage(tabID: tabID),
+            .refused(message: "Run /goal after the current turn finishes.")
+        )
+        XCTAssertEqual(vm.draftRuntime.text(for: tabID), "/goal finish PR")
+
+        // Enqueue A and B while turn-1 is running.
+        let endpoint = DomainAgentSessionLinkEndpointIdentity(
+            windowID: 1,
+            workspaceID: UUID(),
+            tabID: tabID,
+            sessionID: UUID(),
+            persistentBindingGeneration: UUID(),
+            bindingTransitionGeneration: session.bindingTransitionGeneration
+        )
+        let wakeID = UUID()
+        session.oversight.pendingAutoWake = AgentSessionLinkAutoWakeAttempt(
+            wakeID: wakeID,
+            observerEndpoint: endpoint,
+            queueEpoch: nil,
+            queueRevision: 0,
+            wakeFingerprint: nil,
+            admissionBasis: .periodic,
+            attemptedFingerprint: nil,
+            physicalOutcome: .notAttempted,
+            phase: .dispatching,
+            task: nil
+        )
+        vm.storeDraftText(for: tabID, "Codex A")
+        XCTAssertEqual(vm.enqueueComposerMessage(tabID: tabID), .queued)
+        vm.storeDraftText(for: tabID, "Codex B")
+        XCTAssertEqual(vm.enqueueComposerMessage(tabID: tabID), .queued)
+
+        XCTAssertEqual(session.codexFallbackQueue.count, 2)
+        XCTAssertEqual(session.codexFallbackQueue[0].fallbackReason, .userQueued)
+        XCTAssertNil(session.codexFallbackQueue[0].monitoringDispatchContext)
+        XCTAssertEqual(session.oversight.pendingAutoWake?.wakeID, wakeID, "Codex enqueue must not mutate dispatching wake")
+        XCTAssertTrue(session.items.isEmpty, "Codex deferred queue must not materialize .user rows at enqueue time")
+        XCTAssertEqual(session.codexFallbackQueue[0].blockingTurn, session.codexFallbackQueue[1].blockingTurn)
+
+        // While A is draining in flight with B still queued, Codex queue admission does not self-block.
+        var drainingA = session.codexFallbackQueue.removeFirst()
+        drainingA.state = .dispatching
+        session.codexFallbackDispatchInFlight = drainingA
+        session.codexAuthoritativeActiveTurn = nil
+        XCTAssertTrue(vm.codexCoordinator.canAcceptUserQueuedTurn(session: session))
+        XCTAssertFalse(vm.canPromoteQueuedComposerMessage(for: session), "Send now must stay blocked while A is dispatching in flight")
+
+        // Reserved (.eligibleForSuccessor) entry cannot be cancelled.
+        session.codexFallbackDispatchInFlight = nil
+        session.codexFallbackQueue[0].state = .eligibleForSuccessor(completedTurnID: "turn-1")
+        let reservedID = session.codexFallbackQueue[0].id
+        XCTAssertFalse(vm.cancelQueuedComposerMessage(tabID: tabID, id: reservedID))
+    }
+
+    // MARK: - 8. Shortcuts, Attachments, Native Slash & UI Projection
+
+    func testQueueShortcutDefaultMasterSwitchAndConflictPrecedence() throws {
+        let original = KeyboardShortcuts.getShortcut(for: .queueMessage)
+        let originalMaster = GlobalSettingsStore.shared.enableKeyboardShortcuts()
+        defer {
+            KeyboardShortcuts.setShortcut(original, for: .queueMessage)
+            GlobalSettingsStore.shared.setEnableKeyboardShortcuts(originalMaster)
+        }
+        GlobalSettingsStore.shared.setEnableKeyboardShortcuts(true)
+        KeyboardShortcuts.reset(.queueMessage)
+
+        XCTAssertTrue(LocalKeyboardShortcut.names.contains(.queueMessage))
+        XCTAssertEqual(
+            KeyboardShortcuts.Name.queueMessage.defaultShortcut,
+            .init(.return, modifiers: [.option])
+        )
+
+        let optionReturn = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: .option,
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "\r",
+            charactersIgnoringModifiers: "\r",
+            isARepeat: false,
+            keyCode: UInt16(kVK_Return)
+        ))
+        XCTAssertTrue(LocalKeyboardShortcut.matches(optionReturn, .queueMessage))
+
+        GlobalSettingsStore.shared.setEnableKeyboardShortcuts(false)
+        XCTAssertFalse(LocalKeyboardShortcut.matches(optionReturn, .queueMessage))
+    }
+
+    func testHeadlessOrUnbackedACPHidesQueueAndAttachmentsRefusedWithVerbatimCopy() throws {
+        let vm = makeTestVM()
+        let tabID = try XCTUnwrap(vm.currentTabID)
+        let session = try XCTUnwrap(vm.sessions[tabID])
+        session.hasLoadedPersistedState = true
+        session.runState = .running
+
+        // ACP provider without live controller (or headless fallback) hides Queue.
+        session.selectedAgent = .openCode
+        session.acpController = nil
+        XCTAssertFalse(vm.canQueueComposerMessage(for: session))
+        let unbackedProps = AgentComposerProjection.props(vm: vm, subject: .currentTab)
+        XCTAssertFalse(unbackedProps.canQueueWhileRunning)
+
+        // Claude native shows Queue.
+        session.selectedAgent = .claudeCode
+        XCTAssertTrue(vm.canQueueComposerMessage(for: session))
+
+        // Binary attachment refusal with exact copy and draft preserved.
+        session.pendingFileAttachments = [.init(source: .localFile(path: "/tmp/screenshot.png"))]
+        vm.storeDraftText(for: tabID, "Look at this")
+        XCTAssertEqual(
+            vm.enqueueComposerMessage(tabID: tabID),
+            .refused(message: "Queued messages can't include file attachments yet. Send them after this turn finishes.")
+        )
+        XCTAssertEqual(vm.draftRuntime.text(for: tabID), "Look at this")
+        session.pendingFileAttachments.removeAll()
+
+        // Enqueue valid message, verify strip stays visible and cancellable during waits.
+        XCTAssertEqual(vm.enqueueComposerMessage(tabID: tabID), .queued)
+        XCTAssertEqual(vm.draftRuntime.text(for: tabID), "")
+        XCTAssertTrue(session.items.isEmpty, "Queued message must NOT materialize a .user row at enqueue time")
+
+        for waitState: AgentSessionRunState in [.waitingForUser, .waitingForApproval, .waitingForQuestion] {
+            session.runState = waitState
+            let props = AgentComposerProjection.props(vm: vm, subject: .currentTab)
+            XCTAssertEqual(props.queuedMessages.count, 1, "Queued strip must remain visible during \(waitState)")
+            XCTAssertEqual(props.queuedMessages[0].isReserved, false)
+        }
+
+        // Cancel restores draft cleanly during wait state.
+        let queuedID = try XCTUnwrap(session.pendingInstructions.first?.id)
+        XCTAssertTrue(vm.cancelQueuedComposerMessage(tabID: tabID, id: queuedID))
+        XCTAssertTrue(session.pendingInstructions.isEmpty)
+        XCTAssertEqual(vm.draftRuntime.text(for: tabID), "Look at this")
+    }
+
+    func testStopDuringReservedHeadAndScopeRetirementRestoreFIFO() async throws {
+        let vm = makeTestVM()
+        let tabID = try XCTUnwrap(vm.currentTabID)
+        let session = try XCTUnwrap(vm.sessions[tabID])
+        session.selectedAgent = .claudeCode
+        session.runState = .running
+        session.hasLoadedPersistedState = true
+
+        let fence = AgentRunStartStopFence(session: session)
+        let itemA = AgentRunPendingInstruction(deferredTurn: makeDeferredTurn("Reserved A"), stopFence: fence)
+        let itemB = AgentRunPendingInstruction(deferredTurn: makeDeferredTurn("Tail B"), stopFence: fence)
+        session.pendingInstructions = [itemA, itemB]
+        session.reservedPendingInstructionID = itemA.id
+        vm.storeDraftText(for: tabID, "Draft C")
+
+        vm.runService.withdrawQueuedWorkForManagedStop(tabID: tabID, session: session)
+
+        XCTAssertNil(session.reservedPendingInstructionID)
+        XCTAssertTrue(session.pendingInstructions.isEmpty)
+        XCTAssertEqual(vm.draftRuntime.text(for: tabID), "Reserved A\nTail B\nDraft C")
+
+        // Scope retirement restores queued follow-up without dropping it.
+        let (retiringVM, scope, retiringSession) = makeScopeWithSession(agent: .claudeCode, runState: .completed)
+        defer { _ = retiringVM }
+        let retiringItem = AgentRunPendingInstruction(
+            deferredTurn: makeDeferredTurn("Retiring item"),
+            stopFence: AgentRunStartStopFence(session: retiringSession)
+        )
+        scope.beginRetirement()
+        await scope.continuation.startFollowUp(session: retiringSession, instruction: retiringItem, launch: nil)
+        XCTAssertTrue(retiringSession.continuationOwnedQueuedTurns.isEmpty)
+        XCTAssertEqual(scope.drafts.text(for: retiringSession.tabID), "Retiring item")
     }
 }

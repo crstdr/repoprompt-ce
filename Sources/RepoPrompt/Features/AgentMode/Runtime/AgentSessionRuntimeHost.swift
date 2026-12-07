@@ -409,6 +409,8 @@ final class AgentSessionRuntimeHost {
             drafts: scope.drafts, mcpServerEnabler: mcpServerEnabler,
             modelRouterSettingsStore: modelRouterSettingsStore
         )
+        scope.queuedComposer.modelRouterSettingsStore = modelRouterSettingsStore
+        coordinator.installQueuedComposerRuntime(scope.queuedComposer)
     }
 
     func makeExecution(

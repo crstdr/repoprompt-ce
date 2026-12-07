@@ -137,6 +137,10 @@ struct AgentDirectRunStartOptions: Equatable {
     var initialUserItemID: UUID?
     /// Original composer snapshot, separate from provider text containing prepared file bytes.
     var restorationDraftText: String?
+    /// When true, the caller owns definitive-unsent rollback vs `.retained` settlement of
+    /// `localComposerCandidate` using `dispatchObservation`, so `startup.start` does not
+    /// blindly settle an untransferred start as `.retained`.
+    var defersCandidateSettlementToCaller: Bool = false
     var computerUseAttempt: ComputerUseHelperAttempt?
     var skipsUserAugmentation: Bool {
         isLaneUpdate || periodicWakeID != nil || providerControlCommand != nil || selfCompactDispatchID != nil || computerUseAttempt != nil
@@ -203,10 +207,16 @@ final class AgentRunDispatchObservation {
     }
 
     private let sink = AgentSessionLinkManagedSteerSink()
+    private let onBeginAttempt: (@MainActor () -> Void)?
     private var attempted = false
+
+    init(onBeginAttempt: (@MainActor () -> Void)? = nil) {
+        self.onBeginAttempt = onBeginAttempt
+    }
 
     func beginAttempt() {
         attempted = true
+        onBeginAttempt?()
     }
 
     func confirmDispatch() {
@@ -265,6 +275,8 @@ final class AgentRunStartOutcomeRecorder {
     var claudeWakeCompactionVerified = false
 
     var dispatchObservation: AgentRunDispatchObservation?
+    var deferredTurnHandledByLauncher = false
+    var deferredTurnRestorationEntry: AgentSessionQueuedComposerRuntime.RestorableEntry?
 
     private(set) var hasRecordedOutcome = false
     private(set) var outcome: Outcome = .startFailed(message: nil) {

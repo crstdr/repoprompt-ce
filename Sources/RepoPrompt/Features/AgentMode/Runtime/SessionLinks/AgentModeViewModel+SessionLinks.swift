@@ -1647,7 +1647,7 @@ extension AgentModeViewModel {
             isComposerSubmissionInFlight: session.isComposerSubmissionInFlight,
             isPreparingInitialWorktree: session.isPreparingInitialWorktree,
             isChangingExecutionLocation: session.isChangingExecutionLocation,
-            hasPendingInstructions: !session.pendingInstructions.isEmpty,
+            hasPendingInstructions: session.hasPendingQueuedFollowUps,
             hasPendingACPSteeringInstructions: !session.pendingACPSteeringInstructions.isEmpty,
             hasPendingClaudeSteeringInstructions: !session.pendingClaudeSteeringInstructions.isEmpty,
             hasPendingAutoWake: session.oversight.pendingAutoWake != nil,

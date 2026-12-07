@@ -9,6 +9,12 @@ import RepoPromptDomainRuntime
 /// capability surface and `AgentRunAttemptLifecycle`. Attachment finalization
 /// is expressed in provider-neutral domain command vocabulary; the bound app
 /// hook remains the attachment persistence authority that applies it.
+enum AgentRunFollowUpReleaseReason: Equatable {
+    case stalePublication
+    case permanentRejection(String)
+    case retryBudgetExhausted(String)
+}
+
 @MainActor
 struct AgentRunTerminalSessionBinding {
     struct Hooks {
@@ -60,6 +66,10 @@ struct AgentRunTerminalSessionBinding {
     private let queuedFollowUpProvider: @MainActor () -> String?
     private let followUpPendingSetter: @MainActor (Bool) -> Void
     private let firstQueuedFollowUpRemover: @MainActor () -> AgentRunPendingInstruction?
+    private let firstQueuedFollowUpReserver: (@MainActor () -> UUID?)?
+    private let reservedQueuedFollowUpTaker: (@MainActor (UUID) -> AgentRunPendingInstruction?)?
+    private let reservedQueuedFollowUpReleaser: (@MainActor (UUID, AgentRunFollowUpReleaseReason) -> Void)?
+    private let failureQueuedFollowUpsAbandoner: (@MainActor () -> Void)?
     private let errorAppender: @MainActor (String) -> Void
     private let activeStateFinisher: @MainActor (AgentRunOwnership, AgentSessionRunState, String) -> Void
     private let processRunIdentityRetainer: @MainActor (UUID, UUID) -> Void
@@ -77,6 +87,10 @@ struct AgentRunTerminalSessionBinding {
         queuedFollowUp: @escaping @MainActor () -> String?,
         setFollowUpPending: @escaping @MainActor (Bool) -> Void,
         removeFirstQueuedFollowUp: @escaping @MainActor () -> AgentRunPendingInstruction?,
+        reserveFirstQueuedFollowUp: (@MainActor () -> UUID?)? = nil,
+        takeReservedQueuedFollowUp: (@MainActor (UUID) -> AgentRunPendingInstruction?)? = nil,
+        releaseReservedQueuedFollowUp: (@MainActor (UUID, AgentRunFollowUpReleaseReason) -> Void)? = nil,
+        abandonQueuedFollowUpsOnFailure: (@MainActor () -> Void)? = nil,
         appendError: @escaping @MainActor (String) -> Void,
         finishActiveState: @escaping @MainActor (AgentRunOwnership, AgentSessionRunState, String) -> Void,
         retainProcessRunIdentity: @escaping @MainActor (UUID, UUID) -> Void,
@@ -93,6 +107,10 @@ struct AgentRunTerminalSessionBinding {
         queuedFollowUpProvider = queuedFollowUp
         followUpPendingSetter = setFollowUpPending
         firstQueuedFollowUpRemover = removeFirstQueuedFollowUp
+        firstQueuedFollowUpReserver = reserveFirstQueuedFollowUp
+        reservedQueuedFollowUpTaker = takeReservedQueuedFollowUp
+        reservedQueuedFollowUpReleaser = releaseReservedQueuedFollowUp
+        failureQueuedFollowUpsAbandoner = abandonQueuedFollowUpsOnFailure
         errorAppender = appendError
         activeStateFinisher = finishActiveState
         processRunIdentityRetainer = retainProcessRunIdentity
@@ -124,6 +142,26 @@ struct AgentRunTerminalSessionBinding {
     @discardableResult
     func removeFirstQueuedFollowUp() -> AgentRunPendingInstruction? {
         firstQueuedFollowUpRemover()
+    }
+
+    var usesExactFollowUpReservation: Bool {
+        firstQueuedFollowUpReserver != nil && reservedQueuedFollowUpTaker != nil
+    }
+
+    func reserveFirstQueuedFollowUp() -> UUID? {
+        firstQueuedFollowUpReserver?()
+    }
+
+    func takeReservedQueuedFollowUp(id: UUID) -> AgentRunPendingInstruction? {
+        reservedQueuedFollowUpTaker?(id)
+    }
+
+    func releaseReservedQueuedFollowUp(id: UUID, reason: AgentRunFollowUpReleaseReason) {
+        reservedQueuedFollowUpReleaser?(id, reason)
+    }
+
+    func abandonQueuedFollowUpsOnFailure() {
+        failureQueuedFollowUpsAbandoner?()
     }
 
     func appendError(_ text: String) {

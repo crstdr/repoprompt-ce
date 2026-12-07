@@ -30,6 +30,35 @@ struct AgentRunTerminalCommitRevision: Equatable {
     let mcpPublicationEnvelope: AgentRunTerminalPublicationEnvelope?
     let successorKind: AgentRunEpochTransitionKind?
     let providerSuccessorID: UUID?
+    let followUpSuccessorID: UUID?
+
+    init(
+        commitID: UUID,
+        ownership: AgentRunOwnership,
+        terminalState: AgentSessionRunState,
+        failureReason: DomainAgentRunSnapshot.FailureReason?,
+        expectedRunID: UUID?,
+        sourceItemsRevision: Int,
+        assistantDeltaFlushGeneration: UInt64,
+        providerDrainGeneration: UInt64,
+        mcpPublicationEnvelope: AgentRunTerminalPublicationEnvelope?,
+        successorKind: AgentRunEpochTransitionKind?,
+        providerSuccessorID: UUID?,
+        followUpSuccessorID: UUID? = nil
+    ) {
+        self.commitID = commitID
+        self.ownership = ownership
+        self.terminalState = terminalState
+        self.failureReason = failureReason
+        self.expectedRunID = expectedRunID
+        self.sourceItemsRevision = sourceItemsRevision
+        self.assistantDeltaFlushGeneration = assistantDeltaFlushGeneration
+        self.providerDrainGeneration = providerDrainGeneration
+        self.mcpPublicationEnvelope = mcpPublicationEnvelope
+        self.successorKind = successorKind
+        self.providerSuccessorID = providerSuccessorID
+        self.followUpSuccessorID = followUpSuccessorID
+    }
 }
 
 @MainActor
@@ -140,12 +169,23 @@ final class AgentRunTerminalCommitBarrier {
     private var terminalTeardownTasks: [AgentRunOwnership: Task<Void, Never>] = [:]
     private var consumedProviderSuccessorIDs: Set<UUID> = []
     private var consumedProviderSuccessorOrder: [UUID] = []
+    private var consumedFollowUpSuccessorIDs: Set<UUID> = []
+    private var consumedFollowUpSuccessorOrder: [UUID] = []
+    private var followUpPublicationRetryTasks: [UUID: Task<Void, Never>] = [:]
     private let maxConsumedProviderSuccessorTombstones = 512
+    private let maxFollowUpPublicationRetries: Int
+    private let initialFollowUpRetryDelayNanos: UInt64
 
     private let perfRecorder: any AgentModePerfRecording
 
-    init(perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()) {
+    init(
+        perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder(),
+        maxFollowUpPublicationRetries: Int = 5,
+        initialFollowUpRetryDelayNanos: UInt64 = 10_000_000
+    ) {
         self.perfRecorder = perfRecorder
+        self.maxFollowUpPublicationRetries = max(0, maxFollowUpPublicationRetries)
+        self.initialFollowUpRetryDelayNanos = initialFollowUpRetryDelayNanos
     }
 
     @discardableResult
@@ -265,19 +305,9 @@ final class AgentRunTerminalCommitBarrier {
             binding.hooks.finalizeNonCodexTurnUsage()
         }
 
-        let queuedInstruction = request.terminalState == .completed && request.supportsFollowUp
-            ? binding.queuedFollowUp
-            : nil
         let providerSuccessor = request.terminalState == .completed
             ? request.providerSuccessor
             : nil
-        assert(
-            queuedInstruction == nil || providerSuccessor == nil,
-            "Generic and provider-specific successors must not drain from the same terminal commit"
-        )
-        if queuedInstruction != nil || providerSuccessor != nil {
-            binding.setFollowUpPending(true)
-        }
 
         let reviewCancellationReason = switch request.terminalState {
         case .completed:
@@ -313,10 +343,32 @@ final class AgentRunTerminalCommitBarrier {
             return nil
         }
 
+        let reservedFollowUpID: UUID?
+        let hasQueuedFollowUp: Bool
+        if request.terminalState == .completed, request.supportsFollowUp {
+            if binding.usesExactFollowUpReservation {
+                reservedFollowUpID = binding.reserveFirstQueuedFollowUp()
+                hasQueuedFollowUp = reservedFollowUpID != nil
+            } else {
+                reservedFollowUpID = nil
+                hasQueuedFollowUp = binding.queuedFollowUp != nil
+            }
+        } else {
+            reservedFollowUpID = nil
+            hasQueuedFollowUp = false
+        }
+        assert(
+            !hasQueuedFollowUp || providerSuccessor == nil,
+            "Generic and provider-specific successors must not drain from the same terminal commit"
+        )
+        if hasQueuedFollowUp || providerSuccessor != nil {
+            binding.setFollowUpPending(true)
+        }
+
         binding.hooks.sealQuietCheckIn(
             request.ownership, request.terminalState,
             request.classifiesQuietCheckIn && observationCutAllowsQuiet && binding.hooks.quietToolObservationsAreComplete(),
-            queuedInstruction != nil || providerSuccessor != nil
+            hasQueuedFollowUp || providerSuccessor != nil
         )
         let attemptTeardown = lifecycle.claimTerminalTeardown(
             ownership: request.ownership,
@@ -336,13 +388,16 @@ final class AgentRunTerminalCommitBarrier {
             terminalState: request.terminalState,
             source: request.source
         )
+        if request.terminalState == .failed {
+            binding.abandonQueuedFollowUpsOnFailure()
+        }
         binding.hooks.setAgentRunInactive()
         binding.hooks.prepareTerminalPublication()
         if let runID = request.expectedRunID, let terminalTurnID {
             binding.retainProcessRunIdentity(runID, terminalTurnID: terminalTurnID)
         }
 
-        let successorKind: AgentRunEpochTransitionKind? = if queuedInstruction != nil {
+        let successorKind: AgentRunEpochTransitionKind? = if hasQueuedFollowUp {
             .relatedFollowUp
         } else {
             providerSuccessor?.transitionKind
@@ -366,7 +421,8 @@ final class AgentRunTerminalCommitBarrier {
                 failureReason
             ),
             successorKind: successorKind,
-            providerSuccessorID: providerSuccessor?.id
+            providerSuccessorID: providerSuccessor?.id,
+            followUpSuccessorID: reservedFollowUpID
         )
         lifecycle.stageTerminalRevision(revision)
 
@@ -484,24 +540,181 @@ final class AgentRunTerminalCommitBarrier {
               revision.providerSuccessorID == nil,
               let publicationResult
         else { return nil }
+        let exactID = revision.followUpSuccessorID
         switch publicationResult {
         case let .accepted(successorEpoch):
-            guard binding.hooks.permitsTerminalSuccessor(revision, publicationResult) else { return nil }
-            if revision.mcpPublicationEnvelope != nil, successorEpoch == nil {
+            guard binding.hooks.permitsTerminalSuccessor(revision, publicationResult) else {
+                if let exactID {
+                    cancelFollowUpPublicationRetry(for: exactID)
+                    binding.releaseReservedQueuedFollowUp(id: exactID, reason: .stalePublication)
+                    binding.setFollowUpPending(false)
+                }
                 return nil
             }
-        case .rejected:
+            if revision.mcpPublicationEnvelope != nil, successorEpoch == nil {
+                if let exactID {
+                    cancelFollowUpPublicationRetry(for: exactID)
+                    binding.releaseReservedQueuedFollowUp(
+                        id: exactID,
+                        reason: .permanentRejection("missing_successor_epoch")
+                    )
+                    binding.setFollowUpPending(false)
+                }
+                return nil
+            }
+            if let exactID {
+                guard !consumedFollowUpSuccessorIDs.contains(exactID) else {
+                    return nil
+                }
+                guard let instruction = binding.takeReservedQueuedFollowUp(id: exactID) else {
+                    cancelFollowUpPublicationRetry(for: exactID)
+                    binding.setFollowUpPending(false)
+                    return nil
+                }
+                recordConsumedFollowUpSuccessor(exactID)
+                cancelFollowUpPublicationRetry(for: exactID)
+                return instruction
+            }
+            guard binding.queuedFollowUp != nil else {
+                binding.setFollowUpPending(false)
+                return nil
+            }
+            return binding.removeFirstQueuedFollowUp()
+        case let .rejected(reason):
+            guard let exactID else { return nil }
+            guard !consumedFollowUpSuccessorIDs.contains(exactID) else { return nil }
+            if !Self.publicationRejectionIsRetryable(reason) {
+                cancelFollowUpPublicationRetry(for: exactID)
+                binding.releaseReservedQueuedFollowUp(
+                    id: exactID,
+                    reason: .permanentRejection(reason)
+                )
+                binding.setFollowUpPending(false)
+            } else {
+                scheduleFollowUpPublicationRetryIfNeeded(
+                    binding: binding,
+                    revision: revision,
+                    followUpID: exactID,
+                    initialReason: reason
+                )
+            }
             return nil
         case .stale:
-            _ = binding.removeFirstQueuedFollowUp()
+            if let exactID {
+                cancelFollowUpPublicationRetry(for: exactID)
+                binding.releaseReservedQueuedFollowUp(id: exactID, reason: .stalePublication)
+            } else {
+                _ = binding.removeFirstQueuedFollowUp()
+            }
             binding.setFollowUpPending(false)
             return nil
         }
-        guard binding.queuedFollowUp != nil else {
-            binding.setFollowUpPending(false)
-            return nil
+    }
+
+    private func recordConsumedFollowUpSuccessor(_ id: UUID) {
+        consumedFollowUpSuccessorIDs.insert(id)
+        consumedFollowUpSuccessorOrder.append(id)
+        while consumedFollowUpSuccessorOrder.count > maxConsumedProviderSuccessorTombstones {
+            let expiredID = consumedFollowUpSuccessorOrder.removeFirst()
+            consumedFollowUpSuccessorIDs.remove(expiredID)
         }
-        return binding.removeFirstQueuedFollowUp()
+    }
+
+    private func cancelFollowUpPublicationRetry(for id: UUID) {
+        followUpPublicationRetryTasks.removeValue(forKey: id)?.cancel()
+    }
+
+    private func scheduleFollowUpPublicationRetryIfNeeded(
+        binding: AgentRunTerminalSessionBinding,
+        revision: AgentRunTerminalCommitRevision,
+        followUpID: UUID,
+        initialReason: String
+    ) {
+        guard followUpPublicationRetryTasks[followUpID] == nil else { return }
+        if maxFollowUpPublicationRetries == 0 {
+            binding.releaseReservedQueuedFollowUp(
+                id: followUpID,
+                reason: .retryBudgetExhausted(initialReason)
+            )
+            binding.setFollowUpPending(false)
+            return
+        }
+        followUpPublicationRetryTasks[followUpID] = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { followUpPublicationRetryTasks.removeValue(forKey: followUpID) }
+            var retryDelayNanos = initialFollowUpRetryDelayNanos
+            var latestReason = initialReason
+            for _ in 0 ..< maxFollowUpPublicationRetries {
+                if retryDelayNanos > 0 {
+                    try? await Task.sleep(nanoseconds: retryDelayNanos)
+                }
+                retryDelayNanos = min(retryDelayNanos * 2, 1_000_000_000)
+                guard !Task.isCancelled,
+                      binding.lifecycle.lastTerminalCommitRevision == revision,
+                      binding.lifecycle.lastTerminalPublicationResult?.isResolved != true,
+                      !consumedFollowUpSuccessorIDs.contains(followUpID)
+                else { return }
+                guard binding.hooks.permitsTerminalSuccessor(revision, .accepted(successorEpoch: nil)) else {
+                    binding.releaseReservedQueuedFollowUp(id: followUpID, reason: .stalePublication)
+                    binding.setFollowUpPending(false)
+                    return
+                }
+                let retriedResult = await binding.hooks.publishTerminalCommit(
+                    revision,
+                    revision.successorKind
+                )
+                guard !Task.isCancelled,
+                      binding.lifecycle.lastTerminalCommitRevision == revision,
+                      !consumedFollowUpSuccessorIDs.contains(followUpID)
+                else { return }
+                binding.lifecycle.recordTerminalPublicationResult(retriedResult)
+                if let followUpInstruction = takeQueuedFollowUpIfReady(
+                    binding: binding,
+                    revision: revision,
+                    publicationResult: retriedResult
+                ) {
+                    binding.hooks.startFollowUpRun(followUpInstruction)
+                    return
+                }
+                switch retriedResult {
+                case .accepted, .stale:
+                    return
+                case let .rejected(reason):
+                    latestReason = reason
+                    if !Self.publicationRejectionIsRetryable(reason) {
+                        return
+                    }
+                }
+            }
+            guard !Task.isCancelled,
+                  binding.lifecycle.lastTerminalCommitRevision == revision,
+                  binding.lifecycle.lastTerminalPublicationResult?.isResolved != true,
+                  !consumedFollowUpSuccessorIDs.contains(followUpID)
+            else { return }
+            binding.releaseReservedQueuedFollowUp(
+                id: followUpID,
+                reason: .retryBudgetExhausted(latestReason)
+            )
+            binding.setFollowUpPending(false)
+            binding.hooks.updateBindings()
+            binding.hooks.scheduleSave()
+        }
+    }
+
+    private static func publicationRejectionIsRetryable(_ reason: String) -> Bool {
+        switch reason {
+        case "activation_replaced",
+             "different_commit_already_published",
+             "missing_successor_epoch",
+             "missing_terminal_publication_envelope",
+             "session_or_activation_mismatch",
+             "stale_activation",
+             "unknown_epoch",
+             "view_model_deallocated":
+            false
+        default:
+            true
+        }
     }
 
     /// Read-only settlement evidence for an idle-only provider transition. An idle label is not

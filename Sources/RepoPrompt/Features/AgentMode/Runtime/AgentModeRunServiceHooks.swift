@@ -82,6 +82,13 @@ extension AgentModeRunService {
             _ userItemID: UUID,
             _ message: String
         ) -> Void = { _, _, _ in }
+
+        var restoreQueuedInstructionsFIFO: (@MainActor (
+            _ session: AgentTabSession,
+            _ instructions: [AgentRunPendingInstruction],
+            _ expectedBinding: AgentSessionQueuedComposerRuntime.BindingFence,
+            _ message: String
+        ) -> Void)?
     }
 
     /// Host persistence scheduling for session/tab state.
@@ -331,6 +338,7 @@ extension AgentModeRunService.Hooks {
     ) -> AgentRunTerminalSessionBinding {
         let tabID = session.tabID
         let successorFence = AgentRunStartStopFence(session: session)
+        let restorationBinding = AgentSessionQueuedComposerRuntime.BindingFence(session: session)
         #if DEBUG
             let observationFlush = session.test_flushQuietToolObservations
             let observationCheck = session.test_quietToolObservationsAreComplete
@@ -437,7 +445,99 @@ extension AgentModeRunService.Hooks {
             },
             removeFirstQueuedFollowUp: {
                 guard !session.pendingInstructions.isEmpty else { return nil }
-                return session.pendingInstructions.removeFirst()
+                let removed = session.pendingInstructions.removeFirst()
+                if session.reservedPendingInstructionID == removed.id {
+                    session.reservedPendingInstructionID = nil
+                }
+                return removed
+            },
+            reserveFirstQueuedFollowUp: {
+                guard queuedWorkRecovery.isCurrentSessionBinding(session, successorFence),
+                      let head = session.pendingInstructions.first,
+                      head.stopFence?.permitsStart(of: session) ?? true
+                else { return nil }
+                session.reservedPendingInstructionID = head.id
+                bindingObservation.updateBindings(session)
+                return head.id
+            },
+            takeReservedQueuedFollowUp: { id in
+                guard session.reservedPendingInstructionID == id else { return nil }
+                session.reservedPendingInstructionID = nil
+                guard let index = session.pendingInstructions.firstIndex(where: { $0.id == id }) else {
+                    bindingObservation.updateBindings(session)
+                    return nil
+                }
+                let removed = session.pendingInstructions.remove(at: index)
+                if case let .deferredLocalComposer(turn) = removed.payload {
+                    session.registerContinuationOwnedQueuedTurn(id: removed.id, turn: turn)
+                }
+                session.isDirty = true
+                bindingObservation.updateBindings(session)
+                return removed
+            },
+            releaseReservedQueuedFollowUp: { id, reason in
+                guard session.reservedPendingInstructionID == id else { return }
+                session.reservedPendingInstructionID = nil
+                guard queuedWorkRecovery.isCurrentSessionBinding(session, successorFence) else { return }
+                let withdrawn: [AgentRunPendingInstruction]
+                let message: String
+                switch reason {
+                case .stalePublication:
+                    if let index = session.pendingInstructions.firstIndex(where: { $0.id == id }) {
+                        withdrawn = [session.pendingInstructions.remove(at: index)]
+                    } else {
+                        withdrawn = []
+                    }
+                    message = "Restored unsent queued message to draft."
+                case .permanentRejection, .retryBudgetExhausted:
+                    withdrawn = session.pendingInstructions
+                    session.pendingInstructions.removeAll()
+                    message = "Restored queued messages to draft after turn settlement could not complete."
+                }
+                if !withdrawn.isEmpty {
+                    if let restoreBatch = queuedWorkRecovery.restoreQueuedInstructionsFIFO {
+                        restoreBatch(session, withdrawn, restorationBinding, message)
+                    } else {
+                        let drafts = withdrawn.compactMap(\.localDraftText)
+                            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                            .filter { !$0.isEmpty }
+                        if !drafts.isEmpty {
+                            queuedWorkRecovery.restoreDraftText(
+                                session,
+                                drafts.joined(separator: "\n"),
+                                message,
+                                .prependAlways
+                            )
+                        }
+                    }
+                } else {
+                    session.isDirty = true
+                    bindingObservation.updateBindings(session)
+                    persistence.scheduleSave(session)
+                }
+            },
+            abandonQueuedFollowUpsOnFailure: {
+                guard queuedWorkRecovery.isCurrentSessionBinding(session, successorFence) else { return }
+                session.reservedPendingInstructionID = nil
+                guard !session.pendingInstructions.isEmpty else { return }
+                let withdrawn = session.pendingInstructions
+                session.pendingInstructions.removeAll()
+                let message = "Restored queued messages to draft after the turn failed."
+                if let restoreBatch = queuedWorkRecovery.restoreQueuedInstructionsFIFO {
+                    restoreBatch(session, withdrawn, restorationBinding, message)
+                } else {
+                    let drafts = withdrawn.compactMap(\.localDraftText)
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }
+                    if !drafts.isEmpty {
+                        queuedWorkRecovery.restoreDraftText(
+                            session,
+                            drafts.joined(separator: "\n"),
+                            message,
+                            .prependAlways
+                        )
+                    }
+                }
             },
             appendError: { errorText in
                 session.appendItem(

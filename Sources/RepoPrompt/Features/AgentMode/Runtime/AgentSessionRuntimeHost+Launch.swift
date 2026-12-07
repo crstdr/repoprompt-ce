@@ -75,11 +75,85 @@ extension AgentSessionRuntimeHost {
                 outcome.recordStartFailure(message: "The originating continuation session is unavailable.")
                 return
             }
-            _ = await startCanonicalRequest(
-                command: command, message: instruction.providerText,
-                options: .init(skipsSlashExpansion: instruction.skipsSlashExpansion, stopFence: instruction.stopFence),
-                outcome: outcome
-            )
+            switch instruction.payload {
+            case let .materialized(providerText, _, skipsSlashExpansion):
+                _ = await startCanonicalRequest(
+                    command: command,
+                    message: providerText,
+                    options: .init(skipsSlashExpansion: skipsSlashExpansion, stopFence: instruction.stopFence),
+                    outcome: outcome
+                )
+            case let .deferredLocalComposer(turn):
+                let restorationBinding = AgentSessionQueuedComposerRuntime.BindingFence(session: original)
+                let stopFence = instruction.stopFence ?? AgentRunStartStopFence(session: original)
+                guard (try? command.requireCurrent()) != nil,
+                      command.writer.scope === scope,
+                      workspaceActivation?.isCurrent == true,
+                      !route.isClosing,
+                      stopFence.permitsStart(of: original),
+                      original.pendingHandoff.providerSwitchDelivery == nil
+                      || original.pendingHandoff.providerSwitchAcceptedID != nil
+                else {
+                    outcome.deferredTurnHandledByLauncher = true
+                    outcome.deferredTurnRestorationEntry = AgentSessionQueuedComposerRuntime.RestorableEntry.from(instruction)
+                    outcome.recordStartFailure(message: "The originating continuation session is unavailable.")
+                    return
+                }
+                let accepted = scope.queuedComposer.acceptTurn(
+                    session: original,
+                    mode: .deferredQueueMaterialization(turn: turn)
+                )
+                let dispatchObservation = AgentRunDispatchObservation(onBeginAttempt: { [weak original] in
+                    original?.markContinuationOwnedQueuedTurnWriteAttempted(id: instruction.id)
+                })
+                outcome.dispatchObservation = dispatchObservation
+                let nativeOutcome = await startCanonicalRequest(
+                    command: command,
+                    message: turn.composedBaseText,
+                    taggedFileAttachments: turn.taggedFileAttachments,
+                    options: .init(
+                        skipsSlashExpansion: turn.skipsSlashExpansion,
+                        stopFence: stopFence,
+                        localComposerCandidate: accepted.localComposerCandidate,
+                        initialUserItemID: accepted.userItem.id,
+                        restorationDraftText: turn.repromptedText ?? turn.rawDraftText,
+                        defersCandidateSettlementToCaller: true
+                    ),
+                    outcome: outcome
+                )
+                let physicalDispatch: AgentRunDispatchObservation.Outcome
+                if let nativeOutcome {
+                    switch nativeOutcome {
+                    case .sent, .queuedFallback:
+                        physicalDispatch = .dispatched
+                    case .preDispatchRejected, .failed, .stale, .cancelled:
+                        dispatchObservation.finish()
+                        physicalDispatch = await dispatchObservation.outcome()
+                    }
+                } else if outcome.outcome.didStart {
+                    physicalDispatch = await dispatchObservation.outcome()
+                } else {
+                    dispatchObservation.finish()
+                    physicalDispatch = await dispatchObservation.outcome()
+                }
+                outcome.deferredTurnHandledByLauncher = true
+                switch physicalDispatch {
+                case .dispatched, .queued:
+                    original.settleLocalComposerOrigin(accepted.localComposerCandidate, disposition: .retained)
+                    outcome.deferredTurnRestorationEntry = nil
+                case .notAttempted:
+                    _ = scope.queuedComposer.rollbackExactMaterializedTurn(
+                        session: original,
+                        accepted: accepted,
+                        expectedBinding: restorationBinding
+                    )
+                    outcome.deferredTurnRestorationEntry = AgentSessionQueuedComposerRuntime.RestorableEntry.from(instruction)
+                    outcome.recordStartFailure(message: "Queued message was not dispatched to the provider.")
+                case .unconfirmed:
+                    original.settleLocalComposerOrigin(accepted.localComposerCandidate, disposition: .retained)
+                    outcome.deferredTurnRestorationEntry = nil
+                }
+            }
         }
     }
 

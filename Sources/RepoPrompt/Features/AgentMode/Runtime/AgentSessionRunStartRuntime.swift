@@ -50,11 +50,15 @@ final class AgentSessionRunStartRuntime {
         environment: Environment
     ) async -> CodexAgentModeCoordinator.NativeSendOutcome? {
         var candidateTransferred = false
+        var dispatchObservationTransferred = false
         defer {
             // Run preparation has no rollback for ordinary non-Codex rows. An explicit retained
             // startup refusal closes here; a launched runner owns acceptance/terminal settlement.
-            if !candidateTransferred {
+            if !candidateTransferred, !directStartOptions.defersCandidateSettlementToCaller {
                 session.settleLocalComposerOrigin(directStartOptions.localComposerCandidate, disposition: .retained)
+            }
+            if !dispatchObservationTransferred {
+                startOutcome?.dispatchObservation?.confirmNotAttempted()
             }
         }
         guard let owner = scope, owner.sessions[session.tabID] === session,
@@ -226,6 +230,9 @@ final class AgentSessionRunStartRuntime {
                     return refuseClaudeStart()
                 }
                 candidateTransferred = true
+                dispatchObservationTransferred = true
+                startOutcome?.dispatchObservation?.beginAttempt()
+                startOutcome?.dispatchObservation?.confirmDispatch()
                 startOutcome?.recordAccepted()
                 owner.presentation.bindingChanged(session)
                 owner.persistence.scheduleSave(for: session)
@@ -327,6 +334,8 @@ final class AgentSessionRunStartRuntime {
                     throw AgentHostWorkspaceResources.Failure.authorityUnavailable
                 }
                 visualLaunchInput = captured
+            } else if environment.hostResources == nil, startOutcome?.dispatchObservation != nil {
+                visualLaunchInput = try? environment.captureVisualProviderLaunchInput?(command)
             } else {
                 visualLaunchInput = nil
             }
@@ -431,6 +440,9 @@ final class AgentSessionRunStartRuntime {
             if await environment.test_startOverride?(session, augmentedInitialMessage, initialMessageForRun) == true {
                 guard inputIsCurrent() else { return nil }
                 AgentSessionProviderInputRuntime.recordTaggedFileFailures(taggedFileFailures, session: session, scope: owner)
+                dispatchObservationTransferred = true
+                startOutcome?.dispatchObservation?.beginAttempt()
+                startOutcome?.dispatchObservation?.confirmDispatch()
                 startOutcome?.recordAccepted()
                 return nil
             }
@@ -465,6 +477,7 @@ final class AgentSessionRunStartRuntime {
         AgentSessionProviderInputRuntime.recordTaggedFileFailures(taggedFileFailures, session: session, scope: owner)
         candidateTransferred = true
         claudeEventsTransferred = true
+        dispatchObservationTransferred = true
         let providerMessage: String = if directStartOptions.localComposerCandidate != nil, let identity = session.computerUseParentIdentity,
                                          let grant = session.computerUseParentGrant,
                                          let notice = AppDomainRuntimeComposition.computerUseHelper.takeNotice(for: grant, parent: identity)

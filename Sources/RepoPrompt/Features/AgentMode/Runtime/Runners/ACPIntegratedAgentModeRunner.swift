@@ -242,7 +242,15 @@ final class ACPIntegratedAgentModeRunner {
         localComposerCandidate: UUID? = nil
     ) async -> AgentRunResourceRequest? {
         var candidateTransferred = false
-        defer { if !candidateTransferred, origin.writer.session === session, origin.writer.ownsPersistentClaim { session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained) } }
+        var dispatchObservationTransferred = false
+        defer {
+            if !candidateTransferred, origin.writer.session === session, origin.writer.ownsPersistentClaim {
+                session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
+            }
+            if !dispatchObservationTransferred {
+                (providerLaunchInput?.dispatchObservation ?? startOutcome?.dispatchObservation)?.confirmNotAttempted()
+            }
+        }
         guard let receipt = AgentSessionRuntimeStore.WriterReceipt(origin),
               origin.writer.session === session, origin.isCurrent
         else { return nil }
@@ -263,6 +271,9 @@ final class ACPIntegratedAgentModeRunner {
         guard stopFence?.permitsStart(of: session) ?? true else { return nil }
         let binding = session.currentRestorationBindingToken
         let ownership = session.beginRunAttempt(source: "acp")
+        if localComposerCandidate != nil {
+            session.noteAcceptedTaskInput()
+        }
         session.acpWorkspaceAdmission = AgentACPWorkspaceAdmission(input: workspace, ownership: ownership, session: session)
         let runAttemptID = ownership.attemptID
         session.recordRunProgress(ownership: ownership, kind: .stageTransition, stage: .preparingRuntime)
@@ -367,6 +378,7 @@ final class ACPIntegratedAgentModeRunner {
                     localComposerCandidate: localComposerCandidate
                 )
                 candidateTransferred = true
+                dispatchObservationTransferred = true
                 handedToRunTask = true
                 if startOutcome?.recoverUnwrittenProviderSwitch != nil { startOutcome?.recordAccepted() }
                 return nil
@@ -402,10 +414,12 @@ final class ACPIntegratedAgentModeRunner {
                 )
             }
             startOutcome?.recordStartFailure(message: nil)
+            (providerLaunchInput?.dispatchObservation ?? startOutcome?.dispatchObservation)?.confirmNotAttempted()
             await lease.cancelAndCleanup()
         }
         let refuse: () async -> Void = { await abandon(nil) }
         candidateTransferred = true
+        dispatchObservationTransferred = true
         return .acpProvider(
             agent: runRequest.agentKind,
             model: runRequest.modelString,
@@ -503,7 +517,9 @@ final class ACPIntegratedAgentModeRunner {
                                 }
                                 session.agentTask = makeTrackedRunTask(
                                     session: session, runID: runID, runAttemptID: runAttemptID,
-                                    controller: controller, receipt: receipt, providerLaunchInput: providerLaunchInput, attachmentReservationID: attachmentReservationID,
+                                    controller: controller, receipt: receipt, providerLaunchInput: providerLaunchInput,
+                                    dispatchObservation: providerLaunchInput?.dispatchObservation ?? startOutcome?.dispatchObservation,
+                                    attachmentReservationID: attachmentReservationID,
                                     retainsController: false,
                                     clientNameHint: runRequest.agentKind.mcpClientNameHint, localComposerCandidate: localComposerCandidate
                                 ) { runner, session in
@@ -541,6 +557,7 @@ final class ACPIntegratedAgentModeRunner {
         controller: ACPAgentSessionController,
         receipt: AgentSessionRuntimeStore.WriterReceipt,
         providerLaunchInput: AgentProviderLaunchInput?,
+        dispatchObservation: AgentRunDispatchObservation? = nil,
         attachmentReservationID: UUID?,
         retainsController: Bool,
         dedicatedNoteID: AgentSelfCompactionDispatchID? = nil,
@@ -549,7 +566,7 @@ final class ACPIntegratedAgentModeRunner {
         operation: @escaping @MainActor (ACPIntegratedAgentModeRunner, AgentTabSession) async -> Void
     ) -> Task<Void, Never> {
         Task { [weak self, weak session] in
-            defer { providerLaunchInput?.dispatchObservation?.finish() }
+            defer { (dispatchObservation ?? providerLaunchInput?.dispatchObservation)?.finish() }
             guard let session else { return }
             defer {
                 if receipt.disposition(for: session) != .claimLost {
@@ -620,7 +637,9 @@ final class ACPIntegratedAgentModeRunner {
         }
         session.agentTask = makeTrackedRunTask(
             session: session, runID: runID, runAttemptID: runAttemptID,
-            controller: controller, receipt: receipt, providerLaunchInput: providerLaunchInput, attachmentReservationID: attachmentReservationID,
+            controller: controller, receipt: receipt, providerLaunchInput: providerLaunchInput,
+            dispatchObservation: providerLaunchInput?.dispatchObservation ?? startOutcome?.dispatchObservation,
+            attachmentReservationID: attachmentReservationID,
             retainsController: true, dedicatedNoteID: dedicatedNoteID,
             clientNameHint: runRequest.agentKind.mcpClientNameHint, localComposerCandidate: localComposerCandidate
         ) { runner, session in
@@ -1615,7 +1634,7 @@ final class ACPIntegratedAgentModeRunner {
             testPromptConsumerCreated?()
         #endif
         let consumeTask = makeEventConsumer(events, session: session, runID: runID, runAttemptID: runAttemptID)
-        let dispatchObservation = providerLaunchInput?.dispatchObservation
+        let dispatchObservation = providerLaunchInput?.dispatchObservation ?? startOutcome?.dispatchObservation
         let writeReceipt = dispatchObservation.map { _ in ACPAgentSessionController.PromptWriteReceipt() }
         do {
             let oracle = carry.exactNote ? nil : session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))

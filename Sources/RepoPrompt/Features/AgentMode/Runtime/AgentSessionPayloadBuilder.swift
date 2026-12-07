@@ -61,6 +61,8 @@ enum AgentSessionPayloadBuilder {
             pendingHandoffExecutionLocationFailure: session.pendingHandoff.executionLocationFailure,
             selfCompactState: session.selfCompactState.active == nil && session.selfCompactState.latest == nil
                 ? nil : session.selfCompactState,
+            pendingComposerQueueRecovery: session.unattemptedPersistedComposerQueueRecovery.isEmpty
+                ? nil : session.unattemptedPersistedComposerQueueRecovery,
             isMCPOriginated: session.isMCPOriginated,
             worktreeBindings: session.worktreeBindings,
             worktreeMergeOperations: session.worktreeMergeOperations
@@ -138,6 +140,8 @@ enum AgentSessionPayloadBuilder {
         payload.pendingHandoffSourceItemID = session.pendingHandoff.sourceItemID
         payload.pendingHandoffDefersProviderLockUntilSend = session.pendingHandoff.defersProviderLockUntilSend
         payload.pendingHandoffExecutionLocationFailure = session.pendingHandoff.executionLocationFailure
+        let queueRecovery = session.unattemptedPersistedComposerQueueRecovery
+        payload.pendingComposerQueueRecovery = queueRecovery.isEmpty ? nil : queueRecovery
         applyCodexPersistence(from: session, to: &payload)
     }
 

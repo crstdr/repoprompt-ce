@@ -28,6 +28,15 @@ final class AgentSessionDraftRuntime {
             },
             restoreRouteRefusedUnsentTurn: { [self] session, userItemID, message in
                 _ = restoreRouteRefusedUnsentTurn(session: session, userItemID: userItemID, message: message)
+            },
+            restoreQueuedInstructionsFIFO: { [self] session, instructions, expectedBinding, message in
+                guard let scope, !scope.hasReleasedWriterClaims else { return }
+                scope.queuedComposer.restoreQueuedInstructionsFIFO(
+                    instructions,
+                    to: session,
+                    expectedBinding: expectedBinding,
+                    message: message
+                )
             }
         )
     }
@@ -151,6 +160,7 @@ final class AgentSessionDraftRuntime {
     }
 
     func store(tabID: UUID, text: String, acknowledgingThrough sequence: UInt64 = 0) {
+        let previousText = self.text(for: tabID)
         ledger.acknowledge(tabID: tabID, through: sequence)
         let pending = ledger.tabs[tabID]?.pendingFragments ?? []
         let storedText = pending.reduce(text) { result, fragment in
@@ -158,6 +168,14 @@ final class AgentSessionDraftRuntime {
         }
         ledger.markStoredDraft(tabID: tabID, through: pending.last?.sequence ?? sequence)
         write(tabID: tabID, text: storedText)
+        if let scope,
+           let session = scope.sessions[tabID],
+           !previousText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           storedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           session.dischargePersistedComposerQueueRecovery()
+        {
+            scope.persistence.scheduleSave(for: session)
+        }
     }
 
     func loadSnapshot(tabID: UUID) -> AgentComposerDraftSnapshot {

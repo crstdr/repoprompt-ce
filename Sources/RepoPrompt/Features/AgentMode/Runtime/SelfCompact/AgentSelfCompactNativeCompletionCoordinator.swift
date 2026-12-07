@@ -130,7 +130,13 @@ final class AgentSelfCompactNativeCompletionCoordinator {
             store(state)
             return
         }
-        guard case .accepted(successorEpoch: nil) = publication else {
+        let acceptedMatchesRevision: Bool = switch publication {
+        case let .accepted(successorEpoch):
+            successorEpoch == nil || revision.successorKind != nil
+        case .rejected, .stale:
+            false
+        }
+        guard acceptedMatchesRevision else {
             if case .rejected = publication { return }
             deadlineTask?.cancel()
             if attempt.phase == .parked {
@@ -147,7 +153,7 @@ final class AgentSelfCompactNativeCompletionCoordinator {
             store(state)
             return
         }
-        guard revision.successorKind == nil else {
+        guard revision.successorKind == nil, publication.successorEpoch == nil else {
             revokeLateConfirmation(requestID: attempt.id)
             if attempt.claudeOverflowHoldID != nil {
                 state.settle(.completionUnverified, noteDelivery: .notSent, completionVerified: false)

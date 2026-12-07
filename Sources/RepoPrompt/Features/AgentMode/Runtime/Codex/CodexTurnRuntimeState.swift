@@ -143,6 +143,7 @@ final class CodexTurnRuntimeState {
     }
 
     enum FallbackReason: Equatable {
+        case userQueued
         case activeWithoutAuthoritativeIdentity
         case staleAuthoritativeIdentity
         case nonSteerableTurn(kind: TurnKind)
@@ -195,6 +196,11 @@ final class CodexTurnRuntimeState {
         case lifecycleStarted
     }
 
+    enum FallbackEntryPayload: Equatable {
+        case materialized(optimisticUserItemID: UUID?)
+        case deferredLocalComposer(AgentQueuedComposerTurn, materializedUserItemID: UUID?)
+    }
+
     struct FallbackQueueEntry: Equatable, Identifiable {
         let id: UUID
         let providerText: String
@@ -205,7 +211,7 @@ final class CodexTurnRuntimeState {
         let serviceTier: String?
         var autoEffortApplied = false
         let attachmentReservationID: UUID?
-        let optimisticUserItemID: UUID?
+        var payload: FallbackEntryPayload
         let draftText: String
         let origin: FallbackOrigin
         let fallbackReason: FallbackReason
@@ -219,6 +225,86 @@ final class CodexTurnRuntimeState {
         var monitoringDispatchContext: AgentSessionLinkDispatchContext?
         var stopFence: AgentRunStartStopFence?
         var externalInputFence: AgentProviderLaunchInput.DispatchFence?
+        var writeAttempted = false
+
+        /// Live user-item identity for both pre-materialized entries and deferred entries once materialized.
+        var optimisticUserItemID: UUID? {
+            switch payload {
+            case let .materialized(optimisticUserItemID):
+                optimisticUserItemID
+            case let .deferredLocalComposer(_, materializedUserItemID):
+                materializedUserItemID
+            }
+        }
+
+        var deferredComposerTurn: AgentQueuedComposerTurn? {
+            switch payload {
+            case .materialized:
+                nil
+            case let .deferredLocalComposer(turn, _):
+                turn
+            }
+        }
+
+        mutating func setMaterializedUserItemID(_ itemID: UUID?) {
+            switch payload {
+            case .materialized:
+                payload = .materialized(optimisticUserItemID: itemID)
+            case let .deferredLocalComposer(turn, _):
+                payload = .deferredLocalComposer(turn, materializedUserItemID: itemID)
+            }
+        }
+
+        init(
+            id: UUID,
+            providerText: String,
+            attachments: [AgentFileAttachment],
+            taggedFileAttachments: [AgentTaggedFileAttachment],
+            model: String?,
+            reasoningEffort: String?,
+            serviceTier: String?,
+            autoEffortApplied: Bool = false,
+            attachmentReservationID: UUID?,
+            optimisticUserItemID: UUID?,
+            draftText: String,
+            origin: FallbackOrigin,
+            fallbackReason: FallbackReason,
+            originThreadID: String,
+            originControllerInstanceID: ObjectIdentifier,
+            originControllerGeneration: UUID,
+            originRunID: UUID,
+            originRunAttemptID: UUID,
+            blockingTurn: FallbackBlockingTurn?,
+            state: FallbackQueueState,
+            monitoringDispatchContext: AgentSessionLinkDispatchContext? = nil,
+            stopFence: AgentRunStartStopFence? = nil,
+            externalInputFence: AgentProviderLaunchInput.DispatchFence? = nil,
+            payload: FallbackEntryPayload? = nil
+        ) {
+            self.id = id
+            self.providerText = providerText
+            self.attachments = attachments
+            self.taggedFileAttachments = taggedFileAttachments
+            self.model = model
+            self.reasoningEffort = reasoningEffort
+            self.serviceTier = serviceTier
+            self.autoEffortApplied = autoEffortApplied
+            self.attachmentReservationID = attachmentReservationID
+            self.payload = payload ?? .materialized(optimisticUserItemID: optimisticUserItemID)
+            self.draftText = draftText
+            self.origin = origin
+            self.fallbackReason = fallbackReason
+            self.originThreadID = originThreadID
+            self.originControllerInstanceID = originControllerInstanceID
+            self.originControllerGeneration = originControllerGeneration
+            self.originRunID = originRunID
+            self.originRunAttemptID = originRunAttemptID
+            self.blockingTurn = blockingTurn
+            self.state = state
+            self.monitoringDispatchContext = monitoringDispatchContext
+            self.stopFence = stopFence
+            self.externalInputFence = externalInputFence
+        }
     }
 
     var pendingTurnKind: TurnKind?

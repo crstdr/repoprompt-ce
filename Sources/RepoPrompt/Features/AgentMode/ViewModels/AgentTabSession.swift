@@ -717,12 +717,208 @@ final class AgentTabSession: ObservableObject {
 
     var scheduledACPFollowUp: ScheduledACPFollowUp?
 
+    static let restartedQueueRecoveryMessage = "Restored queued messages to draft after restart."
+
     /// Instruction queue for when user sends while agent is not waiting (shared across all runners)
     var pendingInstructions: [PendingInstruction] = [] {
         didSet {
             if oldValue.count != pendingInstructions.count {
                 noteMonitorObservationInputsChanged()
             }
+        }
+    }
+
+    /// Exact ID of the `pendingInstructions` entry reserved by an active terminal commit.
+    /// While reserved, `Cancel` and `Send now` must not mutate or steal this entry.
+    var reservedPendingInstructionID: UUID? {
+        didSet {
+            if oldValue != reservedPendingInstructionID {
+                noteMonitorObservationInputsChanged()
+            }
+        }
+    }
+
+    /// Unattempted deferred composer turns currently owned by a continuation producer or a
+    /// promoted `Send now` claim until physical write attempt or definitive settlement.
+    struct InFlightQueuedComposerTurn: Equatable, Identifiable {
+        let id: UUID
+        let turn: AgentQueuedComposerTurn
+        var writeAttempted = false
+    }
+
+    var continuationOwnedQueuedTurns: [InFlightQueuedComposerTurn] = [] {
+        didSet {
+            if oldValue.count != continuationOwnedQueuedTurns.count {
+                noteMonitorObservationInputsChanged()
+            }
+        }
+    }
+
+    /// Persisted restart recovery entries carried forward until explicitly sent or cleared.
+    /// Never auto-executed on restore.
+    var persistedQueuedComposerRecovery: [AgentPersistedQueuedComposerTurn] = []
+    private var appliedPersistedComposerQueueRecoveryIDs: Set<UUID> = []
+
+    /// Pending restart-recovery entries adopted during hydration and awaiting draft restoration.
+    var pendingHydratedComposerQueueRecovery: [AgentPersistedQueuedComposerTurn] = []
+
+    @discardableResult
+    func adoptPersistedComposerQueueRecovery(_ entries: [AgentPersistedQueuedComposerTurn]) -> [AgentPersistedQueuedComposerTurn] {
+        var existingIDs = Set(persistedQueuedComposerRecovery.map(\.id))
+        var pendingIDs = Set(pendingHydratedComposerQueueRecovery.map(\.id))
+        var newlyAdopted: [AgentPersistedQueuedComposerTurn] = []
+        for entry in entries {
+            if existingIDs.insert(entry.id).inserted {
+                persistedQueuedComposerRecovery.append(entry)
+            }
+            if appliedPersistedComposerQueueRecoveryIDs.insert(entry.id).inserted,
+               pendingIDs.insert(entry.id).inserted
+            {
+                newlyAdopted.append(entry)
+            }
+        }
+        if !newlyAdopted.isEmpty {
+            pendingHydratedComposerQueueRecovery.append(contentsOf: newlyAdopted)
+        }
+        return newlyAdopted
+    }
+
+    @discardableResult
+    func dischargePersistedComposerQueueRecovery() -> Bool {
+        guard !persistedQueuedComposerRecovery.isEmpty || !pendingHydratedComposerQueueRecovery.isEmpty else {
+            return false
+        }
+        persistedQueuedComposerRecovery.removeAll()
+        pendingHydratedComposerQueueRecovery.removeAll()
+        isDirty = true
+        return true
+    }
+
+    func registerContinuationOwnedQueuedTurn(id: UUID, turn: AgentQueuedComposerTurn) {
+        guard !continuationOwnedQueuedTurns.contains(where: { $0.id == id }) else { return }
+        continuationOwnedQueuedTurns.append(.init(id: id, turn: turn))
+    }
+
+    func markContinuationOwnedQueuedTurnWriteAttempted(id: UUID) {
+        guard let index = continuationOwnedQueuedTurns.firstIndex(where: { $0.id == id }) else { return }
+        continuationOwnedQueuedTurns[index].writeAttempted = true
+    }
+
+    @discardableResult
+    func releaseContinuationOwnedQueuedTurn(id: UUID) -> InFlightQueuedComposerTurn? {
+        guard let index = continuationOwnedQueuedTurns.firstIndex(where: { $0.id == id }) else { return nil }
+        return continuationOwnedQueuedTurns.remove(at: index)
+    }
+
+    /// Unified queue occupancy across non-Codex (`pendingInstructions`, reserved, continuation-owned)
+    /// and Codex (`codexFallbackQueue`, `codexFallbackDispatchInFlight`) queues.
+    var hasPendingQueuedFollowUps: Bool {
+        !pendingInstructions.isEmpty
+            || reservedPendingInstructionID != nil
+            || !continuationOwnedQueuedTurns.isEmpty
+            || !codexFallbackQueue.isEmpty
+            || codexFallbackDispatchInFlight != nil
+    }
+
+    var pendingFollowUpCount: Int {
+        pendingInstructions.count
+            + continuationOwnedQueuedTurns.count
+            + codexFallbackQueue.count
+            + (codexFallbackDispatchInFlight != nil ? 1 : 0)
+    }
+
+    /// True when a producer is actively draining/promoting a queued follow-up, distinct from
+    /// inert queued siblings waiting in FIFO order behind it.
+    var hasActiveQueuedFollowUpDispatch: Bool {
+        reservedPendingInstructionID != nil
+            || scheduledACPFollowUp != nil
+            || !continuationOwnedQueuedTurns.isEmpty
+            || codexFallbackDispatchInFlight != nil
+            || codexFallbackQueue.contains(where: { $0.state != .queued })
+    }
+
+    /// All unattempted deferred local-composer turns across every live runtime holder plus any
+    /// unconsumed restart recovery entries, deduplicated in FIFO order. Entries past write attempt
+    /// are excluded so uncertain writes can never auto-recover on restart.
+    var unattemptedPersistedComposerQueueRecovery: [AgentPersistedQueuedComposerTurn] {
+        var result: [AgentPersistedQueuedComposerTurn] = []
+        var seenIDs = Set<UUID>()
+        func appendIfNew(_ entry: AgentPersistedQueuedComposerTurn) {
+            guard seenIDs.insert(entry.id).inserted else { return }
+            result.append(entry)
+        }
+        // 1. Unconsumed restart recovery carried forward until user sends or clears draft
+        //    (including pre-hydration pending recovery so metadata/rename saves never wipe it).
+        for recovered in persistedQueuedComposerRecovery {
+            appendIfNew(recovered)
+        }
+        for pending in pendingHydratedComposerQueueRecovery {
+            appendIfNew(pending)
+        }
+        // 2. Continuation-owned / promoted Send-now turns not yet past write attempt.
+        for owned in continuationOwnedQueuedTurns where !owned.writeAttempted {
+            appendIfNew(owned.turn.persistedRecoveryRepresentation(id: owned.id))
+        }
+        // 3. Scheduled ACP follow-up batch (head + queued instructions).
+        if let scheduled = scheduledACPFollowUp {
+            if let turn = scheduled.instruction.deferredComposerTurn {
+                appendIfNew(turn.persistedRecoveryRepresentation(id: scheduled.instruction.id))
+            }
+            for queued in scheduled.queuedInstructions {
+                if let turn = queued.instruction.deferredComposerTurn {
+                    appendIfNew(turn.persistedRecoveryRepresentation(id: queued.instruction.id))
+                }
+            }
+        }
+        // 4. Non-Codex pending FIFO (includes any reserved successor before dispatch).
+        for instruction in pendingInstructions {
+            if let turn = instruction.deferredComposerTurn {
+                appendIfNew(turn.persistedRecoveryRepresentation(id: instruction.id))
+            }
+        }
+        // 5. Codex unattempted in-flight entry.
+        if let inFlight = codexFallbackDispatchInFlight,
+           !inFlight.writeAttempted,
+           let turn = inFlight.deferredComposerTurn
+        {
+            appendIfNew(turn.persistedRecoveryRepresentation(id: inFlight.id))
+        }
+        // 6. Codex fallback FIFO (includes .queued and .eligibleForSuccessor).
+        for entry in codexFallbackQueue where !entry.writeAttempted {
+            if let turn = entry.deferredComposerTurn {
+                appendIfNew(turn.persistedRecoveryRepresentation(id: entry.id))
+            }
+        }
+        return result
+    }
+
+    /// Session-local O(k) projection of user-queued composer messages for the active tab's strip.
+    func userQueuedComposerMessages(canPromoteUnreserved: Bool) -> [AgentQueuedComposerMessageProps] {
+        if selectedAgent == .codexExec {
+            return codexFallbackQueue.compactMap { entry -> AgentQueuedComposerMessageProps? in
+                guard let turn = entry.deferredComposerTurn else { return nil }
+                let isReserved = entry.state != .queued
+                return AgentQueuedComposerMessageProps(
+                    id: entry.id,
+                    displayText: turn.displayText,
+                    taggedFileCount: turn.taggedFileAttachments.count,
+                    workflowName: turn.workflow?.displayName,
+                    isReserved: isReserved,
+                    canPromoteNow: !isReserved && canPromoteUnreserved
+                )
+            }
+        }
+        return pendingInstructions.compactMap { instruction -> AgentQueuedComposerMessageProps? in
+            guard let turn = instruction.deferredComposerTurn else { return nil }
+            let isReserved = instruction.id == reservedPendingInstructionID
+            return AgentQueuedComposerMessageProps(
+                id: instruction.id,
+                displayText: turn.displayText,
+                taggedFileCount: turn.taggedFileAttachments.count,
+                workflowName: turn.workflow?.displayName,
+                isReserved: isReserved,
+                canPromoteNow: !isReserved && canPromoteUnreserved
+            )
         }
     }
 
@@ -1992,7 +2188,8 @@ final class AgentTabSession: ObservableObject {
         runState.isActive || activeRunOwnership != nil || mcpFollowUpRunPending || isComposerSubmissionInFlight
             || pendingSupersedingTurnCompletions > 0 || hasBindingBlockingInteraction
             || !codexFallbackQueue.isEmpty || codexFallbackDispatchInFlight != nil
-            || !pendingInstructions.isEmpty || !pendingClaudeSteeringInstructions.isEmpty
+            || !pendingInstructions.isEmpty || reservedPendingInstructionID != nil
+            || !continuationOwnedQueuedTurns.isEmpty || !pendingClaudeSteeringInstructions.isEmpty
             || !pendingACPSteeringInstructions.isEmpty || isSettlingACPBackgroundCompaction
     }
 

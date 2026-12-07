@@ -1471,6 +1471,7 @@ final class ClaudeAgentModeCoordinator {
         reinstallRunRoutingPolicy: (@MainActor () async -> Bool)? = nil,
         inputAttemptChanged: (@MainActor (Bool) -> Void)? = nil,
         providerLaunchInput: AgentProviderLaunchInput? = nil,
+        dispatchObservation: AgentRunDispatchObservation? = nil,
         routingLease: MCPBootstrapLease? = nil,
         inputResourcesAreCurrent callerResourcesAreCurrent: @escaping @MainActor () -> Bool = { true },
         validateInputResources: (@MainActor () async -> Bool)? = nil,
@@ -2162,13 +2163,14 @@ final class ClaudeAgentModeCoordinator {
                 let priorCompactedAt = session.contextCompactedAt
                 let installation = controllerListeners[session.tabID]?.installationWitness
                 var withdrawnVouchRevision: UInt64?
+                let resolvedDispatchObservation = dispatchObservation ?? providerLaunchInput?.dispatchObservation
                 let turnID: UUID
                 do {
                     defer { withdrawnVouchRevision = invalidateWakeUsageAfterSend(controller, previousVouch: previousVouch) }
-                    providerLaunchInput?.dispatchObservation?.beginAttempt()
+                    resolvedDispatchObservation?.beginAttempt()
                     turnID = try await controller.sendUserMessage(providerBoundText, configuration: configurationProof)
                 }
-                providerLaunchInput?.dispatchObservation?.confirmDispatch()
+                resolvedDispatchObservation?.confirmDispatch()
                 session.oracleBackgroundAwareness.accept(oracle)
                 recordOrdinaryDispatchAttempt()
                 if let parked {
@@ -2214,7 +2216,7 @@ final class ClaudeAgentModeCoordinator {
                 NativeAgentRuntimeControllerError.cancelledBeforeWrite
             {
                 inputAttemptChanged?(false)
-                providerLaunchInput?.dispatchObservation?.confirmNotAttempted()
+                (dispatchObservation ?? providerLaunchInput?.dispatchObservation)?.confirmNotAttempted()
                 // The controller guarantees zero writes for these typed refusals. Undo only this
                 // note's attempt marker, never a replacement's state or a transport failure.
                 if let attemptedParkedNoteID {

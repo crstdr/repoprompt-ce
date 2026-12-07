@@ -295,10 +295,42 @@ enum AgentSessionHydrationRuntime {
         {
             linkExecution.providerSwitchConfirmationHydrated(session, acceptedID: acceptedID)
         }
+        restoreAdoptedComposerQueueRecoveryIfNeeded(for: session, scope: scope)
         if attempt.ownsBinding, session.selectedAgent.usesClaudeTooling {
             _ = claude.currentClaudeEffortLevel(for: session)
         }
         return true
+    }
+
+    /// Restores restart-recovered queued composer messages into editable draft state after hydration.
+    /// Keeps `session.persistedQueuedComposerRecovery` intact until the user sends or clears the draft
+    /// so a second restart never drops unconsumed messages.
+    static func restoreAdoptedComposerQueueRecoveryIfNeeded(
+        for session: AgentTabSession,
+        scope: AgentSessionRuntimeStore.Scope
+    ) {
+        guard !session.pendingHydratedComposerQueueRecovery.isEmpty else { return }
+        let entries = session.pendingHydratedComposerQueueRecovery
+        session.pendingHydratedComposerQueueRecovery.removeAll()
+        let existingTagIDs = Set(session.pendingTaggedFileAttachments.map(\.id))
+        var seenNewTagIDs = existingTagIDs
+        let restoredTags = entries.flatMap(\.taggedFileAttachments).filter { seenNewTagIDs.insert($0.id).inserted }
+        if !restoredTags.isEmpty {
+            session.pendingTaggedFileAttachments.append(contentsOf: restoredTags)
+        }
+        let combinedDraft = entries
+            .map(\.rawDraftText)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+        if !combinedDraft.isEmpty {
+            scope.drafts.restore(
+                tabID: session.tabID,
+                text: combinedDraft,
+                message: AgentTabSession.restartedQueueRecoveryMessage,
+                strategy: .prependAlways
+            )
+        }
     }
 
     static func restoreLinkState(from persisted: AgentSession, to session: AgentTabSession) {
@@ -428,6 +460,9 @@ enum AgentSessionHydrationRuntime {
         )
         session.selfCompactState = persisted.selfCompactState ?? .init()
         session.selfCompactPersistenceWarning = persisted.selfCompactPersistenceWarning
+        if let persistedQueue = persisted.pendingComposerQueueRecovery, !persistedQueue.isEmpty {
+            _ = session.adoptPersistedComposerQueueRecovery(persistedQueue)
+        }
         session.contextWindowCapacity = persisted.contextWindowCapacity
         session.claudeWakeCompactionSpentConversation = persisted.claudeWakeCompactionSpentConversation
         session.claudeAutoCompactWindowTokens = nil
