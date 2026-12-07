@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAIContracts
 @_spi(TestSupport) @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import XCTest
@@ -116,11 +117,25 @@ final class AgentSessionLinkCanonicalTranscriptTests: XCTestCase {
     }
 
     func testW4LocalOmissionLeavesCanonicalReadLogHandoffExportAndPreviewUnchanged() async throws {
-        let f = try await AgentSelfNoopTests.Fixture.assembled()
-        _ = try await f.body()
-        f.appendDeclaration()
-        f.session.noteAcceptedStream(.init(type: "content", text: "Canonical quiet closing output"), owner: f.owner)
-        f.session.appendItem(.assistant("Canonical quiet closing output", sequenceIndex: f.session.nextSequenceIndex))
+        try await exerciseCanonicalQuietReaders(agent: .claudeCode, closingText: "Canonical quiet closing output")
+    }
+
+    func testAntigravityTokenOmissionLeavesCanonicalReadLogHandoffExportAndPreviewUnchanged() async throws {
+        try await exerciseCanonicalQuietReaders(agent: .antigravity, closingText: "[rp:noop]")
+    }
+
+    private func exerciseCanonicalQuietReaders(agent: AgentProviderKind, closingText: String) async throws {
+        let f = try await AgentSelfNoopTests.Fixture.assembled(agent: agent)
+        if agent == .antigravity {
+            var stop = AIStreamResult(type: "message_stop", text: nil)
+            stop.antigravityQuietEvidence = .idleStartEndTurn
+            f.session.noteAcceptedStream(stop, owner: f.owner)
+        } else {
+            _ = try await f.body()
+            f.appendDeclaration()
+        }
+        f.session.noteAcceptedStream(.init(type: "content", text: closingText), owner: f.owner)
+        f.session.appendItem(.assistant(closingText, sequenceIndex: f.session.nextSequenceIndex))
         XCTAssertEqual(f.seal()?.ordinaryThrough, 0)
         f.session.runState = .completed
         XCTAssertTrue(f.session.endRunAttempt(ifCurrent: f.owner, source: "W4.canonical-read"))
@@ -167,17 +182,17 @@ final class AgentSessionLinkCanonicalTranscriptTests: XCTestCase {
             vm.setTranscriptWindowExpanded(tabID: f.session.tabID, isExpanded: true)
             vm.syncTranscriptUIState()
             let local = vm.ui.transcript.snapshot
-            XCTAssertFalse((local.presentation.visibleRows + local.archivedBlocks.flatMap(\.rows)).contains { $0.text == "Canonical quiet closing output" || $0.toolName == "self_noop" }, "Local only, \(tier)")
+            XCTAssertFalse((local.presentation.visibleRows + local.archivedBlocks.flatMap(\.rows)).contains { $0.text == closingText || $0.toolName == "self_noop" }, "Local only, \(tier)")
             XCTAssertEqual(try readers(f.session.transcript), before, "Every canonical reader remains unchanged, \(tier)")
             let logAfter = try await service.execute(args: ["op": .string("get_log"), "session_id": .string(sessionID.uuidString)])
             XCTAssertEqual(logAfter, logBefore, "Actual MCP get_log output is unchanged")
-            XCTAssertTrue(logAfter.objectValue?["transcript_xml"]?.stringValue?.contains("Canonical quiet closing output") == true)
+            XCTAssertTrue(logAfter.objectValue?["transcript_xml"]?.stringValue?.contains(closingText) == true)
             let handoff = try await service.execute(args: ["op": .string("extract_handoff"), "session_id": .string(sessionID.uuidString), "max_transcript_items": .int(1000)])
             // The existing envelope creates a fresh delivery UUID; compare its complete
             // canonical transcript body, not that unrelated transport identity.
             XCTAssertTrue(handoff.objectValue?["handoff_xml"]?.stringValue?.contains(before[3]) == true)
-            XCTAssertTrue(before[2].contains("Canonical quiet closing output"))
-            XCTAssertTrue(before[3].contains("Canonical quiet closing output"))
+            XCTAssertTrue(before[2].contains(closingText))
+            XCTAssertTrue(before[3].contains(closingText))
         }
         await vm.test_retireAndCancelFixture()
     }

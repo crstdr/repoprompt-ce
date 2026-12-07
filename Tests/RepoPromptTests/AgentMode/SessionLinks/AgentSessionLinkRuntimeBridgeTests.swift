@@ -1846,7 +1846,9 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         XCTAssertEqual(revealCount, 1)
         try await MCPAskUserToolProvider.revealAgentQuestionIfNeeded(
             shouldRevealLocally: { false },
-            hasIncomingManager: { XCTFail("Existing local suppression must short-circuit"); return false },
+            hasIncomingManager: { XCTFail("Existing local suppression must short-circuit")
+                return false
+            },
             reveal: { XCTFail("Existing local suppression must not reveal") }
         )
     }
@@ -10701,7 +10703,7 @@ extension AgentSessionLinkRuntimeBridgeTests {
                 let claimStart = ContinuousClock.now
                 let claim = try XCTUnwrap(store.claim(
                     dispatchID: .autoWake(wakeID: UUID()), epoch: .init(endpoint: observer.domainEndpoint, allowsSupplement: true, providerContext: .claudeCode),
-                    inventory: inventory, passiveNotices: snapshot, routineQuietCheckIn: true, render: AgentSessionLinkPrompts.rendered
+                    inventory: inventory, passiveNotices: snapshot, routineQuietMode: .selfNoopTool, render: AgentSessionLinkPrompts.rendered
                 ))
                 claimMS.append(milliseconds(claimStart.duration(to: .now)))
                 XCTAssertLessThanOrEqual(claim.fragment.utf8.count, 24 * 1024)
@@ -10716,7 +10718,7 @@ extension AgentSessionLinkRuntimeBridgeTests {
                         // not merely the same-dispatch claim cache. Count REAL renderer calls.
                         let warmStore = AgentSessionLinkOutboundPromptClaimStore()
                         let start = ContinuousClock.now
-                        let warm = warmStore.claim(dispatchID: .autoWake(wakeID: UUID()), epoch: epoch, inventory: inventory, passiveNotices: snapshot, routineQuietCheckIn: true, render: { request in
+                        let warm = warmStore.claim(dispatchID: .autoWake(wakeID: UUID()), epoch: epoch, inventory: inventory, passiveNotices: snapshot, routineQuietMode: .selfNoopTool, render: { request in
                             renderCalls += 1
                             return AgentSessionLinkPrompts.rendered(request)
                         })
@@ -10937,7 +10939,7 @@ extension AgentSessionLinkRuntimeBridgeTests {
                     let inventory = try XCTUnwrap(fixture.host.publishedInventoriesByEndpoint[observer.domainEndpoint])
                     let claim = try XCTUnwrap(store.claim(
                         dispatchID: .autoWake(wakeID: UUID()), epoch: .init(endpoint: observer.domainEndpoint, allowsSupplement: true, providerContext: .claudeCode),
-                        inventory: inventory, passiveNotices: snapshot, routineQuietCheckIn: true, render: AgentSessionLinkPrompts.rendered
+                        inventory: inventory, passiveNotices: snapshot, routineQuietMode: .selfNoopTool, render: AgentSessionLinkPrompts.rendered
                     ))
                     store.accept(claim) // deterministic transport accepts the immutable actual batch
                     try fixture.bridge.applyPassiveMonitorNoticeReceipt(XCTUnwrap(claim.passive?.receipt), observerEndpoint: observer.domainEndpoint)

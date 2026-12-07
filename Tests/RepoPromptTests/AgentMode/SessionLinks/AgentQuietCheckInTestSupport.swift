@@ -3,6 +3,18 @@ import RepoPromptDomainRuntime
 import XCTest
 @_spi(TestSupport) @testable import RepoPromptApp
 
+extension AgentSessionLinkOutboundPromptClaim {
+    var routineQuietCheckIn: Bool {
+        routineQuietMode != nil
+    }
+}
+
+extension AgentRunQuietLedger {
+    mutating func recordPhysicalDispatch(owner: AgentRunOwnership, wakeID: UUID, routineQuietCheckIn: Bool, alreadyAcquired: Bool, sourceRevision: Int? = nil) {
+        recordPhysicalDispatch(owner: owner, wakeID: wakeID, routineQuietMode: routineQuietCheckIn ? quietMode(owner: owner) : nil, alreadyAcquired: alreadyAcquired, sourceRevision: sourceRevision)
+    }
+}
+
 /// Small source/lifecycle fixture shared by pure quiet tests and later native replay fixtures.
 @MainActor
 struct AgentQuietCheckInFixture {
