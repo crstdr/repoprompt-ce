@@ -15916,7 +15916,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
             @MainActor func rollback(message: String) {
                 if let promotedDispatchObservation {
-                    if promotedStopFence.permitsStart(of: session), session.runState.isActive {
+                    // Codex does not expose pendingInstructions in its composer queue.
+                    if session.selectedAgent != .codexExec,
+                       promotedStopFence.permitsStart(of: session), session.runState.isActive
+                    {
                         promotedDispatchObservation.settleUnattemptedPromotion(stopFence: promotedStopFence) { instruction in
                             session.pendingInstructions.insert(instruction, at: 0)
                             session.isDirty = true
@@ -17131,24 +17134,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     func interruptedACPProviderText(for session: TabSession, before steeringUserItem: AgentChatItem) -> String? {
-        guard let interruptedUserItem = session.items.last(where: {
-            $0.kind == .user && $0.sequenceIndex < steeringUserItem.sequenceIndex
-        }) else {
-            return nil
-        }
-        // New attributed rows retain the exact payload passed to the provider. Legacy attributed
-        // rows lack a provable envelope and must still be omitted rather than impersonated.
-        if let dispatched = interruptedUserItem.dispatchedProviderText {
-            return dispatched
-        }
-        guard !interruptedUserItem.hasNonLocalProvenance else { return nil }
-        let rendered = AgentSessionProviderInputRuntime.renderProviderMessage(
-            text: interruptedUserItem.text,
-            attachments: interruptedUserItem.attachments,
-            agent: session.selectedAgent
-        )
-        let trimmed = rendered.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
+        AgentSessionLinkExecutionRuntime.interruptedACPProviderText(for: session, before: steeringUserItem)
     }
 
     private func activeProviderSteeringRoute(

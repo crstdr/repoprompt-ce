@@ -199,6 +199,34 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         XCTAssertTrue(fixture.provider.promptedMessages.isEmpty)
     }
 
+    func testMixedPromotedAndOrdinaryACPStaleBatchDoesNotReplayPromotedInput() async throws {
+        let fixture = try await makeFixture()
+        let vm = fixture.viewModel
+        let session = fixture.session
+        let runID = try XCTUnwrap(session.runID)
+        let attemptID = try XCTUnwrap(session.activeRunAttemptID)
+        let stopFence = AgentRunStartStopFence(session: session)
+        session.isMCPInstructionDispatchInProgress = true
+        vm.storeDraftText(for: session.tabID, "Promoted A")
+        XCTAssertEqual(vm.enqueueComposerMessage(tabID: session.tabID), .queued)
+        let original = try XCTUnwrap(session.pendingInstructions.first)
+        XCTAssertEqual(vm.promoteQueuedComposerMessageToSteer(tabID: session.tabID, id: original.id), .submitted)
+        let rowID = try XCTUnwrap(session.pendingPreDispatchMaterializedUserItemIDs[original.id])
+        XCTAssertEqual(vm.submitUserTurn(text: "Ordinary B", tabID: session.tabID), .submitted)
+        XCTAssertEqual(session.pendingACPSteeringInstructions.count, 2)
+        vm.test_resumeStaleACPFlush(session: session, runID: runID, runAttemptID: attemptID, stopFence: stopFence)
+        XCTAssertEqual(session.pendingInstructions.count, 2)
+        let promoted = try XCTUnwrap(session.pendingInstructions.first)
+        XCTAssertEqual(promoted.id, original.id)
+        XCTAssertEqual(promoted.deferredComposerTurn, original.deferredComposerTurn)
+        XCTAssertTrue(promoted.providerText.contains("Promoted A"))
+        let ordinary = try XCTUnwrap(session.pendingInstructions.last)
+        XCTAssertTrue(ordinary.providerText.contains("Ordinary B"))
+        XCTAssertFalse(ordinary.providerText.contains("Promoted A"), "The original batch already retains A independently")
+        XCTAssertFalse(session.items.contains { $0.id == rowID })
+        XCTAssertTrue(fixture.provider.promptedMessages.isEmpty)
+    }
+
     private static let observer = DomainAgentSessionLinkEndpointIdentity(
         windowID: 2, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
         persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1

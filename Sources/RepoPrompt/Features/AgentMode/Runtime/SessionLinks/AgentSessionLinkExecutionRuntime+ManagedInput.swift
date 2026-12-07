@@ -155,6 +155,9 @@ extension AgentSessionLinkExecutionRuntime {
 
     static func interruptedACPProviderText(for session: TabSession, before row: AgentChatItem) -> String? {
         guard let prior = session.items.last(where: { $0.kind == .user && $0.sequenceIndex < row.sequenceIndex }) else { return nil }
+        // A pending promoted row never reached the provider; its own steering producer retains it.
+        guard !session.pendingPreDispatchMaterializedUserItemIDs.values.contains(prior.id) else { return nil }
+        // Legacy attributed rows lack a provable envelope and must be omitted rather than impersonated.
         if let dispatched = prior.dispatchedProviderText { return dispatched }
         guard !prior.hasNonLocalProvenance else { return nil }
         let text = AgentSessionProviderInputRuntime.renderProviderMessage(text: prior.text, attachments: prior.attachments, agent: session.selectedAgent)

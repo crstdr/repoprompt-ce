@@ -3548,6 +3548,47 @@ final class AgentComposerQueueTests: XCTestCase {
         }
     }
 
+    func testCodexPromotedWaitingInstructionRefusalRestoresVisibleComposer() async throws {
+        let controller = RecordingCodexQueueController()
+        let (root, vm, tabID, session) = try await makeWorkspaceFixture(codexController: controller)
+        defer { try? FileManager.default.removeItem(at: root) }
+        session.selectedAgent = .codexExec
+        session.runState = .running
+        session.installRunID(UUID())
+        session.beginRunAttempt(source: "codex-wait-refusal")
+        session.codexController = controller
+        session.codexConversationID = "thread-wait-refusal"
+        session.codexHookGateDispatchOwnerToken = UUID()
+        let workflow = AgentWorkflow.review.definition
+        vm.selectWorkflow(workflow, tabID: tabID)
+        vm.storeDraftText(for: tabID, "Queued waiting input")
+        XCTAssertEqual(vm.enqueueComposerMessage(tabID: tabID), .queued)
+        let id = try XCTUnwrap(session.codexFallbackQueue.first?.id)
+        let command = try XCTUnwrap(vm.linkExecutionRuntime.instructionCommand(for: session))
+        let wait = Task { @MainActor in
+            try await vm.linkExecutionRuntime.waitForInstruction(command: command, waitID: UUID(), prompt: nil, timeoutSeconds: nil)
+        }
+        defer { AgentSessionInteractionRuntime.cancelPendingInstruction(for: session) }
+        try await AsyncTestWait.waitUntil("Codex waiting instruction installed") { session.runState == .waitingForUser }
+        let ticket = session.codexDispatchSerialGate.issueTicket()
+        let acquired = await session.codexDispatchSerialGate.awaitTurn(ticket)
+        XCTAssertTrue(acquired)
+        vm.storeDraftText(for: tabID, "Newer draft")
+        XCTAssertEqual(vm.promoteQueuedComposerMessageToSteer(tabID: tabID, id: id), .submitted)
+        let rowID = try XCTUnwrap(session.pendingPreDispatchMaterializedUserItemIDs[id])
+        try vm.linkExecutionRuntime.replacePriorInstructionWait(command: command)
+        _ = await wait.result
+        session.runState = .running
+        session.codexDispatchSerialGate.finish(ticket)
+        try await AsyncTestWait.waitUntil("refused promotion settled") { session.continuationOwnedQueuedTurns.isEmpty }
+        XCTAssertTrue(session.pendingInstructions.isEmpty, "Codex cannot display or drain this queue")
+        XCTAssertTrue(session.codexFallbackQueue.isEmpty)
+        XCTAssertEqual(vm.draftRuntime.text(for: tabID), "Queued waiting input\nNewer draft")
+        XCTAssertEqual(session.selectedWorkflow, workflow)
+        XCTAssertFalse(session.items.contains { $0.id == rowID })
+        XCTAssertTrue(session.pendingPreDispatchMaterializedUserItemIDs.isEmpty)
+    }
+
     /// Blocker 5: Refused `wait_for_instruction` delivery AFTER durable retirement succeeds
     /// cancels `.retiringBeforeWrite` disposition so the requeued entry reappears on the next save.
     func testWaitForInstructionPostRetirementRefusalCancelsRetirementAndRestoresRecoveryPayload() async throws {

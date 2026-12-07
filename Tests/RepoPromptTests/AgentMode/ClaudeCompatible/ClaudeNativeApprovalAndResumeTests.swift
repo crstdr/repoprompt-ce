@@ -2488,6 +2488,46 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         if let context = session.mcpControlContext { await AgentRunSessionStore.cleanup(registration: context.registration) }
     }
 
+    func testPromotedWorkflowDuringClaudeAdoptionRestoresOnStopBeforeWrite() async throws {
+        let (h, session, controller, _) = try await spyFixture()
+        let vm = h.host
+        let workflow = AgentWorkflow.review.definition
+        session.runState = .running
+        vm.selectWorkflow(workflow, tabID: session.tabID)
+        vm.storeDraftText(for: session.tabID, "Review queued change")
+        XCTAssertEqual(vm.enqueueComposerMessage(tabID: session.tabID), .queued)
+        let id = try XCTUnwrap(session.pendingInstructions.first?.id)
+        session.runState = .completed
+        vm.storeDraftText(for: session.tabID, "Newer draft")
+        XCTAssertEqual(vm.promoteQueuedComposerMessageToSteer(tabID: session.tabID, id: id), .submitted)
+        let rowID = try XCTUnwrap(session.pendingPreDispatchMaterializedUserItemIDs[id])
+        XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty, "The idle submission must enter startup, not direct steering")
+        // Publish the adopted owner at the startup scheduling boundary, before the idle
+        // submission's producer resumes. The normal adoption gate refuses existing queued work.
+        let owner = session.beginRunAttempt(source: "claudeNative.providerInitiated")
+        session.claudeTerminalAnchor = (owner, .none)
+        session.runState = .running
+        session.isMCPInstructionDispatchInProgress = true
+        await until("startup hands off the promoted input") { !session.pendingClaudeSteeringInstructions.isEmpty }
+        XCTAssertEqual(session.pendingClaudeSteeringInstructions.first?.id, id)
+        XCTAssertEqual(session.pendingClaudeSteeringInstructions.first?.optimisticUserItemID, rowID)
+        XCTAssertEqual(session.unattemptedPersistedComposerQueueRecovery.map(\.id), [id])
+        XCTAssertEqual(session.pendingPreDispatchMaterializedUserItemIDs[id], rowID)
+        vm.runService.withdrawQueuedWorkForManagedStop(tabID: session.tabID, session: session)
+        await vm.runtimeSessionStore.continuation.drainPendingStarts(for: session)
+        XCTAssertEqual(session.selectedWorkflow, workflow)
+        XCTAssertEqual(vm.draftRuntime.text(for: session.tabID), "Review queued change\nNewer draft")
+        XCTAssertFalse(session.items.contains { $0.id == rowID })
+        XCTAssertTrue(session.continuationOwnedQueuedTurns.isEmpty)
+        XCTAssertTrue(session.pendingPreDispatchMaterializedUserItemIDs.isEmpty)
+        let sends = await controller.sentMessages
+        XCTAssertTrue(sends.isEmpty)
+        await vm.claudeCoordinator.shutdownClaudeSession(session)
+        if let context = session.mcpControlContext {
+            await AgentRunSessionStore.cleanup(registration: context.registration)
+        }
+    }
+
     func testFileBearingStartupRejectsStaleClaudeEventsWithoutAddingTranscriptError() async throws {
         let (h, session, controller, listener) = try await spyFixture()
         let binding = try XCTUnwrap(session.persistentSessionBindingIdentity)

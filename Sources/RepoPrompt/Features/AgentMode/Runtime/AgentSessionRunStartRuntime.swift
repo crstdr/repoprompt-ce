@@ -218,21 +218,27 @@ final class AgentSessionRunStartRuntime {
                 let userItem = existingItem ?? AgentChatItem.user(initialMessage, sequenceIndex: session.nextSequenceIndex)
                 if existingItem == nil { session.appendItem(userItem) }
                 if let owner = session.activeRunOwnership { session.claudeTerminalAnchor = (owner, .exact(userItem.id)) }
+                let observation = startOutcome?.dispatchObservation
+                let promotion = observation?.ownsPromotedTurn == true ? observation : nil
                 guard queueClaudeSteering(
-                    session: session, service: execution,
+                    id: promotion?.promotedQueueID ?? UUID(), session: session, service: execution,
                     wrappedText: initialMessage, attachments: attachments,
                     taggedFiles: existingItem?.taggedFileAttachments ?? taggedFileAttachments,
                     draftText: directStartOptions.restorationDraftText ?? initialMessage, userItem: userItem,
                     localComposerCandidate: directStartOptions.localComposerCandidate,
                     skipsSlashExpansion: directStartOptions.skipsSlashExpansion,
-                    providerTaggedFiles: taggedFileAttachments
+                    providerTaggedFiles: taggedFileAttachments,
+                    dispatchObservation: promotion
                 ) else {
                     return refuseClaudeStart()
                 }
                 candidateTransferred = true
                 dispatchObservationTransferred = true
-                startOutcome?.dispatchObservation?.beginAttempt()
-                startOutcome?.dispatchObservation?.confirmDispatch()
+                // A promoted input still belongs to recovery until the steering producer writes it.
+                if promotion == nil {
+                    observation?.beginAttempt()
+                    observation?.confirmDispatch()
+                }
                 startOutcome?.recordAccepted()
                 owner.presentation.bindingChanged(session)
                 owner.persistence.scheduleSave(for: session)
