@@ -28,17 +28,21 @@ final class AgentSessionQueuedComposerRuntime {
         let localComposerCandidate: UUID?
         let anchorRollback: AgentTurnUserAnchorRollbackState
         let abortedBeforeNotifications: Bool
+        /// Rows already following a reclaimed sequence slot cannot constitute post-dispatch activity.
+        let preexistingSuffixIDs: Set<UUID>
 
         init(
             userItem: AgentChatItem,
             localComposerCandidate: UUID?,
             anchorRollback: AgentTurnUserAnchorRollbackState,
-            abortedBeforeNotifications: Bool = false
+            abortedBeforeNotifications: Bool = false,
+            preexistingSuffixIDs: Set<UUID> = []
         ) {
             self.userItem = userItem
             self.localComposerCandidate = localComposerCandidate
             self.anchorRollback = anchorRollback
             self.abortedBeforeNotifications = abortedBeforeNotifications
+            self.preexistingSuffixIDs = preexistingSuffixIDs
         }
     }
 
@@ -242,7 +246,8 @@ final class AgentSessionQueuedComposerRuntime {
         }
         let accepted = acceptTurn(
             session: session,
-            mode: .deferredQueueMaterialization(turn: turn, preDispatchQueueID: instruction.id)
+            mode: .deferredQueueMaterialization(turn: turn, preDispatchQueueID: instruction.id),
+            originalUserSequenceIndex: instruction.deferredProviderInput?.originalUserSequenceIndex
         )
         let dispatchObservation = AgentRunDispatchObservation(
             beforePhysicalWrite: { [weak self, weak session] in
@@ -365,11 +370,9 @@ final class AgentSessionQueuedComposerRuntime {
               let owned = session.continuationOwnedQueuedTurns.first(where: { $0.id == id }) else { return false }
         let binding = session.persistentSessionBindingIdentity
         if let accepted = owned.promotedAcceptance {
-            if let index = session.items.firstIndex(where: { $0.id == accepted.userItem.id && $0.kind == .user }) {
-                _ = session.removeItem(at: index)
+            if AgentSessionTranscriptRefreshRuntime.discardUndispatchedRequest(accepted.userItem.id, from: session) {
                 owner.turnTiming.rollbackAgentTurnUserAnchor(accepted.anchorRollback, session: session)
             }
-            AgentSessionTranscriptRefreshRuntime.discardUndispatchedRequest(accepted.userItem.id, from: session)
             session.automationTurnAudit.removeAll { $0.turnID == accepted.userItem.id }
             session.settleLocalComposerOrigin(accepted.localComposerCandidate, disposition: .rolledBack)
         }
@@ -399,7 +402,8 @@ final class AgentSessionQueuedComposerRuntime {
     /// deferred queue materialization (canonical, compatibility, Codex), and instruction-wait delivery.
     func acceptTurn(
         session: AgentTabSession,
-        mode: AcceptanceMode
+        mode: AcceptanceMode,
+        originalUserSequenceIndex: Int? = nil
     ) -> AcceptedTurn {
         guard let owner = scope else {
             let fallbackItem: AgentChatItem = switch mode {
@@ -466,7 +470,7 @@ final class AgentSessionQueuedComposerRuntime {
             onAfterAppendShouldAbort = abortCheck
 
         case let .deferredQueueMaterialization(turn, queueID, routerSettings):
-            userItem = makeDeferredUserItem(from: turn, session: session)
+            userItem = makeDeferredUserItem(from: turn, session: session, originalUserSequenceIndex: originalUserSequenceIndex)
             hasSubstantiveUserText = !(turn.repromptedText ?? turn.rawDraftText)
                 .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             isLocalComposerInput = true
@@ -488,7 +492,7 @@ final class AgentSessionQueuedComposerRuntime {
             onAfterAppendShouldAbort = nil
 
         case let .instructionWaitDelivery(turn, routerSettings):
-            userItem = makeDeferredUserItem(from: turn, session: session)
+            userItem = makeDeferredUserItem(from: turn, session: session, originalUserSequenceIndex: originalUserSequenceIndex)
             hasSubstantiveUserText = !(turn.repromptedText ?? turn.rawDraftText)
                 .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             isLocalComposerInput = true
@@ -527,7 +531,10 @@ final class AgentSessionQueuedComposerRuntime {
                 userItem: userItem, localComposerCandidate: nil, anchorRollback: anchorRollback
             )
         }
-        session.appendItem(userItem)
+        let preexistingSuffixIDs: Set<UUID> = if originalUserSequenceIndex != nil {
+            Set(session.items.reversed().prefix(while: { $0.sequenceIndex > userItem.sequenceIndex }).map(\.id))
+        } else { [] }
+        session.appendItem(userItem, reclaimingUserSequence: originalUserSequenceIndex != nil)
         if let promotedQueueID,
            !session.continuationOwnedQueuedTurns.contains(where: { $0.id == promotedQueueID })
            || !session.items.contains(where: { $0.id == userItem.id })
@@ -545,10 +552,12 @@ final class AgentSessionQueuedComposerRuntime {
                 && session.sourceItemsRevision == $0.expectedSourceRevision
                 && session.items.last == $0.item
         } ?? true
-        let localComposerCandidate = composerOrigin == .localComposer && isLocalComposerInput
-            && !isManagedTurn && !hasCodexAttemptID && hasSubstantiveUserText && publicationStillOwnsRow
-            ? session.registerLocalComposerCandidate(itemID: userItem.id, at: session.items.count - 1)
-            : nil
+        let localComposerCandidate: UUID? = if composerOrigin == .localComposer && isLocalComposerInput
+            && !isManagedTurn && !hasCodexAttemptID && hasSubstantiveUserText && publicationStillOwnsRow,
+            let position = originalUserSequenceIndex == nil ? session.items.indices.last : session.items.firstIndex(where: { $0.id == userItem.id })
+        {
+            session.registerLocalComposerCandidate(itemID: userItem.id, at: position)
+        } else { nil }
 
         if let promotedQueueID, let index = session.continuationOwnedQueuedTurns.firstIndex(where: { $0.id == promotedQueueID }) {
             session.continuationOwnedQueuedTurns[index].promotedAcceptance = .init(
@@ -619,13 +628,14 @@ final class AgentSessionQueuedComposerRuntime {
         return AcceptedTurn(
             userItem: userItem,
             localComposerCandidate: localComposerCandidate,
-            anchorRollback: anchorRollback
+            anchorRollback: anchorRollback,
+            preexistingSuffixIDs: preexistingSuffixIDs
         )
     }
 
     /// Fenced rollback of an exact materialized deferred `.user` row when dispatch is definitively
-    /// known not to have reached the provider. Refuses rollback if the binding changed or non-error
-    /// transcript activity already followed the row.
+    /// known not to have reached the provider. Refuses rollback if the binding changed or new
+    /// non-error transcript activity followed the materialization.
     @discardableResult
     func rollbackExactMaterializedTurn(
         session: AgentTabSession,
@@ -638,12 +648,11 @@ final class AgentSessionQueuedComposerRuntime {
         else { return false }
         guard let index = session.items.firstIndex(where: { $0.id == accepted.userItem.id }),
               session.items[index].kind == .user,
-              session.items[(index + 1)...].allSatisfy({ $0.kind == .error })
+              session.items[(index + 1)...].allSatisfy({ $0.kind == .error || accepted.preexistingSuffixIDs.contains($0.id) })
         else {
             session.settleLocalComposerOrigin(accepted.localComposerCandidate, disposition: .retained)
             return false
         }
-        _ = session.removeItem(at: index)
         AgentSessionTranscriptRefreshRuntime.discardUndispatchedRequest(accepted.userItem.id, from: session)
         owner.turnTiming.rollbackAgentTurnUserAnchor(accepted.anchorRollback, session: session)
         session.automationTurnAudit.removeAll { $0.turnID == accepted.userItem.id }
@@ -686,35 +695,15 @@ final class AgentSessionQueuedComposerRuntime {
             prepend: true
         )
 
-        var restoredWorkflowPillIndex: Int?
-        if session.selectedWorkflow == nil,
-           let pillIndex = entries.lastIndex(where: {
-               $0.workflow != nil
-                   && (
-                       $0.workflowMutationGeneration == nil
-                           || session.userWorkflowSelectionMutationGeneration == $0.workflowMutationGeneration
-                   )
-           }),
-           let workflow = entries[pillIndex].workflow
-        {
-            session.selectedWorkflow = workflow
-            restoredWorkflowPillIndex = pillIndex
-        }
-
-        var orderedDrafts: [String] = []
-        for (index, entry) in entries.enumerated() {
-            let trimmed = entry.rawDraftText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                orderedDrafts.append(trimmed)
-            } else if index != restoredWorkflowPillIndex, let workflow = entry.workflow {
-                orderedDrafts.append(Self.workflowOnlyFallbackDraftLine(for: workflow))
-            }
-        }
-        if !orderedDrafts.isEmpty {
-            let combined = orderedDrafts.joined(separator: "\n")
+        let recovery = Self.projectRecoveredDraft(
+            entries, selectedWorkflow: session.selectedWorkflow,
+            workflowMutationGeneration: session.userWorkflowSelectionMutationGeneration
+        )
+        if let restoredWorkflow = recovery.workflow { session.selectedWorkflow = restoredWorkflow }
+        if !recovery.text.isEmpty {
             owner.drafts.restore(
                 tabID: session.tabID,
-                text: combined,
+                text: recovery.text,
                 message: message,
                 strategy: .prependAlways
             )
@@ -726,16 +715,37 @@ final class AgentSessionQueuedComposerRuntime {
         owner.persistence.scheduleSave(for: session)
     }
 
+    /// A single composer pill can represent only one recovered entry's workflow. Preserve every
+    /// other workflow as editable text beside its own draft, in FIFO order.
+    static func projectRecoveredDraft(
+        _ entries: [RestorableEntry], selectedWorkflow: AgentWorkflowDefinition?, workflowMutationGeneration: UInt64
+    ) -> (text: String, workflow: AgentWorkflowDefinition?) {
+        let pillIndex = selectedWorkflow == nil ? entries.lastIndex(where: {
+            $0.workflow != nil && ($0.workflowMutationGeneration == nil || $0.workflowMutationGeneration == workflowMutationGeneration)
+        }) : nil
+        var orderedDrafts: [String] = []
+        for (index, entry) in entries.enumerated() {
+            if index != pillIndex, let workflow = entry.workflow {
+                orderedDrafts.append(workflowOnlyFallbackDraftLine(for: workflow))
+            }
+            let trimmed = entry.rawDraftText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { orderedDrafts.append(trimmed) }
+        }
+        return (orderedDrafts.joined(separator: "\n"), pillIndex.flatMap { entries[$0].workflow })
+    }
+
     static func workflowOnlyFallbackDraftLine(for workflow: AgentWorkflowDefinition) -> String {
         "Run workflow: \(workflow.displayName)"
     }
 
-    private func makeDeferredUserItem(from turn: AgentQueuedComposerTurn, session: AgentTabSession) -> AgentChatItem {
+    private func makeDeferredUserItem(
+        from turn: AgentQueuedComposerTurn, session: AgentTabSession, originalUserSequenceIndex: Int? = nil
+    ) -> AgentChatItem {
         AgentChatItem.user(
             turn.displayText,
             attachments: [],
             taggedFileAttachments: turn.taggedFileAttachments,
-            sequenceIndex: session.nextSequenceIndex,
+            sequenceIndex: session.sequenceIndexForDeferredUserItem(original: originalUserSequenceIndex),
             workflow: turn.bubbleWorkflow,
             dispatchedProviderText: turn.repromptedText != nil ? turn.composedBaseText : nil
         )

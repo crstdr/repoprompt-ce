@@ -4299,11 +4299,28 @@ final class AgentTabSession: ObservableObject {
         return true
     }
 
+    /// A converted ACP promotion can fill its old sequence gap without rekeying later rows.
+    private func vacantPriorUserPosition(for sequenceIndex: Int) -> Int? {
+        guard sequenceIndex < nextSequenceIndex else { return nil }
+        let index = quietSourceSuffix(in: items, startKey: sequenceIndex).startIndex
+        guard index < items.endIndex, items[index].sequenceIndex > sequenceIndex else { return nil }
+        return index
+    }
+
+    func sequenceIndexForDeferredUserItem(original: Int?) -> Int {
+        guard let original, vacantPriorUserPosition(for: original) != nil else { return nextSequenceIndex }
+        return original
+    }
+
     func appendItem(_ item: AgentChatItem) {
         appendItem(item, certifiedWakeID: nil)
     }
 
-    private func appendItem(_ item: AgentChatItem, certifiedWakeID: UUID?) {
+    func appendItem(_ item: AgentChatItem, reclaimingUserSequence: Bool) {
+        appendItem(item, certifiedWakeID: nil, reclaimingUserSequence: reclaimingUserSequence)
+    }
+
+    private func appendItem(_ item: AgentChatItem, certifiedWakeID: UUID?, reclaimingUserSequence: Bool = false) {
         if item.kind == .user, let owner = activeRunOwnership, claudeTerminalAnchor?.0 == owner {
             claudeTerminalAnchor = (owner, .exact(item.id))
         }
@@ -4313,6 +4330,22 @@ final class AgentTabSession: ObservableObject {
         var newItem = item
         // Ordinary insertion cannot mint or resurrect proof from a captured row copy.
         newItem.quietCheckInWakeID = certifiedWakeID
+        if reclaimingUserSequence, newItem.kind == .user,
+           let index = vacantPriorUserPosition(for: newItem.sequenceIndex)
+        {
+            var ordered = items
+            ordered.insert(newItem, at: index)
+            AgentSessionTranscriptRefreshRuntime.seedReclaimedRequest(newItem, in: self)
+            commitSourceItems(
+                ordered, dispatch: .notify(.structural), payloadUpdate: .preserveUnchangedRows,
+                localInputIdentity: .positionsOnly, diagnosticContext: "deferredACPUserItem"
+            )
+            hasSentFirstMessage = true
+            lastUserMessageAt = newItem.timestamp
+            lastActivityAt = Date()
+            isDirty = true
+            return
+        }
         newItem.sequenceIndex = nextSequenceIndex
         nextSequenceIndex += 1
         let candidateItems = items + [newItem]

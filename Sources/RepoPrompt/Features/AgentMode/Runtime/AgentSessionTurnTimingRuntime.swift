@@ -65,7 +65,13 @@ final class AgentSessionTurnTimingRuntime {
                 rollback.completedFooters.append(completedFooter)
             }
         }
-        session.pendingTurnRuntimeAnchors.append(anchor)
+        if let last = session.pendingTurnRuntimeAnchors.last, last.userSequenceIndex > anchor.userSequenceIndex,
+           let index = session.pendingTurnRuntimeAnchors.firstIndex(where: { $0.userSequenceIndex > anchor.userSequenceIndex })
+        {
+            session.pendingTurnRuntimeAnchors.insert(anchor, at: index)
+        } else {
+            session.pendingTurnRuntimeAnchors.append(anchor)
+        }
         return rollback
     }
 

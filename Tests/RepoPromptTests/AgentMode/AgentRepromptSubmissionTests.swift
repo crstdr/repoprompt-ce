@@ -3572,6 +3572,7 @@ final class AgentComposerQueueTests: XCTestCase {
         try await AsyncTestWait.waitUntil("Codex waiting instruction installed") { session.runState == .waitingForUser }
         let ticket = session.codexDispatchSerialGate.issueTicket()
         let acquired = await session.codexDispatchSerialGate.awaitTurn(ticket)
+        defer { session.codexDispatchSerialGate.finish(ticket) }
         XCTAssertTrue(acquired)
         vm.storeDraftText(for: tabID, "Newer draft")
         XCTAssertEqual(vm.promoteQueuedComposerMessageToSteer(tabID: tabID, id: id), .submitted)
@@ -3721,6 +3722,34 @@ final class AgentComposerQueueTests: XCTestCase {
         XCTAssertTrue(session.persistedComposerQueueRecoveryIDsOnDisk.isEmpty)
         XCTAssertTrue(session.continuationOwnedQueuedTurns.isEmpty)
         XCTAssertEqual(session.queuedComposerDisposition(for: attemptedPriorID), .queued, "In-place session rebind must clear prior session dispositions")
+    }
+
+    func testConflictingTextBearingWorkflowRecoveryPreservesIntentLiveAndAfterRestart() async throws {
+        let (root, vm, tabID, session) = try await makeWorkspaceFixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let review = AgentWorkflow.review.definition
+        let deepPlan = AgentWorkflow.deepPlan.definition
+        session.selectedAgent = .claudeCode
+        session.runState = .running
+        vm.selectWorkflow(review, tabID: tabID)
+        vm.storeDraftText(for: tabID, "Review queued change")
+        XCTAssertEqual(vm.enqueueComposerMessage(tabID: tabID), .queued)
+        vm.selectWorkflow(deepPlan, tabID: tabID)
+        vm.storeDraftText(for: tabID, "Newer draft")
+        vm.runService.withdrawQueuedWorkForManagedStop(tabID: tabID, session: session)
+        let expected = "Run workflow: \(review.displayName)\nReview queued change\nNewer draft"
+        XCTAssertEqual(session.selectedWorkflow, deepPlan)
+        XCTAssertEqual(vm.draftRuntime.text(for: tabID), expected)
+
+        let hydrated = vm.session(for: UUID())
+        hydrated.selectedWorkflow = deepPlan
+        vm.draftRuntime.write(tabID: hydrated.tabID, text: "Newer draft")
+        hydrated.adoptPersistedComposerQueueRecovery([
+            .init(id: UUID(), rawDraftText: "Review queued change", workflowID: review.id)
+        ])
+        AgentSessionHydrationRuntime.restoreAdoptedComposerQueueRecoveryIfNeeded(for: hydrated, scope: vm.runtimeSessionStore)
+        XCTAssertEqual(hydrated.selectedWorkflow, deepPlan)
+        XCTAssertEqual(vm.draftRuntime.text(for: hydrated.tabID), expected)
     }
 
     /// Blocker 8 + Unresolved 3 + P3: Queueing two workflow-only requests and pressing Stop preserves

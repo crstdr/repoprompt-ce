@@ -317,29 +317,16 @@ enum AgentSessionHydrationRuntime {
             into: session,
             prepend: true
         )
-        var restoredWorkflow: AgentWorkflowDefinition?
-        var restoredWorkflowPillIndex: Int?
-        let resolvedWorkflows: [AgentWorkflowDefinition?] = entries.map { entry in
-            entry.workflowID.flatMap { scope.queuedComposer.resolveWorkflow(id: $0) }
-        }
-        if session.selectedWorkflow == nil,
-           let pillIndex = resolvedWorkflows.indices.last(where: { resolvedWorkflows[$0] != nil }),
-           let resolved = resolvedWorkflows[pillIndex]
-        {
-            session.selectedWorkflow = resolved
-            restoredWorkflow = resolved
-            restoredWorkflowPillIndex = pillIndex
-        }
-        var orderedDrafts: [String] = []
-        for (index, entry) in entries.enumerated() {
-            let trimmed = entry.rawDraftText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                orderedDrafts.append(trimmed)
-            } else if index != restoredWorkflowPillIndex, let resolved = resolvedWorkflows[index] {
-                orderedDrafts.append(AgentSessionQueuedComposerRuntime.workflowOnlyFallbackDraftLine(for: resolved))
-            }
-        }
-        let combinedDraft = orderedDrafts.joined(separator: "\n")
+        let recovery = AgentSessionQueuedComposerRuntime.projectRecoveredDraft(
+            entries.map { entry in
+                .init(rawDraftText: entry.rawDraftText, workflow: entry.workflowID.flatMap { scope.queuedComposer.resolveWorkflow(id: $0) })
+            },
+            selectedWorkflow: session.selectedWorkflow,
+            workflowMutationGeneration: session.userWorkflowSelectionMutationGeneration
+        )
+        let restoredWorkflow = recovery.workflow
+        if let restoredWorkflow { session.selectedWorkflow = restoredWorkflow }
+        let combinedDraft = recovery.text
         if !combinedDraft.isEmpty {
             scope.drafts.restore(
                 tabID: session.tabID,

@@ -18584,7 +18584,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 session.markQueuedComposerWriteAttempted(id: queuedInstruction.id)
                 let accepted = runtimeSessionStore.queuedComposer.acceptTurn(
                     session: session,
-                    mode: .instructionWaitDelivery(turn: deferredTurn)
+                    mode: .instructionWaitDelivery(turn: deferredTurn),
+                    originalUserSequenceIndex: queuedInstruction.deferredProviderInput?.originalUserSequenceIndex
                 )
                 session.settleLocalComposerOrigin(accepted.localComposerCandidate, disposition: .retained)
             }

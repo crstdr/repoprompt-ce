@@ -88,6 +88,8 @@ struct AgentRunPendingInstruction: Equatable, Identifiable, ExpressibleByStringL
     struct PreparedProviderInput: Equatable {
         let text: String
         let skipsSlashExpansion: Bool
+        /// The vacated optimistic user row's sequence key, retained only in memory.
+        let originalUserSequenceIndex: Int?
     }
 
     let deferredProviderInput: PreparedProviderInput?

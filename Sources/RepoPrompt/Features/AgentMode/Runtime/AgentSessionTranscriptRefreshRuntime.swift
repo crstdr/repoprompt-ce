@@ -21,12 +21,31 @@ enum AgentSessionTranscriptRefreshRuntime {
         let shouldRefreshPresentation: Bool
     }
 
-    /// A proven-unsent request is not a historical turn. The normal rebuild preserves
-    /// unmatched existing turn envelopes for windowed source items, so discard this exact
-    /// full-detail seed before rebuilding from the remaining live rows.
-    static func discardUndispatchedRequest(_ userItemID: UUID, from session: AgentTabSession) {
+    /// A proven-unsent request is not a historical turn. Remove its full-detail seed before
+    /// source removal notifies presentation; otherwise the rebuild can consume a later turn
+    /// as the missing request's replacement and retain that later turn a second time.
+    @discardableResult
+    static func discardUndispatchedRequest(_ userItemID: UUID, from session: AgentTabSession) -> Bool {
         session.transcript.turns.removeAll { $0.retentionTier == .full && $0.request?.id == userItemID }
+        let removed = session.items.firstIndex(where: { $0.id == userItemID && $0.kind == .user }).flatMap {
+            session.removeItem(at: $0)
+        }
         refreshDerivedTranscriptState(for: session, reason: .saveSession)
+        return removed != nil
+    }
+
+    /// The rebuild matches existing working turn envelopes by identity before appending new ones.
+    /// Seed a reclaimed request at its source position so that matching cannot reverse its visible order.
+    static func seedReclaimedRequest(_ item: AgentChatItem, in session: AgentTabSession) {
+        let index = session.transcript.turns.firstIndex { turn in
+            guard turn.retentionTier == .full else { return false }
+            let sequence = turn.request?.sequenceIndex ?? turn.responseSpans.lazy.compactMap { $0.activities.first?.sequenceIndex }.first
+            return sequence.map { $0 > item.sequenceIndex } ?? false
+        } ?? session.transcript.turns.endIndex
+        session.transcript.turns.insert(
+            AgentTranscriptTurn(id: item.id, request: .init(from: item), startedAt: item.timestamp),
+            at: index
+        )
     }
 
     static func prepareSave(

@@ -1201,11 +1201,17 @@ final class AgentModeRunService {
             .map(\.draftText)
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         if let observation = current.first?.dispatchObservation, observation.ownsPromotedTurn {
+            let originalUserSequenceIndex = current.first?.optimisticUserItemID.flatMap { id in
+                session.items.first(where: { $0.id == id })?.sequenceIndex
+            }
             var successor: AgentRunPendingInstruction?
             guard observation.settleUnattemptedPromotion(stopFence: stopFence, destination: { deferred in
                 let followUp = AgentRunPendingInstruction(
                     id: deferred.id, payload: deferred.payload, stopFence: stopFence,
-                    deferredProviderInput: .init(text: providerText, skipsSlashExpansion: current.contains(where: \.skipsSlashExpansion))
+                    deferredProviderInput: .init(
+                        text: providerText, skipsSlashExpansion: current.contains(where: \.skipsSlashExpansion),
+                        originalUserSequenceIndex: originalUserSequenceIndex
+                    )
                 )
                 session.pendingInstructions.insert(followUp, at: 0)
                 successor = followUp

@@ -199,7 +199,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         XCTAssertTrue(fixture.provider.promptedMessages.isEmpty)
     }
 
-    func testMixedPromotedAndOrdinaryACPStaleBatchDoesNotReplayPromotedInput() async throws {
+    private func makeMixedPromotedACPFollowUps() async throws -> (Fixture, AgentRunPendingInstruction, AgentRunPendingInstruction) {
         let fixture = try await makeFixture()
         let vm = fixture.viewModel
         let session = fixture.session
@@ -224,6 +224,67 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         XCTAssertTrue(ordinary.providerText.contains("Ordinary B"))
         XCTAssertFalse(ordinary.providerText.contains("Promoted A"), "The original batch already retains A independently")
         XCTAssertFalse(session.items.contains { $0.id == rowID })
+        XCTAssertEqual(session.fullTranscriptProjection.workingBlocks.flatMap(\.rows).filter { $0.kind == .user }.map(\.text), ["Ordinary B"])
+        XCTAssertTrue(fixture.provider.promptedMessages.isEmpty)
+        return (fixture, promoted, ordinary)
+    }
+
+    func testMixedPromotedAndOrdinaryACPStaleBatchDoesNotReplayPromotedInput() async throws {
+        let (fixture, promoted, ordinary) = try await makeMixedPromotedACPFollowUps()
+        let vm = fixture.viewModel
+        let session = fixture.session
+        var checkedPreDispatch = false
+        vm.runService.testAtACPStartupBoundary = { boundary in
+            guard case .taskEntry = boundary,
+                  let rematerializedID = session.pendingPreDispatchMaterializedUserItemIDs[promoted.id] else { return }
+            checkedPreDispatch = true
+            let snapshot = AgentSessionTranscriptRefreshRuntime.prepareSave(
+                for: session, isActiveOwnedForSave: true, perfRecorder: session.perfRecorder, diagnosticPresentationID: "mixed-ACP-fallback"
+            )
+            XCTAssertFalse(AgentTranscriptIO.workingSourceItems(from: snapshot.snapshot.transcript).contains { $0.id == rematerializedID })
+        }
+        defer { vm.runService.testAtACPStartupBoundary = nil }
+        session.isMCPInstructionDispatchInProgress = false
+        await vm.runService.test_publishNaturalCompletion(session, supportsFollowUp: true)
+        try await AsyncTestWait.waitUntil("both ACP follow-ups completed", timeout: 10) {
+            fixture.provider.promptedMessages.count == 2 && !session.runState.isActive && session.pendingInstructions.isEmpty
+        }
+        XCTAssertTrue(checkedPreDispatch)
+        XCTAssertEqual(fixture.provider.promptedMessages.map(\.userMessage), [promoted.providerText, ordinary.providerText])
+        XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.text), ["Promoted A", "Ordinary B"])
+        XCTAssertEqual(session.fullTranscriptProjection.workingBlocks.flatMap(\.rows).filter { $0.kind == .user }.map(\.text), ["Promoted A", "Ordinary B"])
+    }
+
+    func testMixedACPFallbackRefusalRemovesOnlyReinsertedPromotedRow() async throws {
+        let (fixture, promoted, _) = try await makeMixedPromotedACPFollowUps()
+        let vm = fixture.viewModel
+        let session = fixture.session
+        let ordinaryRow = try XCTUnwrap(session.items.first { $0.kind == .user })
+        var rematerializedID: UUID?
+        vm.runService.testAtACPStartupBoundary = { boundary in
+            guard case .providerInputProved = boundary,
+                  let id = session.pendingPreDispatchMaterializedUserItemIDs[promoted.id] else { return }
+            rematerializedID = id
+            session.stopState.invalidateScheduledStarts()
+        }
+        defer { vm.runService.testAtACPStartupBoundary = nil }
+        session.isMCPInstructionDispatchInProgress = false
+        await vm.runService.test_publishNaturalCompletion(session, supportsFollowUp: true)
+        await vm.runtimeSessionStore.continuation.drainPendingStarts(for: session)
+        try await AsyncTestWait.waitUntil("promoted ACP follow-up refused", timeout: 10) {
+            rematerializedID != nil && session.continuationOwnedQueuedTurns.isEmpty && !session.runState.isActive
+        }
+        let rejectedID = try XCTUnwrap(rematerializedID)
+        XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.id), [ordinaryRow.id])
+        XCTAssertEqual(session.fullTranscriptProjection.workingBlocks.flatMap(\.rows).filter { $0.kind == .user }.map(\.id), [ordinaryRow.id])
+        let saved = AgentSessionTranscriptRefreshRuntime.prepareSave(
+            for: session, isActiveOwnedForSave: true, perfRecorder: session.perfRecorder, diagnosticPresentationID: "mixed-ACP-refusal"
+        )
+        XCTAssertFalse(AgentTranscriptIO.workingSourceItems(from: saved.snapshot.transcript).contains { $0.id == rejectedID })
+        XCTAssertEqual(vm.draftRuntime.text(for: session.tabID), "Promoted A")
+        XCTAssertFalse(session.pendingTurnRuntimeAnchors.contains { $0.userItemID == rejectedID })
+        XCTAssertFalse(session.automationTurnAudit.contains { $0.turnID == rejectedID })
+        XCTAssertTrue(session.pendingPreDispatchMaterializedUserItemIDs.isEmpty)
         XCTAssertTrue(fixture.provider.promptedMessages.isEmpty)
     }
 
