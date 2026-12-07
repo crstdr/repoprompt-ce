@@ -10,8 +10,10 @@ enum AgentSessionLinkProviderInputRelease {
         let wakeID: UUID
         let owner: AgentRunOwnership
         let producer: AgentSessionLinkPromptDispatchID
-        let route: AgentSessionLinkRunCatalogRouteToken
-        let revision: UInt64
+        let provider: AgentSessionLinkPromptProviderContext
+        let endpoint: DomainAgentSessionLinkEndpointIdentity
+        let route: AgentSessionLinkRunCatalogRouteToken?
+        let revision: UInt64?
     }
 
     struct Proof {
@@ -20,8 +22,13 @@ enum AgentSessionLinkProviderInputRelease {
         fileprivate let authorized: Bool
         fileprivate let managedAuthorizations: [DomainAgentSessionManagedObservationRequirement: DomainAgentSessionLinkCommitAuthorization]?
 
+        var routineQuietMode: AgentQuietCheckInMode? {
+            periodicQuiet?.provider.quietMode ?? claim?.routineQuietMode
+        }
+
         func replacingClaim(_ replacement: AgentSessionLinkOutboundPromptClaim?) -> Proof {
             Proof(
+                periodicQuiet: replacement?.passive?.receipt.deliveredAttentionOccurrences.isEmpty == false ? nil : periodicQuiet,
                 claim: replacement, authorized: authorized && replacement?.localInput == claim?.localInput,
                 managedAuthorizations: managedAuthorizations
             )
@@ -47,18 +54,20 @@ enum AgentSessionLinkProviderInputRelease {
         let fragment: String?
         let mustAbortDispatch: Bool
         let disclosedLocalInputs: Bool
+        let routineQuietMode: AgentQuietCheckInMode?
         private let periodicQuietInstruction: String?
 
-        fileprivate init(claim: AgentSessionLinkOutboundPromptClaim?, fragment: String?, mustAbortDispatch: Bool, disclosedLocalInputs: Bool, periodicQuietInstruction: String? = nil) {
+        fileprivate init(claim: AgentSessionLinkOutboundPromptClaim?, fragment: String?, mustAbortDispatch: Bool, disclosedLocalInputs: Bool, routineQuietMode: AgentQuietCheckInMode? = nil, periodicQuietInstruction: String? = nil) {
             self.claim = claim
             self.fragment = fragment
             self.mustAbortDispatch = mustAbortDispatch
             self.disclosedLocalInputs = disclosedLocalInputs
+            self.routineQuietMode = routineQuietMode
             self.periodicQuietInstruction = periodicQuietInstruction
         }
 
-        func appendingPeriodicQuietInstruction(_ instruction: String) -> Self {
-            Self(claim: claim, fragment: fragment, mustAbortDispatch: mustAbortDispatch, disclosedLocalInputs: disclosedLocalInputs, periodicQuietInstruction: instruction)
+        func appendingPeriodicQuietInstruction(for provider: AgentSessionLinkPromptProviderContext) -> Self {
+            Self(claim: claim, fragment: fragment, mustAbortDispatch: mustAbortDispatch, disclosedLocalInputs: disclosedLocalInputs, routineQuietMode: provider.quietMode, periodicQuietInstruction: AgentSessionLinkPrompts.routineQuietWakeInstruction(for: provider))
         }
 
         func text(_ undecorated: String) -> String {
@@ -128,7 +137,7 @@ enum AgentSessionLinkProviderInputRelease {
         // afterwards so watch rows and observer eligibility cannot ride another row's proof.
         // Already accepted recovery uses handoffAcceptedReplay instead of this pending path.
         if original.managedMetadataRequirements.isEmpty,
-           original.localInput == nil, !original.routineQuietCheckIn,
+           original.localInput == nil, original.routineQuietMode == nil,
            !original.dispatchID.isAutoWakeFamily || isPending(original)
         {
             return ReleasedDispatchContext(claim: original, fragment: original.fragment, mustAbortDispatch: false, disclosedLocalInputs: false)
@@ -142,15 +151,15 @@ enum AgentSessionLinkProviderInputRelease {
             return ReleasedDispatchContext(claim: nil, fragment: nil, mustAbortDispatch: original.dispatchID.isAutoWakeFamily, disclosedLocalInputs: false)
         }
         guard let decoration = original.localInput else {
-            return ReleasedDispatchContext(claim: chosen, fragment: chosen?.fragment, mustAbortDispatch: false, disclosedLocalInputs: false)
+            return ReleasedDispatchContext(claim: chosen, fragment: chosen?.fragment, mustAbortDispatch: false, disclosedLocalInputs: false, routineQuietMode: chosen?.routineQuietMode)
         }
         if chosen == original, proof.claim == original, proof.authorized,
            !Task.isCancelled, isPending(original), consume(decoration)
         {
-            return ReleasedDispatchContext(claim: original, fragment: decoration.fragment, mustAbortDispatch: false, disclosedLocalInputs: true)
+            return ReleasedDispatchContext(claim: original, fragment: decoration.fragment, mustAbortDispatch: false, disclosedLocalInputs: true, routineQuietMode: original.routineQuietMode)
         }
         // Includes drift, concurrent consumption, accepted replay, revoked Read and edited content.
         // Reclaim once after the proof hop; the new claim's optional decoration is never upgraded.
-        return ReleasedDispatchContext(claim: chosen, fragment: chosen?.fragment, mustAbortDispatch: false, disclosedLocalInputs: false)
+        return ReleasedDispatchContext(claim: chosen, fragment: chosen?.fragment, mustAbortDispatch: false, disclosedLocalInputs: false, routineQuietMode: chosen?.routineQuietMode)
     }
 }

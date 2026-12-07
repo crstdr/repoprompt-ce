@@ -996,18 +996,22 @@ Quietness and delivery have different owners. `AgentTabSession` owns one exact r
 A normal drained terminal barrier seals the finished range synchronously, after its second ownership
 check and before teardown. A positively routine first physical dispatch may be quiet only when no
 accepted task input, other tool, interaction, recovery, uncertainty, incomplete range, or queued successor
-occurred. Exactly one accepted same-run `self_noop` declaration and its successfully completed,
-identity-correlated canonical result are required. Leading assistant output is ordinary; text-only
-closing output after the declaration need not use a keyword. Silence, `[ack]` and all other magic
-replies without that declaration remain ordinary. Completion notifications are unchanged. Unsupported providers, natural/manual/waiting/control work,
+occurred. Claude Code and Codex require exactly one accepted same-run `self_noop` declaration and its
+successfully completed, identity-correlated canonical result. Leading assistant output is ordinary;
+text-only closing output after the declaration need not use a keyword. Antigravity instead requires
+zero tool activity and the exact `[rp:noop]` token in the canonical assistant suffix. Only boundary
+ASCII space, tab, carriage return and line feed are ignored; reasoning and the registered host wake
+marker contribute no text. Extra prose, punctuation, silence, Unicode lookalikes, unknown activity,
+missing or streaming rows and any native or host tool activity keep the turn ordinary. Completion notifications are unchanged. Unsupported providers, natural/manual/waiting/control work,
 watchdog completion, and replay onto a new owner are ordinary. A periodic wake can qualify at the
-same physical boundary without a lane claim, but only with current returned-tool proof and no
-delivered attention.
+same physical boundary without a lane claim and with no delivered attention. Tool-declaration mode
+requires current returned-tool proof; exact-token mode is independent of the returned catalog.
 
 The owed batch is reserved early; the existing attempt retains its original idle-follow-up candidacy,
-not frozen quiet qualification. After provider preparation, the prompt owner finalizes the claim/render
-`routineQuietCheckIn` Boolean from an actual returned definition for the same run, observer incarnation,
-connection and lifecycle, plus the ordinary-occurrence veto, before physical input. Current route
+not frozen quiet qualification. The prompt owner finalizes the claim/render `routineQuietMode`
+from the exact captured provider and local eligibility, including the ordinary-occurrence veto and
+synchronous `self_noop` opt-out, before physical input. Claude Code and Codex also require an actual
+returned definition for the same run, observer incarnation, connection and lifecycle. Current route
 authorization remains required. The returned offer keeps its original routing-generation token. It may
 survive a generation renewal only while the advertisement inputs are unchanged: the manager checks
 producer revisions, registry and membership revisions, semantic policy identities, and captured consent
@@ -1015,13 +1019,19 @@ expiry. An absent or invalidated observation cannot be restored from expected de
 change followed by reversal still needs a fresh actual list.
 Qualification may upgrade only before acquisition and may still be removed until release. Missing,
 withdrawn, ambiguous, stale or after-send evidence cannot qualify; there is no added wait or relist.
-Actual rendered attention makes it false. Qualified Claude Code and Codex turns get
+Actual rendered attention removes quiet qualification. Qualified Codex turns get
 `If this routine wake needs no action or reply, call self_noop and end the turn without text.`
-Antigravity requires output after the tool call, so its qualified turns get
+Claude Code instead gets
 `If this routine wake needs no action or reply, call self_noop, then give a brief closing reply.`
-The existing quiet settlement hides that closing reply when the turn qualifies.
-Linked wakes carry it inside the 24 KiB supplement budget and retain the reserved receipt.
-Periodic wakes append it to provider input at final handoff, outside the lane supplement.
+Antigravity gets
+`If this routine wake needs no action or substantive reply, reply with exactly [rp:noop] and nothing else, without calling any tools (including self_noop). This supersedes any earlier routine-wake instruction.`
+Antigravity's cross-turn ACP tool inventory must be certainly empty at idle start and end; only a
+fresh session resets it. The existing `self_noop` tool remains advertised under its unchanged grant
+and permissions. A host request, including a compact descriptor or early refusal, records ordinary
+activity through the attempt-bound observer without manufacturing a declaration card.
+Linked wakes carry the instruction inside the 24 KiB supplement budget, retaining the reserved
+receipt. Antigravity uses only space left after selecting owed membership and status bytes; if its
+longer instruction does not fit, the wake remains ordinary. Periodic wakes append the instruction to provider input at final handoff, outside the lane supplement.
 The MCP grant still requires an outbound oversight link.
 Devin's classification and copy
 remain disabled together until its raw negative-evidence qualification closes. No standing guidance
@@ -1700,9 +1710,11 @@ does not converge.
 
 Quiet work is omitted only from local transcript presentation. Canonical items and structured audit,
 Read (including link reads and MCP logs/handoff), replay/save/export, previews and completion
-notifications remain intact. Existing exact-owner provisional candidates are staged before local
-grouping, so their marker, reasoning, declaration card and closing text do not flash. An ordinary veto
-or failed certification releases the actual ordinary work. Provisional staging never mints saved proof.
+notifications remain intact. Claude Code and Codex exact-owner provisional candidates are staged
+before local grouping, so their marker, reasoning, declaration card and closing text do not flash.
+Antigravity token candidates remain visible throughout streaming and are omitted only after normal
+terminal certification. An ordinary veto or failed certification leaves actual work visible.
+Provisional staging never mints saved proof.
 The UI synchronization owner prepares one derived presentation keyed by exact session/binding,
 base presentation revision and internal display-mask revision. Getters never rebuild it. Every
 archive install/reset invalidates it; unchanged reads reuse the same archived array buffer.

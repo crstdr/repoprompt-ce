@@ -247,7 +247,23 @@ struct AgentSessionLinkPromptEpochToken: Hashable {
 /// rebuilds the conversation the fragment was rendered into. Both are cheaper to over-report — one
 /// redundant supplement — than to miss, and the exhaustive switch below forces a new provider kind
 /// to state its own answer instead of inheriting one.
+enum AgentQuietCheckInMode: Hashable {
+    case selfNoopTool
+    case exactZeroToolToken
+
+    static let exactToken = "[rp:noop]"
+}
+
 enum AgentSessionLinkPromptProviderContext: String, Hashable, CaseIterable {
+    var quietMode: AgentQuietCheckInMode? {
+        switch self {
+        case .antigravity: .exactZeroToolToken
+        case .claudeCode, .codexExec: .selfNoopTool
+        // Devin remains unsupported until its raw negative-evidence qualification closes.
+        default: nil
+        }
+    }
+
     /// No provider has been selected for this session yet.
     case unselected
     case codexExec
@@ -554,7 +570,7 @@ struct AgentSessionLinkPromptRenderRequest {
     /// revision this observer physically accepted in this provider context.
     let laneGuidanceMode: AgentSessionLinkPrompts.LaneGuidanceMode
     /// Initial idle-follow-up routine qualification, never a copy-emission switch on its own.
-    let routineQuietCheckIn: Bool
+    let routineQuietMode: AgentQuietCheckInMode?
     let providerContext: AgentSessionLinkPromptProviderContext
 
     init(
@@ -563,7 +579,7 @@ struct AgentSessionLinkPromptRenderRequest {
         passiveNotices: AgentSessionLinkPassiveStatusNotices.Snapshot?,
         toolReference: String = MCPWindowToolName.agentSessionLink,
         laneGuidanceMode: AgentSessionLinkPrompts.LaneGuidanceMode = .full,
-        routineQuietCheckIn: Bool = false,
+        routineQuietMode: AgentQuietCheckInMode? = nil,
         providerContext: AgentSessionLinkPromptProviderContext = .unselected
     ) {
         self.membershipKind = membershipKind
@@ -571,7 +587,7 @@ struct AgentSessionLinkPromptRenderRequest {
         self.passiveNotices = passiveNotices
         self.toolReference = toolReference
         self.laneGuidanceMode = laneGuidanceMode
-        self.routineQuietCheckIn = routineQuietCheckIn
+        self.routineQuietMode = routineQuietMode
         self.providerContext = providerContext
     }
 }
@@ -618,13 +634,16 @@ struct AgentSessionLinkPromptRenderResult {
     let fragment: String
     /// The passive component of `fragment`, or `nil` when the render carried none at all.
     let passiveBatch: RenderedPassiveBatch?
+    let routineQuietMode: AgentQuietCheckInMode?
 
     init(
         fragment: String,
-        passiveBatch: RenderedPassiveBatch? = nil
+        passiveBatch: RenderedPassiveBatch? = nil,
+        routineQuietMode: AgentQuietCheckInMode? = nil
     ) {
         self.fragment = fragment
         self.passiveBatch = passiveBatch
+        self.routineQuietMode = routineQuietMode
     }
 }
 
@@ -731,7 +750,7 @@ struct AgentSessionLinkOutboundPromptClaim: Hashable {
     /// inventory or passive receipt to a successor incarnation.
     var observerEndpoint: DomainAgentSessionLinkEndpointIdentity?
     /// Upgraded only before acquisition from current-route proof; removable until release.
-    let routineQuietCheckIn: Bool
+    let routineQuietMode: AgentQuietCheckInMode?
 
     init(
         observerSessionID: UUID,
@@ -744,7 +763,7 @@ struct AgentSessionLinkOutboundPromptClaim: Hashable {
         inventoryGuidanceRevision: UInt64? = nil,
         fragment: String,
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity? = nil,
-        routineQuietCheckIn: Bool = false
+        routineQuietMode: AgentQuietCheckInMode? = nil
     ) {
         self.observerSessionID = observerSessionID
         self.dispatchID = dispatchID
@@ -756,7 +775,7 @@ struct AgentSessionLinkOutboundPromptClaim: Hashable {
         self.inventoryGuidanceRevision = inventoryGuidanceRevision
         self.fragment = fragment
         self.observerEndpoint = observerEndpoint
-        self.routineQuietCheckIn = routineQuietCheckIn
+        self.routineQuietMode = routineQuietMode
     }
 
     // MARK: Membership readers
@@ -1071,7 +1090,7 @@ final class AgentSessionLinkOutboundPromptClaimStore {
         /// guidance is re-owed in full, and vice versa.
         let laneGuidanceMode: AgentSessionLinkPrompts.LaneGuidanceMode?
         let inventoryGuidanceRevision: UInt64?
-        let routineQuietCheckIn: Bool
+        let routineQuietMode: AgentQuietCheckInMode?
 
         init(
             membershipKind: AgentSessionLinkPromptSupplementKind?,
@@ -1079,7 +1098,7 @@ final class AgentSessionLinkOutboundPromptClaimStore {
             passiveNotices: AgentSessionLinkPassiveStatusNotices.Snapshot?,
             laneGuidanceMode: AgentSessionLinkPrompts.LaneGuidanceMode?,
             inventoryGuidanceRevision: UInt64?,
-            routineQuietCheckIn: Bool
+            routineQuietMode: AgentQuietCheckInMode?
         ) {
             membershipRevision = membershipKind == nil ? nil : inventory.linkSetRevision
             self.membershipKind = membershipKind
@@ -1091,7 +1110,7 @@ final class AgentSessionLinkOutboundPromptClaimStore {
             }
             self.laneGuidanceMode = laneGuidanceMode
             self.inventoryGuidanceRevision = inventoryGuidanceRevision
-            self.routineQuietCheckIn = routineQuietCheckIn
+            self.routineQuietMode = routineQuietMode
         }
 
         init(_ claim: AgentSessionLinkOutboundPromptClaim) {
@@ -1100,7 +1119,7 @@ final class AgentSessionLinkOutboundPromptClaimStore {
             passiveQueue = claim.passiveQueue
             laneGuidanceMode = claim.laneGuidanceMode
             inventoryGuidanceRevision = claim.inventoryGuidanceRevision
-            routineQuietCheckIn = claim.routineQuietCheckIn
+            routineQuietMode = claim.routineQuietMode
         }
     }
 
@@ -1145,7 +1164,7 @@ final class AgentSessionLinkOutboundPromptClaimStore {
         passiveNotices: AgentSessionLinkPassiveStatusNotices.Snapshot? = nil,
         locationLabelsByReference: [DomainAgentSessionLinkReference: String] = [:],
         allowsClaimlessAutoWake: Bool = false,
-        routineQuietCheckIn: Bool = false,
+        routineQuietMode: AgentQuietCheckInMode? = nil,
         decorateLocalInputs: (AgentSessionLinkPromptRenderResult) -> AgentSessionLinkLocalInputDecoration? = { _ in nil },
         inventoryGuidanceRevision: UInt64 = AgentSessionLinkPrompts.currentInventoryGuidanceRevision,
         render: (AgentSessionLinkPromptRenderRequest) -> AgentSessionLinkPromptRenderResult
@@ -1207,15 +1226,15 @@ final class AgentSessionLinkOutboundPromptClaimStore {
             state.lastAcceptedLaneGuidanceRevision == AgentSessionLinkPrompts
                 .currentLaneGuidanceRevision ? .reminder : .full
         }
-        let routineQuietCheckIn = routineQuietCheckIn && dispatchID.autoWakeID != nil
-            && AgentSessionLinkPrompts.supportsQuietCheckIn(epoch.providerContext)
+        let routineQuietMode = dispatchID.autoWakeID != nil && routineQuietMode == epoch.providerContext.quietMode
+            ? routineQuietMode : nil
         let fingerprint = ClaimFingerprint(
             membershipKind: membershipKind,
             inventory: inventory,
             passiveNotices: passiveBatch,
             laneGuidanceMode: laneGuidanceMode,
             inventoryGuidanceRevision: membershipKind == .inventory ? inventoryGuidanceRevision : nil,
-            routineQuietCheckIn: routineQuietCheckIn
+            routineQuietMode: routineQuietMode
         )
 
         if let existing = state.pending[dispatchID], ClaimFingerprint(existing) == fingerprint {
@@ -1236,18 +1255,18 @@ final class AgentSessionLinkOutboundPromptClaimStore {
                 passiveNotices: passiveBatch,
                 toolReference: epoch.toolReference,
                 laneGuidanceMode: laneGuidanceMode ?? .full,
-                routineQuietCheckIn: routineQuietCheckIn,
+                routineQuietMode: routineQuietMode,
                 providerContext: epoch.providerContext
             ))
             state.renderedFingerprint = fingerprint
             state.renderedResult = rendered
         }
         guard !requiresLaneBatch || rendered.passiveBatch != nil else {
-            if routineQuietCheckIn, let reserved = state.pending[dispatchID],
+            if routineQuietMode != nil, let reserved = state.pending[dispatchID],
                ClaimFingerprint(reserved) == ClaimFingerprint(
                    membershipKind: membershipKind, inventory: inventory, passiveNotices: passiveBatch,
                    laneGuidanceMode: laneGuidanceMode, inventoryGuidanceRevision: fingerprint.inventoryGuidanceRevision,
-                   routineQuietCheckIn: false
+                   routineQuietMode: nil
                )
             {
                 // An optional hint cannot destroy the same valid ordinary reservation.
@@ -1261,12 +1280,12 @@ final class AgentSessionLinkOutboundPromptClaimStore {
             return .requiredLaneBatchUnavailable
         }
 
-        let effectiveRoutineQuietCheckIn = routineQuietCheckIn && rendered.passiveBatch?.attentionRequests.isEmpty == true
+        let effectiveRoutineQuietCheckIn = rendered.passiveBatch?.attentionRequests.isEmpty == true && rendered.routineQuietMode == routineQuietMode ? routineQuietMode : nil
         let reuseFingerprint = ClaimFingerprint(
             membershipKind: membershipKind, inventory: inventory, passiveNotices: passiveBatch,
             laneGuidanceMode: laneGuidanceMode,
             inventoryGuidanceRevision: fingerprint.inventoryGuidanceRevision,
-            routineQuietCheckIn: effectiveRoutineQuietCheckIn
+            routineQuietMode: effectiveRoutineQuietCheckIn
         )
         if let existing = state.pending[dispatchID], ClaimFingerprint(existing) == reuseFingerprint {
             state.recordPossibleDelivery(of: existing)
@@ -1321,10 +1340,10 @@ final class AgentSessionLinkOutboundPromptClaimStore {
             inventoryGuidanceRevision: fingerprint.inventoryGuidanceRevision,
             fragment: rendered.fragment,
             observerEndpoint: epoch.endpoint,
-            routineQuietCheckIn: effectiveRoutineQuietCheckIn
+            routineQuietMode: effectiveRoutineQuietCheckIn
         )
-        if let reserved = state.pending[dispatchID], !reserved.routineQuietCheckIn,
-           claim.routineQuietCheckIn, reserved.passiveQueue == claim.passiveQueue,
+        if let reserved = state.pending[dispatchID], reserved.routineQuietMode == nil,
+           claim.routineQuietMode != nil, reserved.passiveQueue == claim.passiveQueue,
            reserved.membership == claim.membership, reserved.passive != claim.passive
         {
             // The hint may spend spare budget, never replace an already reserved receipt.
@@ -1364,7 +1383,7 @@ final class AgentSessionLinkOutboundPromptClaimStore {
         passiveNotices: AgentSessionLinkPassiveStatusNotices.Snapshot? = nil,
         locationLabelsByReference: [DomainAgentSessionLinkReference: String] = [:],
         inventoryGuidanceRevision: UInt64 = AgentSessionLinkPrompts.currentInventoryGuidanceRevision,
-        routineQuietCheckIn: Bool = false,
+        routineQuietMode: AgentQuietCheckInMode? = nil,
         render: (AgentSessionLinkPromptRenderRequest) -> AgentSessionLinkPromptRenderResult
     ) -> AgentSessionLinkOutboundPromptClaim? {
         claimOutcome(
@@ -1373,7 +1392,7 @@ final class AgentSessionLinkOutboundPromptClaimStore {
             inventory: inventory,
             passiveNotices: passiveNotices,
             locationLabelsByReference: locationLabelsByReference,
-            routineQuietCheckIn: routineQuietCheckIn,
+            routineQuietMode: routineQuietMode,
             inventoryGuidanceRevision: inventoryGuidanceRevision,
             render: render
         ).claim

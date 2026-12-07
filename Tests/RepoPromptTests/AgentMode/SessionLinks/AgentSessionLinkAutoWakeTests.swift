@@ -8328,6 +8328,33 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         XCTAssertEqual(fixture.session.runState, .running, "attention admission must not interrupt the active turn")
     }
 
+    func testAntigravityPeriodicClaimlessReleaseUsesCapturedTokenAndRepeatIsOrdinary() async throws {
+        let (fixture, clock, endpoint) = try periodicFixture()
+        fixture.session.selectedAgent = .antigravity
+        seedMarkerLifetimeBaseline(fixture)
+        let runtime = fixture.viewModel.linkExecutionRuntime
+        let natural = try XCTUnwrap(runtime.agentSessionLinkPromptClaim(for: fixture.session, dispatchID: .headlessRun(runID: UUID())))
+        runtime.acceptAgentSessionLinkPromptClaim(natural)
+        let wakeID = try reservePeriodic(fixture, clock: clock, endpoint: endpoint)
+        fixture.session.oversight.pendingAutoWake?.phase = .preparingDispatch
+        let owner = fixture.session.beginRunAttempt(source: "test.periodic.token")
+        fixture.session.runState = .running
+        let rawID = AgentSessionLinkPromptDispatchID.acpPromptTurn(runAttemptID: owner.attemptID)
+        let monitoring = runtime.agentSessionLinkDecoratedProviderText(AgentSessionLinkExecutionRuntime.periodicWakeMessage, session: fixture.session, dispatchID: rawID)
+        XCTAssertNil(monitoring.claim)
+        let proof = await runtime.agentSessionLinkProveProviderInput(for: fixture.session, claim: nil)
+        XCTAssertEqual(proof.routineQuietMode, .exactZeroToolToken)
+        XCTAssertTrue(runtime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: rawID))
+        let released = runtime.agentSessionLinkHandoffProviderInput(for: fixture.session, dispatchID: rawID, claim: nil, proof: proof)
+        XCTAssertEqual(released.routineQuietMode, .exactZeroToolToken)
+        XCTAssertTrue(released.text(AgentSessionLinkExecutionRuntime.periodicWakeMessage).contains("reply with exactly [rp:noop]"))
+        XCTAssertEqual(fixture.session.quietLedger.routineWakeID(owner: owner), wakeID)
+        XCTAssertFalse(fixture.session.liveItemIDs.contains(wakeID))
+        let repeatRelease = runtime.agentSessionLinkHandoffProviderInput(for: fixture.session, dispatchID: rawID, claim: nil, proof: proof)
+        XCTAssertNil(repeatRelease.routineQuietMode)
+        XCTAssertTrue(fixture.session.quietLedger.hasOrdinaryOccurrence(owner: owner))
+    }
+
     func testPeriodicEmptyQueueAcquiresAndAcceptsWithoutAClaimOrRoutineStamp() throws {
         let (fixture, clock, endpoint) = try periodicFixture()
         let natural = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.agentSessionLinkPromptClaim(
@@ -9245,6 +9272,33 @@ extension AgentSessionLinkAutoWakeTests {
         }.map(\.text))
         for text in ordinaryText {
             XCTAssertTrue(display.workingRows.contains { $0.text == text }, "Restore must retain ordinary baseline text", file: file, line: line)
+        }
+    }
+
+    func testAntigravityColdAndRenewedCatalogQualifyExactTokenAndProviderSwapDemotes() async throws {
+        for variant in ["cold", "renewed", "swap"] {
+            let swapsProvider = variant == "swap"
+            let fixture = try makeFixture(catalogReady: variant == "renewed", fenceProviderLaunch: true)
+            fixture.session.selectedAgent = .antigravity
+            seedMarkerLifetimeBaseline(fixture)
+            try publishInventory(fixture, revision: 1)
+            fixture.session.oversight.autoWakeOnUpdates = true
+            try publishLane(fixture, linkSetRevision: 1, queueRevision: 1)
+            let claim = try reserveQuietWake(fixture)
+            XCTAssertEqual(claim.routineQuietMode, .exactZeroToolToken)
+            XCTAssertTrue(claim.fragment.contains("reply with exactly [rp:noop]"))
+            XCTAssertFalse(fixture.viewModel.linkExecutionRuntime.selfNoopHintIsCurrent(for: fixture.session))
+            let owner = fixture.session.beginRunAttempt(source: "test.quiet.token")
+            fixture.session.runState = .running
+            if variant == "renewed" { _ = try publishCatalogProjection(fixture, revision: 2, hasAgentSessionLink: false) }
+            if swapsProvider { fixture.session.selectedAgent = .claudeCode }
+            let proof = await fixture.viewModel.linkExecutionRuntime.agentSessionLinkProveProviderInput(for: fixture.session, claim: claim)
+            XCTAssertEqual(proof.claim?.routineQuietMode, swapsProvider ? nil : .exactZeroToolToken)
+            if !swapsProvider {
+                XCTAssertTrue(fixture.viewModel.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: claim.dispatchID))
+                XCTAssertNotNil(fixture.session.quietLedger.candidateStartKey(owner: owner))
+                XCTAssertNil(fixture.session.quietLedger.displayCandidate)
+            }
         }
     }
 

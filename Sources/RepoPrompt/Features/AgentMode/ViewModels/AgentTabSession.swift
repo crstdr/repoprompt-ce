@@ -2706,6 +2706,10 @@ final class AgentTabSession: ObservableObject {
         if result.type == "content" || result.type == "final_content" {
             quietLedger.noteDeclarationAssistantText(owner: owner, text: result.text ?? "")
         }
+        if quietLedger.quietMode(owner: owner) == .exactZeroToolToken {
+            quietLedger.noteAcceptedStream(result, owner: owner)
+            return
+        }
         if result.type == "tool_call" || result.type == "tool_result",
            selectedAgent == .claudeCode,
            MCPIntegrationHelper.canonicalRepoPromptToolName(result.toolName) == MCPWindowToolName.selfNoop,
@@ -2755,14 +2759,23 @@ final class AgentTabSession: ObservableObject {
             certified = stampQuietCheckInMembers(
                 members.map { (index: $0, id: rows[$0].id) }, wakeID: wakeID,
                 turnID: baseline.turnID, baseline: baseline.local, expectedSourceRevision: revision,
-                examinedRows: members.map { rows[$0] }
+                examinedRows: members.map { rows[$0] },
+                beforeSourceChange: {
+                    self.quietLedger.settle(
+                        owner: owner, terminalState: terminalState, classifiesQuietCheckIn: true,
+                        hasSuccessor: hasSuccessor, endKey: self.nextSequenceIndex - 1,
+                        rangeIsComplete: start != nil, rows: rows
+                    )
+                }
             )
         }
-        quietLedger.settle(
-            owner: owner, terminalState: terminalState, classifiesQuietCheckIn: certified,
-            hasSuccessor: hasSuccessor, endKey: nextSequenceIndex - 1,
-            rangeIsComplete: start != nil, rows: rows
-        )
+        if !certified {
+            quietLedger.settle(
+                owner: owner, terminalState: terminalState, classifiesQuietCheckIn: false,
+                hasSuccessor: hasSuccessor, endKey: nextSequenceIndex - 1,
+                rangeIsComplete: start != nil, rows: rows
+            )
+        }
         quietDisplayMaskDidChange(since: maskRevision)
     }
 
@@ -2787,7 +2800,7 @@ final class AgentTabSession: ObservableObject {
         // Attention or claim-cache loss may make this producer ordinary while it can still accept
         // the old wake's marker. Only creating a new cohort requires routine qualification.
         if let lifetime = attempt.quietMarkerProducerLifetime { return lifetime }
-        guard claim.routineQuietCheckIn else { return nil }
+        guard claim.routineQuietMode != nil else { return nil }
         let lifetime = AgentQuietMarkerProducerLifetime(wakeID: wakeID, binding: binding, session: self)
         attempt.quietMarkerProducerLifetime = lifetime
         oversight.pendingAutoWake = attempt
@@ -3467,7 +3480,8 @@ final class AgentTabSession: ObservableObject {
     func stampQuietCheckInMembers(
         _ members: [(index: Int, id: UUID)], wakeID: UUID,
         turnID: UUID, baseline: AgentTranscriptQuietLocalTurn, expectedSourceRevision: Int,
-        examinedRows: [AgentChatItem]? = nil
+        examinedRows: [AgentChatItem]? = nil,
+        beforeSourceChange: (() -> Void)? = nil
     ) -> Bool {
         guard sourceItemsRevision == expectedSourceRevision, !members.isEmpty,
               let turnIndex = transcript.turns.indices.last,
@@ -3499,6 +3513,7 @@ final class AgentTabSession: ObservableObject {
                 source[member.index].quietCheckInWakeID = wakeID
             }
         }
+        beforeSourceChange?()
         suppressSourceItemsChanged = true
         // One inout access publishes one complete array, not per-member @Published updates.
         applyStamps(to: &items)

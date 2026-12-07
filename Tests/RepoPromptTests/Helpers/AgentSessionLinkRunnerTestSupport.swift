@@ -364,7 +364,7 @@ final class AgentSessionLinkRunnerHarness {
                             epoch: harnessBox.promptEpoch,
                             inventory: harnessBox.inventory,
                             passiveNotices: harnessBox.passiveNotices,
-                            routineQuietCheckIn: harnessBox.routineQuietCheckIn
+                            routineQuietMode: harnessBox.routineQuietCheckIn ? harnessBox.promptEpoch.providerContext.quietMode : nil
                         ) { request in
                             AgentSessionLinkPrompts.rendered(request)
                         }
@@ -409,7 +409,7 @@ final class AgentSessionLinkRunnerHarness {
                             let effectiveID = harnessBox.forcedAutoWakeID.map { AgentSessionLinkPromptDispatchID.autoWake(wakeID: $0) } ?? dispatchID
                             return harnessBox.claimStore.claimOutcome(
                                 dispatchID: effectiveID, epoch: harnessBox.promptEpoch, inventory: harnessBox.inventory,
-                                passiveNotices: harnessBox.passiveNotices, routineQuietCheckIn: harnessBox.routineQuietCheckIn,
+                                passiveNotices: harnessBox.passiveNotices, routineQuietMode: harnessBox.routineQuietCheckIn ? harnessBox.promptEpoch.providerContext.quietMode : nil,
                                 render: AgentSessionLinkPrompts.rendered
                             )
                         },

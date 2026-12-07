@@ -1103,13 +1103,31 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
             f.appendDeclaration()
             session.noteAcceptedStream(.init(type: "content", text: "Allowed non-keyword closing output"), owner: f.owner)
             session.appendItem(.assistant("Allowed non-keyword closing output", sequenceIndex: session.nextSequenceIndex))
-            let members = Set(session.items.dropFirst(memberStart).map(\.id))
+            var members = Set(session.items.dropFirst(memberStart).map(\.id))
+            let legacyWakeID = f.wakeID
             XCTAssertEqual(f.seal()?.ordinaryThrough, 0)
             session.runState = .completed
             XCTAssertTrue(session.endRunAttempt(ifCurrent: f.owner, source: "W4.fixed-retention"))
             f.window.agentModeViewModel.refreshDerivedTranscriptState(for: session, publishActivePresentation: false)
+
+            session.selectedAgent = .antigravity
+            try f.beginNextAttempt()
+            session.quietLedger.markRoutineWake(owner: f.owner, wakeID: f.wakeID)
+            let token = AgentChatItem.assistant("[rp:noop]", sequenceIndex: session.nextSequenceIndex)
+            session.noteAcceptedStream(.init(type: "content", text: token.text), owner: f.owner)
+            session.appendItem(token)
+            var stop = AIStreamResult(type: "message_stop", text: nil)
+            stop.antigravityQuietEvidence = .idleStartEndTurn
+            session.noteAcceptedStream(stop, owner: f.owner)
+            XCTAssertNil(session.quietDisplayCandidate)
+            XCTAssertEqual(f.seal()?.ordinaryThrough, 0)
+            members.insert(token.id)
+            session.runState = .completed
+            XCTAssertTrue(session.endRunAttempt(ifCurrent: f.owner, source: "token.fixed-retention"))
+            f.window.agentModeViewModel.refreshDerivedTranscriptState(for: session, publishActivePresentation: false)
             let canonical = session.transcript
-            XCTAssertEqual(Set(canonical.allActivities.filter { $0.quietCheckInWakeID == f.wakeID }.map(\.id)), members)
+            let wakeIDs = Set([legacyWakeID, f.wakeID])
+            XCTAssertEqual(Set(canonical.allActivities.filter { $0.quietCheckInWakeID.map(wakeIDs.contains) == true }.map(\.id)), members)
             XCTAssertEqual(canonical.turns[0].allActivities.filter { !members.contains($0.id) }, ordinaryOrigin.allActivities)
             let expectedFull = fixedRetentionReference(canonical, origin: ordinaryOrigin, members: members)
             assertFixedProjection(canonical, expected: expectedFull, members: members, label: "incremental tools=\(tools)")
