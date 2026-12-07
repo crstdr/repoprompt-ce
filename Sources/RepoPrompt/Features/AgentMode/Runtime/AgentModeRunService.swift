@@ -1169,10 +1169,15 @@ final class AgentModeRunService {
         withdrawManagedACPSteering(external, session: session, stopFence: stopFence)
         let current = qualified.filter { $0.runtimeInputAdmission?.externalInputFence == nil }
         guard !current.isEmpty else { return }
-        if let first = current.first, current.contains(where: { $0.skipsSlashExpansion != first.skipsSlashExpansion }) {
+        if current.count > 1, let first = current.first,
+           current.contains(where: { $0.skipsSlashExpansion != first.skipsSlashExpansion || $0.dispatchObservation?.ownsPromotedTurn == true })
+        {
             var groups: [[AgentTabSession.ACPSteeringInstruction]] = []
             for instruction in current {
-                if groups.last?.first?.skipsSlashExpansion == instruction.skipsSlashExpansion {
+                if groups.last?.first?.skipsSlashExpansion == instruction.skipsSlashExpansion,
+                   groups.last?.first?.dispatchObservation?.ownsPromotedTurn != true,
+                   instruction.dispatchObservation?.ownsPromotedTurn != true
+                {
                     groups[groups.count - 1].append(instruction)
                 } else {
                     groups.append([instruction])
@@ -1189,13 +1194,31 @@ final class AgentModeRunService {
         )
         guard !providerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             current.forEach { $0.managed?.sink.resolve(.notAccepted(message: "The ACP steer contained no provider text.")) }
+            restoreLocalACPSteeringDrafts(current.filter { $0.dispatchObservation?.ownsPromotedTurn == true }, tabID: tabID, session: session, stopFence: stopFence)
             return
         }
         let localDrafts = current.filter { $0.managed == nil }
             .map(\.draftText)
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        if let observation = current.first?.dispatchObservation, observation.ownsPromotedTurn {
+            var successor: AgentRunPendingInstruction?
+            guard observation.settleUnattemptedPromotion(stopFence: stopFence, destination: { deferred in
+                let followUp = AgentRunPendingInstruction(
+                    id: deferred.id, payload: deferred.payload, stopFence: stopFence,
+                    deferredProviderInput: .init(text: providerText, skipsSlashExpansion: current.contains(where: \.skipsSlashExpansion))
+                )
+                session.pendingInstructions.insert(followUp, at: 0)
+                successor = followUp
+            }) else { return }
+            if let successor, session.runState == .completed, session.acpController != nil {
+                session.mcpFollowUpRunPending = true
+                hooks.continuation.startTypedACPFollowUpRun(session, successor)
+                session.pendingInstructions.removeAll { $0.id == successor.id }
+            }
+            return
+        }
         current.forEach { $0.dispatchObservation?.confirmNotAttempted() }
-        let followUp = AgentTabSession.PendingInstruction(
+        let followUp = AgentRunPendingInstruction(
             id: current.count == 1 ? current[0].id : UUID(),
             providerText: providerText,
             localDraftText: localDrafts.isEmpty ? nil : localDrafts.joined(separator: "\n"),
@@ -1514,7 +1537,12 @@ final class AgentModeRunService {
                         hooks.providerInput.recordTaggedFileFailures(augmentedSteeringText.failures, session)
                         dependencies.claudeCoordinator.notifySteeringSettlement(session: session, protectedIDs: steering.supersedingProtectedTurnIDs, inputWasAttempted: true)
                     }
-                    guard ownsFlush() else { return }
+                    guard ownsFlush() else {
+                        if !inputWasAttempted, steering.dispatchObservation?.ownsPromotedTurn == true {
+                            restoreClaudeSteeringDrafts([steering], session: session, strategy: .prependAlways)
+                        }
+                        return
+                    }
                     hooks.providerInput.recordPendingHandoffSendOutcome(session, false)
                     // Re-insert the failed instruction so it's included in the restore.
                     // The coordinator deliberately leaves the live run state and
@@ -1539,6 +1567,9 @@ final class AgentModeRunService {
                     restoreAllQueuedClaudeSteeringDrafts(tabID: tabID, session: session, strategy: .prependAlways)
                     return
                 case .superseded:
+                    if !inputWasAttempted, steering.dispatchObservation?.ownsPromotedTurn == true {
+                        restoreClaudeSteeringDrafts([steering], session: session, strategy: .prependAlways)
+                    }
                     return
                 }
             }
@@ -1567,13 +1598,9 @@ final class AgentModeRunService {
         matching shouldRestore: (AgentTabSession.ClaudeSteeringInstruction) -> Bool
     ) {
         let instructions = session.pendingClaudeSteeringInstructions.filter(shouldRestore)
-        let drafts = instructions
-            .map(\.draftText)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
         releaseUnconsumedClaudeSupersedingProtection(for: instructions, session: session)
         session.pendingClaudeSteeringInstructions.removeAll(where: shouldRestore)
-        restoreClaudeSteeringDrafts(drafts, session: session, strategy: strategy)
+        restoreClaudeSteeringDrafts(instructions, session: session, strategy: strategy)
     }
 
     /// Restores only the leading stale instructions so newer queued work remains eligible for a new flush task.
@@ -1586,22 +1613,67 @@ final class AgentModeRunService {
         let instructions = Array(session.pendingClaudeSteeringInstructions.prefix(while: shouldRestore))
         guard !instructions.isEmpty else { return }
         session.pendingClaudeSteeringInstructions.removeFirst(instructions.count)
-        let drafts = instructions
-            .map(\.draftText)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
         releaseUnconsumedClaudeSupersedingProtection(for: instructions, session: session)
-        restoreClaudeSteeringDrafts(drafts, session: session, strategy: strategy)
+        restoreClaudeSteeringDrafts(instructions, session: session, strategy: strategy)
+    }
+
+    private typealias SteeringRecoverySource = (providerText: String, draftText: String, observation: AgentRunDispatchObservation?)
+
+    /// Nest only promotion settlements so their original holders survive until the complete
+    /// ordered batch is installed. Ordinary steering text needs no ownership transfer.
+    private func resolveSteeringRecovery(
+        _ sources: [SteeringRecoverySource],
+        install: @escaping @MainActor ([AgentRunPendingInstruction]) -> Void
+    ) {
+        @MainActor func resolve(from start: Int, collected: [AgentRunPendingInstruction]) {
+            var instructions = collected
+            for index in start ..< sources.count {
+                let source = sources[index]
+                if let observation = source.observation, observation.ownsPromotedTurn {
+                    let prefix = instructions
+                    if observation.settleUnattemptedPromotion(destination: { instruction in
+                        resolve(from: index + 1, collected: prefix + [instruction])
+                    }) { return }
+                } else {
+                    source.observation?.confirmNotAttempted()
+                    if !source.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        instructions.append(.init(providerText: source.providerText, localDraftText: source.draftText))
+                    }
+                }
+            }
+            install(instructions)
+        }
+        resolve(from: 0, collected: [])
+    }
+
+    private func restoreSteeringInstructions(
+        _ instructions: [AgentRunPendingInstruction], session: AgentTabSession,
+        binding: AgentSessionQueuedComposerRuntime.BindingFence,
+        message: String, strategy: DraftRestorationStrategy
+    ) {
+        guard !instructions.isEmpty, binding.matches(session) else { return }
+        if instructions.contains(where: \.isDeferredLocalComposer),
+           let restoreBatch = hooks.queuedWorkRecovery.restoreQueuedInstructionsFIFO,
+           case .prependAlways = strategy
+        {
+            restoreBatch(session, instructions, binding, message)
+        } else {
+            let drafts = instructions.compactMap(\.localDraftText)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            guard !drafts.isEmpty else { return }
+            hooks.queuedWorkRecovery.restoreDraftText(session, drafts.joined(separator: "\n"), message, strategy)
+        }
     }
 
     private func restoreClaudeSteeringDrafts(
-        _ drafts: [String],
+        _ instructions: [AgentTabSession.ClaudeSteeringInstruction],
         session: AgentTabSession,
         strategy: DraftRestorationStrategy
     ) {
-        guard !drafts.isEmpty else { return }
-        let combined = drafts.joined(separator: "\n")
-        hooks.queuedWorkRecovery.restoreDraftText(session, combined, "Restored queued steering messages", strategy)
+        let binding = AgentSessionQueuedComposerRuntime.BindingFence(session: session)
+        resolveSteeringRecovery(instructions.map { ($0.providerText, $0.draftText, $0.dispatchObservation) }) { [self] recovered in
+            restoreSteeringInstructions(recovered, session: session, binding: binding, message: "Restored queued steering messages", strategy: strategy)
+        }
     }
 
     private func restoreAllQueuedDraftsForExecutionLocationChange(
@@ -1610,17 +1682,9 @@ final class AgentModeRunService {
         strategy: DraftRestorationStrategy
     ) {
         let restorationBinding = AgentSessionQueuedComposerRuntime.BindingFence(session: session)
+        let sources = session.pendingClaudeSteeringInstructions.map { ($0.providerText, $0.draftText, $0.dispatchObservation) }
+            + session.pendingACPSteeringInstructions.filter { $0.managed == nil }.map { ($0.providerText, $0.draftText, $0.dispatchObservation) }
         var combinedInstructions: [AgentRunPendingInstruction] = []
-        for steering in session.pendingClaudeSteeringInstructions {
-            if !steering.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                combinedInstructions.append(AgentRunPendingInstruction(providerText: steering.providerText, localDraftText: steering.draftText))
-            }
-        }
-        for steering in session.pendingACPSteeringInstructions where steering.managed == nil {
-            if !steering.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                combinedInstructions.append(AgentRunPendingInstruction(providerText: steering.providerText, localDraftText: steering.draftText))
-            }
-        }
         if let scheduled = session.scheduledACPFollowUp {
             if !session.isQueuedComposerWriteAttempted(id: scheduled.instruction.id) {
                 combinedInstructions.append(scheduled.instruction)
@@ -1632,19 +1696,11 @@ final class AgentModeRunService {
         combinedInstructions.append(contentsOf: session.pendingInstructions.filter {
             !session.isQueuedComposerWriteAttempted(id: $0.id)
         })
-        guard !combinedInstructions.isEmpty else { return }
-        let message = "Restored queued messages after changing execution location"
-        if let restoreBatch = hooks.queuedWorkRecovery.restoreQueuedInstructionsFIFO,
-           case .prependAlways = strategy
-        {
-            restoreBatch(session, combinedInstructions, restorationBinding, message)
-        } else {
-            let drafts = combinedInstructions
-                .compactMap(\.localDraftText)
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
-            guard !drafts.isEmpty else { return }
-            hooks.queuedWorkRecovery.restoreDraftText(session, drafts.joined(separator: "\n"), message, strategy)
+        resolveSteeringRecovery(sources) { [self] recovered in
+            restoreSteeringInstructions(
+                recovered + combinedInstructions, session: session, binding: restorationBinding,
+                message: "Restored queued messages after changing execution location", strategy: strategy
+            )
         }
     }
 
@@ -1673,13 +1729,11 @@ final class AgentModeRunService {
         {
             return
         }
-        let drafts = instructions.filter { $0.managed == nil }
-            .map(\.draftText)
-            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        guard !drafts.isEmpty else { return }
-        hooks.queuedWorkRecovery.restoreDraftText(
-            session, drafts.joined(separator: "\n"), "Restored local ACP steering after Stop", .prependAlways
-        )
+        let binding = AgentSessionQueuedComposerRuntime.BindingFence(session: session)
+        let sources = instructions.filter { $0.managed == nil }.map { ($0.providerText, $0.draftText, $0.dispatchObservation) }
+        resolveSteeringRecovery(sources) { [self] recovered in
+            restoreSteeringInstructions(recovered, session: session, binding: binding, message: "Restored local ACP steering after Stop", strategy: .prependAlways)
+        }
     }
 
     /// Synchronously retracts queued producers at managed-stop claim time. A naturally completed
@@ -1695,22 +1749,11 @@ final class AgentModeRunService {
 
         // Preserve the existing relative Stop restoration order: steering drafts first, then
         // unattempted queued follow-up drafts prepended above them in FIFO order.
-        let steeringIDs = Set(session.pendingClaudeSteeringInstructions.map(\.id))
-            .union(session.pendingACPSteeringInstructions.map(\.id))
-        for steering in session.pendingClaudeSteeringInstructions {
-            steering.dispatchObservation?.confirmNotAttempted()
-        }
-        for steering in session.pendingACPSteeringInstructions {
-            steering.dispatchObservation?.confirmNotAttempted()
-        }
         restoreAllQueuedClaudeSteeringDrafts(tabID: tabID, session: session, strategy: .prependAlways)
         session.pendingClaudeSteeringInstructions.removeAll()
         restoreLocalACPSteeringDrafts(session.pendingACPSteeringInstructions, tabID: tabID, session: session)
         withdrawManagedACPSteering(session.pendingACPSteeringInstructions, session: session)
         session.pendingACPSteeringInstructions.removeAll()
-        for id in steeringIDs {
-            session.releaseContinuationOwnedQueuedTurn(id: id)
-        }
 
         var withdrawnPendingInstructions: [AgentRunPendingInstruction] = []
         if let scheduled = session.scheduledACPFollowUp {

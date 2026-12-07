@@ -21,6 +21,14 @@ enum AgentSessionTranscriptRefreshRuntime {
         let shouldRefreshPresentation: Bool
     }
 
+    /// A proven-unsent request is not a historical turn. The normal rebuild preserves
+    /// unmatched existing turn envelopes for windowed source items, so discard this exact
+    /// full-detail seed before rebuilding from the remaining live rows.
+    static func discardUndispatchedRequest(_ userItemID: UUID, from session: AgentTabSession) {
+        session.transcript.turns.removeAll { $0.retentionTier == .full && $0.request?.id == userItemID }
+        refreshDerivedTranscriptState(for: session, reason: .saveSession)
+    }
+
     static func prepareSave(
         for session: AgentTabSession,
         isActiveOwnedForSave: Bool,

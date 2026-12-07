@@ -60,6 +60,9 @@ extension AgentSessionComposerSubmitRuntime {
         let owner = claim.scope
         let session = claim.sourceSession
         let receipt = turn.publication
+        if let observation = turn.promotedDispatchObservation {
+            return owner.queuedComposer.restoreUnattemptedPromotion(observation, session: session, message: message)
+        }
         guard owner.submissions === self, claim.attempt.id == receipt.attemptID,
               owner.membership(of: session)?.identity == receipt.membership.identity,
               turn.userItemID == receipt.item.id,
@@ -145,12 +148,13 @@ extension AgentSessionComposerSubmitRuntime {
             } else { nil }
             var queuedIntoCodexFallback = false
             defer {
-                if !queuedIntoCodexFallback {
-                    turn.promotedDispatchObservation?.finish()
-                }
-                if let promotedQueueID = turn.promotedQueueID {
-                    session.clearPreDispatchMaterializedUserItem(queueID: promotedQueueID)
-                    session.releaseContinuationOwnedQueuedTurn(id: promotedQueueID)
+                if !queuedIntoCodexFallback, startupOutcome?.outcome.didStart != true,
+                   let observation = turn.promotedDispatchObservation
+                {
+                    observation.finish()
+                    owner.queuedComposer.restoreUnattemptedPromotion(
+                        observation, session: session, message: "Queued message was not dispatched to the provider."
+                    )
                 }
                 if startupOutcome?.outcome.didStart != true {
                     session.settleLocalComposerOrigin(turn.options.localComposerCandidate, disposition: .retained)
@@ -194,61 +198,31 @@ extension AgentSessionComposerSubmitRuntime {
                 queuedIntoCodexFallback = true
                 return result
             }
-            // Pending-start Stop owns recovery before the provider acquires the input.
+            if let observation = turn.promotedDispatchObservation {
+                if startupOutcome?.outcome.didStart != true { observation.finish() }
+                if await observation.outcome() == .notAttempted {
+                    let message = "Queued message was not dispatched to the provider."
+                    if owner.queuedComposer.restoreUnattemptedPromotion(observation, session: session, message: message) {
+                        rejectedPresentation?(message)
+                    }
+                }
+                return result
+            }
+            // Pending-start Stop owns ordinary draft recovery before the provider acquires the input.
             guard !claim.cancellation.isWithdrawn else { return result }
             // Ordinary non-Codex startup keeps its retained-row settlement. A file-bearing
             // input or promoted queued turn explicitly refused before dispatch still owes the
             // composer its input.
             let filesRefused: Bool = if case .preDispatchRejected? = result { !turn.attachments.isEmpty } else { false }
-            let promotedNotAttempted: Bool
-            if let obs = turn.promotedDispatchObservation {
-                if case .sent? = result {
-                    promotedNotAttempted = false
-                } else {
-                    if startupOutcome?.outcome.didStart != true {
-                        obs.finish()
-                    }
-                    promotedNotAttempted = await obs.outcome() == .notAttempted
-                }
-            } else {
-                promotedNotAttempted = false
-            }
-            if agent == .codexExec || filesRefused || promotedNotAttempted {
+            if agent == .codexExec || filesRefused {
                 let message: String? = switch result {
                 case let .preDispatchRejected(message)?: message
                 case .cancelled?: "Codex send was cancelled before provider dispatch."
-                default: promotedNotAttempted ? "Queued message was not dispatched to the provider." : nil
+                default: nil
                 }
                 if let message, owner.membership(of: session)?.identity == membership.identity {
                     if rollbackCanonicalPublication(turn, claim: claim, message: message) {
                         session.settleLocalComposerOrigin(turn.options.localComposerCandidate, disposition: .rolledBack)
-                        rejectedPresentation?(message)
-                    } else if promotedNotAttempted, let promotedQueueID = turn.promotedQueueID,
-                              owner.membership(of: session)?.identity == membership.identity
-                    {
-                        let bindingFence = AgentSessionQueuedComposerRuntime.BindingFence(session: session)
-                        let accepted = AgentSessionQueuedComposerRuntime.AcceptedTurn(
-                            userItem: turn.publication.item,
-                            localComposerCandidate: turn.options.localComposerCandidate,
-                            anchorRollback: turn.anchorRollback
-                        )
-                        _ = owner.queuedComposer.rollbackExactMaterializedTurn(
-                            session: session,
-                            accepted: accepted,
-                            expectedBinding: bindingFence
-                        )
-                        owner.queuedComposer.restoreQueuedTurnsFIFO(
-                            [.init(
-                                id: promotedQueueID,
-                                rawDraftText: turn.draftText,
-                                taggedFileAttachments: turn.taggedFiles,
-                                workflow: turn.workflow,
-                                workflowMutationGeneration: turn.workflowMutationGeneration
-                            )],
-                            to: session,
-                            expectedBinding: bindingFence,
-                            message: message
-                        )
                         rejectedPresentation?(message)
                     } else if filesRefused, owner.membership(of: session)?.identity == membership.identity {
                         // Streaming may invalidate row rollback without taking ownership of unsent files.

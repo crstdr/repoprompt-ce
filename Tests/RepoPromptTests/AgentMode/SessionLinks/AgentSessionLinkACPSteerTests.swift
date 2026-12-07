@@ -128,6 +128,77 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         return fixture
     }
 
+    func testPromotedACPZeroWriteConversionRetainsStructuredRecoveryUntilStopped() async throws {
+        let fixture = try await makeFixture()
+        let vm = fixture.viewModel
+        let session = fixture.session
+        let tabID = session.tabID
+        let scope = vm.runtimeSessionStore
+        try "let promotedMarker = 1\n".write(to: fixture.directory.appendingPathComponent("Guide.swift"), atomically: true, encoding: .utf8)
+        let prompt = try XCTUnwrap(vm.promptManager)
+        _ = try await prompt.workspaceFileContextStore.loadRoot(path: fixture.directory.path)
+        let workflow = AgentWorkflow.review.definition
+        let tag = AgentTaggedFileAttachment(relativePath: "Guide.swift", displayName: "Guide.swift")
+        let oldRunID = try XCTUnwrap(session.runID)
+        let oldAttemptID = try XCTUnwrap(session.activeRunAttemptID)
+        let stopFence = AgentRunStartStopFence(session: session)
+        let workspaceID = try XCTUnwrap(session.persistentSessionBindingIdentity?.workspaceID)
+        let workspace = WorkspaceModel(id: workspaceID, name: "Promoted ACP", repoPaths: [fixture.directory.path])
+        var saved: [AgentSession] = []
+        scope.persistence.composition = .init(
+            workspace: { workspace }, workspaceWithID: { $0 == workspaceID ? workspace : nil },
+            displayName: { _ in "Promoted ACP" }, isSuppressed: { false }, bypassesSuppression: { true },
+            isPreparedSavedHost: { true }, saveAdmission: { _ in nil }, creationIsCurrent: { _ in true },
+            admitBinding: { $0.activeAgentSessionID.map { .init(sessionID: $0, creation: nil) } }
+        )
+        scope.persistence.saver = { payload, _, _ in
+            saved.append(payload)
+            return fixture.directory.appendingPathComponent("\(payload.id)-\(saved.count).json")
+        }
+        session.isMCPInstructionDispatchInProgress = true
+        session.pendingTaggedFileAttachments = [tag]
+        vm.selectWorkflow(workflow, tabID: tabID)
+        vm.storeDraftText(for: tabID, "Promoted ACP input")
+        XCTAssertEqual(vm.enqueueComposerMessage(tabID: tabID), .queued)
+        let original = try XCTUnwrap(session.pendingInstructions.first)
+        vm.storeDraftText(for: tabID, "Newer draft")
+        XCTAssertEqual(vm.promoteQueuedComposerMessageToSteer(tabID: tabID, id: original.id), .submitted)
+        await scope.continuation.drainPendingStarts(for: session)
+        let rowID = try XCTUnwrap(session.pendingPreDispatchMaterializedUserItemIDs[original.id])
+        XCTAssertEqual(session.pendingACPSteeringInstructions.first?.id, original.id)
+
+        let entered = AgentSessionLinkStopSignal<Void>()
+        let release = AgentSessionLinkStopSignal<Void>()
+        addTeardownBlock { release.finish(()) }
+        vm.test_beforeScheduledACPFollowUpStart = {
+            entered.finish(())
+            await release.value()
+        }
+        defer { vm.test_beforeScheduledACPFollowUpStart = nil
+            release.finish(())
+        }
+        session.runState = .completed
+        vm.test_resumeStaleACPFlush(session: session, runID: oldRunID, runAttemptID: oldAttemptID, stopFence: stopFence)
+        await entered.value()
+        let successor = try XCTUnwrap(session.scheduledACPFollowUp?.instruction)
+        XCTAssertEqual(successor.id, original.id)
+        XCTAssertEqual(successor.deferredComposerTurn, original.deferredComposerTurn)
+        XCTAssertFalse(session.items.contains { $0.id == rowID })
+        await scope.persistence.flushSave(for: tabID)
+        XCTAssertEqual(saved.last?.pendingComposerQueueRecovery?.map(\.id), [original.id])
+        let persistedTranscript = try XCTUnwrap(saved.last?.transcript)
+        XCTAssertFalse(AgentTranscriptIO.workingSourceItems(from: persistedTranscript).contains { $0.id == rowID })
+        vm.runService.withdrawQueuedWorkForManagedStop(tabID: tabID, session: session)
+        release.finish(())
+        await scope.continuation.drainPendingStarts(for: session)
+        XCTAssertTrue(session.continuationOwnedQueuedTurns.isEmpty)
+        XCTAssertTrue(session.pendingPreDispatchMaterializedUserItemIDs.isEmpty)
+        XCTAssertEqual(vm.draftRuntime.text(for: tabID), "Promoted ACP input\nNewer draft")
+        XCTAssertEqual(session.pendingTaggedFileAttachments, [tag])
+        XCTAssertEqual(session.selectedWorkflow, workflow)
+        XCTAssertTrue(fixture.provider.promptedMessages.isEmpty)
+    }
+
     private static let observer = DomainAgentSessionLinkEndpointIdentity(
         windowID: 2, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
         persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1

@@ -98,8 +98,8 @@ extension AgentSessionRuntimeHost {
                     start: { [self] options in
                         await startCanonicalRequest(
                             command: command,
-                            message: turn.composedBaseText,
-                            taggedFileAttachments: turn.taggedFileAttachments,
+                            message: instruction.providerText,
+                            taggedFileAttachments: instruction.providerTaggedFileAttachments,
                             options: options,
                             outcome: outcome
                         )

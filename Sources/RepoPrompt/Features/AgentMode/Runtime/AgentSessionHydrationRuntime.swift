@@ -323,7 +323,7 @@ enum AgentSessionHydrationRuntime {
             entry.workflowID.flatMap { scope.queuedComposer.resolveWorkflow(id: $0) }
         }
         if session.selectedWorkflow == nil,
-           let pillIndex = resolvedWorkflows.indices.first(where: { resolvedWorkflows[$0] != nil }),
+           let pillIndex = resolvedWorkflows.indices.last(where: { resolvedWorkflows[$0] != nil }),
            let resolved = resolvedWorkflows[pillIndex]
         {
             session.selectedWorkflow = resolved
@@ -489,9 +489,6 @@ enum AgentSessionHydrationRuntime {
         )
         session.selfCompactState = persisted.selfCompactState ?? .init()
         session.selfCompactPersistenceWarning = persisted.selfCompactPersistenceWarning
-        if let activeID = session.activeAgentSessionID, activeID != persisted.id {
-            session.resetComposerQueueRecoveryAndDispositionState()
-        }
         if let persistedQueue = persisted.pendingComposerQueueRecovery, !persistedQueue.isEmpty {
             _ = session.adoptPersistedComposerQueueRecovery(persistedQueue)
         } else {

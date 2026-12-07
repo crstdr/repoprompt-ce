@@ -83,6 +83,14 @@ struct AgentRunPendingInstruction: Equatable, Identifiable, ExpressibleByStringL
 
     let id: UUID
     let payload: Payload
+    /// A zero-write ACP steering conversion can include interrupted provider input without
+    /// changing the original composer snapshot used for recovery.
+    struct PreparedProviderInput: Equatable {
+        let text: String
+        let skipsSlashExpansion: Bool
+    }
+
+    let deferredProviderInput: PreparedProviderInput?
     /// Retains the producer's original Stop generation across terminal follow-up handoffs.
     let stopFence: AgentRunStartStopFence?
 
@@ -91,7 +99,7 @@ struct AgentRunPendingInstruction: Equatable, Identifiable, ExpressibleByStringL
         case let .materialized(providerText, _, _):
             providerText
         case let .deferredLocalComposer(turn):
-            turn.composedBaseText
+            deferredProviderInput?.text ?? turn.composedBaseText
         }
     }
 
@@ -109,7 +117,7 @@ struct AgentRunPendingInstruction: Equatable, Identifiable, ExpressibleByStringL
         case let .materialized(_, _, skipsSlashExpansion):
             skipsSlashExpansion
         case let .deferredLocalComposer(turn):
-            turn.skipsSlashExpansion
+            deferredProviderInput?.skipsSlashExpansion ?? turn.skipsSlashExpansion
         }
     }
 
@@ -126,14 +134,20 @@ struct AgentRunPendingInstruction: Equatable, Identifiable, ExpressibleByStringL
         deferredComposerTurn != nil
     }
 
+    var providerTaggedFileAttachments: [AgentTaggedFileAttachment] {
+        deferredProviderInput == nil ? (deferredComposerTurn?.taggedFileAttachments ?? []) : []
+    }
+
     init(
         id: UUID = UUID(),
         payload: Payload,
-        stopFence: AgentRunStartStopFence? = nil
+        stopFence: AgentRunStartStopFence? = nil,
+        deferredProviderInput: PreparedProviderInput? = nil
     ) {
         self.id = id
         self.payload = payload
         self.stopFence = stopFence
+        self.deferredProviderInput = deferredProviderInput
     }
 
     init(
@@ -144,6 +158,7 @@ struct AgentRunPendingInstruction: Equatable, Identifiable, ExpressibleByStringL
         self.id = id
         payload = .deferredLocalComposer(deferredTurn)
         self.stopFence = stopFence
+        deferredProviderInput = nil
     }
 
     init(
@@ -160,6 +175,7 @@ struct AgentRunPendingInstruction: Equatable, Identifiable, ExpressibleByStringL
             skipsSlashExpansion: skipsSlashExpansion
         )
         self.stopFence = stopFence
+        deferredProviderInput = nil
     }
 
     static func deferredLocalComposer(
@@ -171,7 +187,7 @@ struct AgentRunPendingInstruction: Equatable, Identifiable, ExpressibleByStringL
     }
 
     func retainingStopFence(_ fence: AgentRunStartStopFence) -> Self {
-        Self(id: id, payload: payload, stopFence: fence)
+        Self(id: id, payload: payload, stopFence: fence, deferredProviderInput: deferredProviderInput)
     }
 
     init(stringLiteral value: String) {
@@ -187,6 +203,7 @@ struct AgentRunPendingInstruction: Equatable, Identifiable, ExpressibleByStringL
     static func == (lhs: Self, rhs: Self) -> Bool {
         if lhs.isDeferredLocalComposer || rhs.isDeferredLocalComposer {
             return lhs.id == rhs.id && lhs.payload == rhs.payload && lhs.stopFence == rhs.stopFence
+                && lhs.deferredProviderInput == rhs.deferredProviderInput
         }
         return lhs.payload == rhs.payload && lhs.stopFence == rhs.stopFence
     }

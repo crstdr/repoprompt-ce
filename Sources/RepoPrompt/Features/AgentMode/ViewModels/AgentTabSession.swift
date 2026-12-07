@@ -756,6 +756,12 @@ final class AgentTabSession: ObservableObject {
         let id: UUID
         let turn: AgentQueuedComposerTurn
         var writeAttempted = false
+        var promotedAcceptance: AgentSessionQueuedComposerRuntime.AcceptedTurn?
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.id == rhs.id && lhs.turn == rhs.turn && lhs.writeAttempted == rhs.writeAttempted
+                && lhs.promotedAcceptance?.userItem.id == rhs.promotedAcceptance?.userItem.id
+        }
     }
 
     var continuationOwnedQueuedTurns: [InFlightQueuedComposerTurn] = [] {
@@ -802,6 +808,7 @@ final class AgentTabSession: ObservableObject {
     var pendingHydratedComposerQueueRecovery: [AgentPersistedQueuedComposerTurn] = []
 
     func resetComposerQueueRecoveryAndDispositionState() {
+        continuationOwnedQueuedTurns.removeAll()
         queuedComposerDispositions.removeAll()
         persistedComposerQueueRecoveryIDsOnDisk.removeAll()
         pendingPreDispatchMaterializedUserItemIDs.removeAll()

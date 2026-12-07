@@ -2119,6 +2119,10 @@ final class AgentComposerQueueTests: XCTestCase {
         private(set) var startedTurns: [StartedTurn] = []
         private(set) var hasActiveThread = false
         var failStartTurnError: Error?
+        var failSteerTurnError: Error?
+        var beforeStartTurn: (() -> Void)?
+        var beforeReadThreadSnapshot: (() async -> Void)?
+        private(set) var steerAttempts = 0
 
         var events: AsyncStream<CodexNativeSessionController.Event> {
             AsyncStream { _ in }
@@ -2149,7 +2153,8 @@ final class AgentComposerQueueTests: XCTestCase {
             includeTurns _: Bool,
             timeout _: TimeInterval?
         ) async throws -> CodexNativeSessionController.ThreadSnapshot {
-            CodexNativeSessionController.ThreadSnapshot(
+            await beforeReadThreadSnapshot?()
+            return CodexNativeSessionController.ThreadSnapshot(
                 conversationID: "thread-recording",
                 rolloutPath: nil,
                 model: nil,
@@ -2170,6 +2175,7 @@ final class AgentComposerQueueTests: XCTestCase {
             reasoningEffort _: String?,
             serviceTier _: String?
         ) async throws -> CodexTurnStartReceipt {
+            beforeStartTurn?()
             if let failStartTurnError {
                 throw failStartTurnError
             }
@@ -2182,7 +2188,9 @@ final class AgentComposerQueueTests: XCTestCase {
             attachments _: [AgentFileAttachment],
             expectedTurnID: String
         ) async throws -> CodexTurnSteerReceipt {
-            CodexTurnSteerReceipt(acceptedTurnID: expectedTurnID)
+            steerAttempts += 1
+            if let failSteerTurnError { throw failSteerTurnError }
+            return CodexTurnSteerReceipt(acceptedTurnID: expectedTurnID)
         }
 
         func interruptUserTurn(expectedTurnID: String) async throws -> CodexTurnInterruptReceipt {
@@ -2253,6 +2261,7 @@ final class AgentComposerQueueTests: XCTestCase {
         )
         _ = try await prompt.workspaceFileContextStore.loadRoot(path: root.path)
         vm.promptManager = prompt
+        if codexController != nil { api.isCodexConnected = true }
         addTeardownBlock {
             _ = prompt
             _ = api
@@ -2533,6 +2542,139 @@ final class AgentComposerQueueTests: XCTestCase {
         XCTAssertEqual(session.pendingTaggedFileAttachments.map(\.relativePath), ["Sources/Guide.swift"])
     }
 
+    func testOrdinarySteeringStopPreservesDetachedDraftWithoutTouchingReplacementTab() {
+        let (vm, scope, session) = makeScopeWithSession()
+        let service = vm.runService
+        func queue(_ text: String) {
+            session.pendingClaudeSteeringInstructions = [.init(
+                id: UUID(), targetRunID: nil, targetRunAttemptID: nil,
+                providerText: text, attachments: [], taggedFileAttachments: [], draftText: text,
+                optimisticUserItemID: nil, createdAt: Date(), supersedingProtectedTurnIDs: []
+            )]
+        }
+        queue("Detached local steer")
+        scope.replaceSessions([:])
+        service.withdrawQueuedWorkForManagedStop(tabID: session.tabID, session: session)
+        XCTAssertEqual(scope.drafts.pendingTabDrafts[session.tabID], "Detached local steer")
+
+        let replacement = AgentTabSession(tabID: session.tabID)
+        replacement.draftText = "Replacement draft"
+        scope.replaceSessions([replacement.tabID: replacement])
+        let existingPendingDraft = scope.drafts.pendingTabDrafts[session.tabID]
+        queue("Stale local steer")
+        service.withdrawQueuedWorkForManagedStop(tabID: session.tabID, session: session)
+        XCTAssertEqual(replacement.draftText, "Replacement draft")
+        XCTAssertEqual(scope.drafts.pendingTabDrafts[session.tabID], existingPendingDraft)
+    }
+
+    func testPromotedStructuredClaudeSteeringStopRestoresTagsAndWorkflowWithoutOrphanRow() async throws {
+        let (root, vm, tabID, session) = try await makeWorkspaceFixture(files: ["Sources/Guide.swift": "let guideMarker = 42\n"])
+        defer { try? FileManager.default.removeItem(at: root) }
+        session.selectedAgent = .claudeCode
+        session.installRunID(UUID())
+        session.beginRunAttempt(source: "promoted-steering-stop")
+        session.runState = .running
+        session.isMCPInstructionDispatchInProgress = true
+        let tag = makeTaggedFile("Sources/Guide.swift")
+        let workflow = AgentWorkflow.review.definition
+
+        for inputKind in ["tag", "workflow"] {
+            session.pendingTaggedFileAttachments = inputKind == "tag" ? [tag] : []
+            vm.selectWorkflow(inputKind == "workflow" ? workflow : nil, tabID: tabID)
+            vm.storeDraftText(for: tabID, "")
+            XCTAssertEqual(vm.enqueueComposerMessage(tabID: tabID), .queued)
+            let id = try XCTUnwrap(session.pendingInstructions.first?.id)
+            vm.storeDraftText(for: tabID, "Newer draft")
+            XCTAssertEqual(vm.promoteQueuedComposerMessageToSteer(tabID: tabID, id: id), .submitted)
+            await vm.runtimeSessionStore.continuation.drainPendingStarts(for: session)
+            let rowID = try XCTUnwrap(session.pendingPreDispatchMaterializedUserItemIDs[id])
+            XCTAssertEqual(session.unattemptedPersistedComposerQueueRecovery.map(\.id), [id])
+            let output = AgentChatItem.assistant("Trailing output", sequenceIndex: session.nextSequenceIndex)
+            session.appendItem(output)
+
+            vm.runService.withdrawQueuedWorkForManagedStop(tabID: tabID, session: session)
+            XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty)
+            XCTAssertTrue(session.continuationOwnedQueuedTurns.isEmpty)
+            XCTAssertTrue(session.pendingPreDispatchMaterializedUserItemIDs.isEmpty)
+            XCTAssertFalse(session.items.contains { $0.id == rowID })
+            XCTAssertTrue(session.items.contains { $0.id == output.id })
+            XCTAssertFalse(session.automationTurnAudit.contains { $0.turnID == rowID })
+            XCTAssertEqual(vm.draftRuntime.text(for: tabID), "Newer draft")
+            XCTAssertEqual(session.pendingTaggedFileAttachments, inputKind == "tag" ? [tag] : [])
+            XCTAssertEqual(session.selectedWorkflow, inputKind == "workflow" ? workflow : nil)
+            XCTAssertTrue(vm.canPromoteQueuedComposerMessage(for: session))
+        }
+    }
+
+    func testPromotedClaudeSteeringLeadingStaleAttemptSettlesAndRestoresOriginalInput() async throws {
+        let (root, vm, tabID, session) = try await makeWorkspaceFixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        session.selectedAgent = .claudeCode
+        session.installRunID(UUID())
+        session.beginRunAttempt(source: "old-steering-attempt")
+        session.runState = .running
+        session.isMCPInstructionDispatchInProgress = true
+        let workflow = AgentWorkflow.review.definition
+        vm.selectWorkflow(workflow, tabID: tabID)
+        vm.storeDraftText(for: tabID, "Old queued input")
+        XCTAssertEqual(vm.enqueueComposerMessage(tabID: tabID), .queued)
+        let id = try XCTUnwrap(session.pendingInstructions.first?.id)
+        XCTAssertEqual(vm.promoteQueuedComposerMessageToSteer(tabID: tabID, id: id), .submitted)
+        let rowID = try XCTUnwrap(session.pendingPreDispatchMaterializedUserItemIDs[id])
+        vm.storeDraftText(for: tabID, "New input")
+        session.beginRunAttempt(source: "successor-steering-attempt")
+        session.isMCPInstructionDispatchInProgress = false
+        let accepted = await vm.runService.submitQueuedClaudeSteeringIfSupported(session: session)
+        XCTAssertTrue(accepted)
+        await session.claudeSteeringFlushTask?.task.value
+        XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty)
+        XCTAssertTrue(session.continuationOwnedQueuedTurns.isEmpty)
+        XCTAssertTrue(session.pendingPreDispatchMaterializedUserItemIDs.isEmpty)
+        XCTAssertFalse(session.items.contains { $0.id == rowID })
+        XCTAssertTrue(session.unattemptedPersistedComposerQueueRecovery.isEmpty)
+        XCTAssertEqual(session.selectedWorkflow, workflow)
+        XCTAssertEqual(vm.draftRuntime.text(for: tabID), "Old queued input\nNew input")
+        XCTAssertTrue(vm.canPromoteQueuedComposerMessage(for: session))
+    }
+
+    func testPromotedClaudeSteeringAttemptRetiredWhileWaitingForMCPIdleSettlesProducer() async throws {
+        let (root, vm, tabID, session) = try await makeWorkspaceFixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        session.selectedAgent = .claudeCode
+        session.installRunID(UUID())
+        session.beginRunAttempt(source: "steering-before-MCP-idle")
+        session.runState = .running
+        session.isMCPInstructionDispatchInProgress = true
+        let entered = AgentSessionLinkStopSignal<Void>()
+        let release = AgentSessionLinkStopSignal<Void>()
+        vm.test_beforeACPToolIdleWait = {
+            entered.finish(())
+            await release.value()
+        }
+        defer { vm.test_beforeACPToolIdleWait = nil
+            release.finish(())
+        }
+        vm.storeDraftText(for: tabID, "Queued input")
+        XCTAssertEqual(vm.enqueueComposerMessage(tabID: tabID), .queued)
+        let id = try XCTUnwrap(session.pendingInstructions.first?.id)
+        XCTAssertEqual(vm.promoteQueuedComposerMessageToSteer(tabID: tabID, id: id), .submitted)
+        let rowID = try XCTUnwrap(session.pendingPreDispatchMaterializedUserItemIDs[id])
+        let accepted = await vm.runService.submitQueuedClaudeSteeringIfSupported(session: session)
+        XCTAssertTrue(accepted)
+        await entered.value()
+        let flush = try XCTUnwrap(session.claudeSteeringFlushTask?.task)
+        session.beginRunAttempt(source: "steering-replacement")
+        vm.storeDraftText(for: tabID, "Newer draft")
+        release.finish(())
+        await flush.value
+        XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty)
+        XCTAssertTrue(session.continuationOwnedQueuedTurns.isEmpty)
+        XCTAssertTrue(session.pendingPreDispatchMaterializedUserItemIDs.isEmpty)
+        XCTAssertFalse(session.items.contains { $0.id == rowID })
+        XCTAssertEqual(vm.draftRuntime.text(for: tabID), "Queued input\nNewer draft")
+        XCTAssertTrue(vm.canPromoteQueuedComposerMessage(for: session))
+    }
+
     /// Area 3: Crash/restart recovery lifecycle, durable pre-write retirement, phantom-row exclusion, workflow-only recovery & slash separation.
     func testCrashRestartRecoveryDurablePreWriteRetirementPhantomExclusionAndWorkflowSeparation() async throws {
         let (root, vm, tabID, session) = try await makeWorkspaceFixture()
@@ -2761,6 +2903,88 @@ final class AgentComposerQueueTests: XCTestCase {
         ]
         vm.runService.withdrawQueuedWorkForManagedStop(tabID: tabID, session: session)
         XCTAssertEqual(scope.drafts.text(for: tabID), "Queued FollowUp\nACP Steer\nExisting")
+    }
+
+    func testPromotedCodexSteerFallbackKeepsDeferredRecoveryUntilPhysicalStart() async throws {
+        let controller = RecordingCodexQueueController()
+        let (root, vm, tabID, session) = try await makeWorkspaceFixture(codexController: controller)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let scope = vm.runtimeSessionStore
+        session.selectedAgent = .codexExec
+        session.runState = .running
+        _ = try await controller.startOrResume(existing: nil, baseInstructions: "test")
+        session.codexController = controller
+        session.codexControllerPermissionProfile = session.permissionProfile
+        session.codexControllerTaskLabelKind = session.mcpControlContext?.taskLabelKind
+        session.codexControllerWorkspacePaths = .uniform(root.path)
+        session.codexControllerFeatureState = .init(
+            computerUseEnabled: false, goalSupportEnabled: CodexGoalSupport.isEnabled,
+            reasoningSummariesEnabled: CodexReasoningSummaries.isEnabled, memoriesEnabled: CodexMemories.isEnabled
+        )
+        session.codexConversationID = "thread-recording"
+        let runID = UUID()
+        session.installRunID(runID)
+        let ownership = session.beginRunAttempt(source: "promoted-codex-fallback")
+        session.codexAuthoritativeActiveTurn = .init(
+            threadID: "thread-recording", turnID: "turn-1", turnKind: .user,
+            controllerInstanceID: ObjectIdentifier(controller), controllerGeneration: session.codexControllerGeneration,
+            runID: runID, runAttemptID: ownership.attemptID
+        )
+        controller.failSteerTurnError = CodexTurnSteerError.noActiveTurn(
+            .init(method: "turn/steer", code: nil, message: "no active turn", data: nil)
+        )
+        let releaseSnapshot = AgentSessionLinkStopSignal<Void>()
+        var snapshotEntered = false
+        controller.beforeReadThreadSnapshot = { [weak controller] in
+            guard controller?.steerAttempts == 1 else { return }
+            snapshotEntered = true
+            await releaseSnapshot.value()
+        }
+        defer { controller.beforeReadThreadSnapshot = nil
+            releaseSnapshot.finish(())
+        }
+        let workspaceID = try XCTUnwrap(session.persistentSessionBindingIdentity?.workspaceID)
+        let workspace = WorkspaceModel(id: workspaceID, name: "Promoted Codex", repoPaths: [root.path])
+        var saved: [AgentSession] = []
+        scope.persistence.composition = .init(
+            workspace: { workspace }, workspaceWithID: { $0 == workspaceID ? workspace : nil },
+            displayName: { _ in "Promoted Codex" }, isSuppressed: { false }, bypassesSuppression: { true },
+            isPreparedSavedHost: { true }, saveAdmission: { _ in nil }, creationIsCurrent: { _ in true },
+            admitBinding: { $0.activeAgentSessionID.map { .init(sessionID: $0, creation: nil) } }
+        )
+        scope.persistence.saver = { payload, _, _ in
+            saved.append(payload)
+            return root.appendingPathComponent("\(payload.id)-\(saved.count).json")
+        }
+        vm.storeDraftText(for: tabID, "Promoted input")
+        XCTAssertEqual(vm.enqueueComposerMessage(tabID: tabID), .queued)
+        let entry = try XCTUnwrap(session.codexFallbackQueue.first)
+        await scope.persistence.flushSave(for: tabID)
+        XCTAssertTrue(session.persistedComposerQueueRecoveryIDsOnDisk.contains(entry.id))
+        XCTAssertEqual(vm.promoteQueuedComposerMessageToSteer(tabID: tabID, id: entry.id), .submitted)
+        try await AsyncTestWait.waitUntil("promoted Codex fallback", timeout: 5) {
+            controller.steerAttempts == 1 && session.codexFallbackQueue.first?.id == entry.id
+                && session.continuationOwnedQueuedTurns.isEmpty && snapshotEntered
+        }
+        XCTAssertEqual(session.codexFallbackQueue.first?.deferredComposerTurn, entry.deferredComposerTurn)
+        XCTAssertFalse(session.items.contains { $0.kind == .user })
+        XCTAssertTrue(session.pendingPreDispatchMaterializedUserItemIDs.isEmpty)
+        await scope.persistence.flushSave(for: tabID)
+        XCTAssertEqual(saved.last?.pendingComposerQueueRecovery?.map(\.id), [entry.id])
+        let persistedTranscript = try XCTUnwrap(saved.last?.transcript)
+        XCTAssertFalse(AgentTranscriptIO.workingSourceItems(from: persistedTranscript).contains { $0.kind == .user })
+        controller.beforeStartTurn = {
+            XCTAssertFalse(session.persistedComposerQueueRecoveryIDsOnDisk.contains(entry.id))
+            XCTAssertFalse(saved.last?.pendingComposerQueueRecovery?.contains { $0.id == entry.id } == true)
+        }
+        defer { controller.beforeStartTurn = nil }
+        releaseSnapshot.finish(())
+        try await AsyncTestWait.waitUntil("fallback physically started", timeout: 5) {
+            controller.startedTurns.count == 1
+        }
+        XCTAssertEqual(controller.startedTurns.count, 1)
+        XCTAssertEqual(session.items.count(where: { $0.kind == .user }), 1)
+        XCTAssertTrue(session.isQueuedComposerWriteAttempted(id: entry.id))
     }
 
     /// Area 5: Production-composed (non-test-override!) Codex deferred augmentation + physical dispatch + hook-gate admission.
@@ -3217,8 +3441,8 @@ final class AgentComposerQueueTests: XCTestCase {
         XCTAssertFalse(savedPayloads.last?.pendingComposerQueueRecovery?.contains(where: { $0.id == queuedID2 }) == true)
     }
 
-    /// Blocker 4 + Unresolved 1: Canonical refusal during `Send now` restores the promoted draft
-    /// exactly once (never double-restored), releases claim + ownership, and clears pre-dispatch state.
+    /// Canonical refusal must recover independently queued and typed identical text, even when
+    /// concurrent transcript publication invalidates the ordinary optimistic rollback receipt.
     func testSendNowCanonicalSynchronousRefusalRestoresDraftExactlyOnceAndReleasesOwnership() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("CanonicalSendNow-\(UUID().uuidString)")
         let workspaceDirectory = root.appendingPathComponent("saved", isDirectory: true)
@@ -3280,39 +3504,48 @@ final class AgentComposerQueueTests: XCTestCase {
         session.selectedAgent = .claudeCode
         session.runState = .running
 
-        vm.storeDraftText(for: tabID, "Canonical promoted turn")
-        XCTAssertEqual(vm.enqueueComposerMessage(tabID: tabID), .queued)
-        let promotedID = try XCTUnwrap(session.pendingInstructions.first?.id)
-        session.runState = .completed
+        for appendConcurrentOutput in [false, true] {
+            _ = vm.draftRuntime.loadSnapshot(tabID: tabID)
+            session.runState = .running
+            vm.storeDraftText(for: tabID, "A")
+            XCTAssertEqual(vm.enqueueComposerMessage(tabID: tabID), .queued)
+            let promotedID = try XCTUnwrap(session.pendingInstructions.first?.id)
+            vm.storeDraftText(for: tabID, "A")
+            session.runState = .completed
 
-        // Revoke the submit claim right when `acceptTurn` appends the `.user` row, forcing
-        // `dispatchCanonicalPreparedTurn` -> `submitCanonicalTurn` synchronous `.refused(recovered: true)`.
-        let previousObserver = session.onSourceItemsChanged
-        var revokedOnce = false
-        session.onSourceItemsChanged = { targetSession, mutation in
-            previousObserver?(targetSession, mutation)
-            if !revokedOnce {
-                revokedOnce = true
-                targetSession.activeComposerSubmitAttempt = nil
+            let previousObserver = session.onSourceItemsChanged
+            var revokedOnce = false
+            var concurrentOutputID: UUID?
+            session.onSourceItemsChanged = { targetSession, mutation in
+                previousObserver?(targetSession, mutation)
+                if !revokedOnce {
+                    revokedOnce = true
+                    targetSession.activeComposerSubmitAttempt = nil
+                    if appendConcurrentOutput {
+                        let output = AgentChatItem.assistant("Concurrent output", sequenceIndex: targetSession.nextSequenceIndex)
+                        concurrentOutputID = output.id
+                        targetSession.appendItem(output)
+                    }
+                }
             }
+            let result = vm.promoteQueuedComposerMessageToSteer(tabID: tabID, id: promotedID)
+            session.onSourceItemsChanged = previousObserver
+            guard case .blocked = result else {
+                return XCTFail("Expected synchronous canonical refusal on revoked publication claim, got \(result)")
+            }
+            XCTAssertTrue(revokedOnce)
+            XCTAssertFalse(session.isComposerSubmissionInFlight)
+            XCTAssertTrue(session.continuationOwnedQueuedTurns.isEmpty)
+            XCTAssertTrue(session.pendingPreDispatchMaterializedUserItemIDs.isEmpty)
+            XCTAssertEqual(session.queuedComposerDisposition(for: promotedID), .queued)
+            XCTAssertEqual(session.items.map(\.id), concurrentOutputID.map { [$0] } ?? [])
+            XCTAssertTrue(session.automationTurnAudit.isEmpty)
+            let snapshot = AgentSessionTranscriptRefreshRuntime.prepareSave(
+                for: session, isActiveOwnedForSave: true, perfRecorder: NoopAgentModePerfRecorder(), diagnosticPresentationID: "canonical-refusal"
+            )
+            XCTAssertFalse(AgentTranscriptIO.workingSourceItems(from: snapshot.snapshot.transcript).contains { $0.kind == .user })
+            XCTAssertEqual(vm.draftRuntime.text(for: tabID), "A\nA", "Both independent inputs must survive exactly once")
         }
-        defer { session.onSourceItemsChanged = previousObserver }
-
-        let result = vm.promoteQueuedComposerMessageToSteer(tabID: tabID, id: promotedID)
-        guard case .blocked = result else {
-            return XCTFail("Expected synchronous canonical refusal on revoked publication claim, got \(result)")
-        }
-        XCTAssertTrue(revokedOnce)
-        XCTAssertFalse(session.isComposerSubmissionInFlight)
-        XCTAssertTrue(session.continuationOwnedQueuedTurns.isEmpty)
-        XCTAssertTrue(session.pendingPreDispatchMaterializedUserItemIDs.isEmpty)
-        XCTAssertEqual(session.queuedComposerDisposition(for: promotedID), .queued)
-        XCTAssertTrue(session.items.isEmpty, "Canonical refusal must roll back the materialized .user row")
-        XCTAssertEqual(
-            vm.draftRuntime.text(for: tabID),
-            "Canonical promoted turn",
-            "Canonical refusal during Send now must restore promoted draft exactly once, never twice"
-        )
     }
 
     /// Blocker 5: Refused `wait_for_instruction` delivery AFTER durable retirement succeeds
@@ -3437,10 +3670,15 @@ final class AgentComposerQueueTests: XCTestCase {
         // (d) In-place persistent-session rebind clears prior recovery & disposition state cleanly.
         let attemptedPriorID = UUID()
         session.markQueuedComposerWriteAttempted(id: attemptedPriorID)
+        let priorOwnerID = UUID()
+        session.registerContinuationOwnedQueuedTurn(id: priorOwnerID, turn: makeDeferredTurn("Previous binding"))
+        session.installPersistentSessionBinding(session.persistentSessionBindingIdentity)
+        XCTAssertEqual(session.continuationOwnedQueuedTurns.map(\.id), [priorOwnerID])
         let workspaceID = try XCTUnwrap(session.persistentSessionBindingIdentity?.workspaceID)
         session.installPersistentSessionBinding(.init(tabID: tabID, sessionID: UUID(), workspaceID: workspaceID))
         XCTAssertTrue(session.persistedQueuedComposerRecovery.isEmpty, "In-place session rebind must clear prior session recovery state")
         XCTAssertTrue(session.persistedComposerQueueRecoveryIDsOnDisk.isEmpty)
+        XCTAssertTrue(session.continuationOwnedQueuedTurns.isEmpty)
         XCTAssertEqual(session.queuedComposerDisposition(for: attemptedPriorID), .queued, "In-place session rebind must clear prior session dispositions")
     }
 
@@ -3471,6 +3709,15 @@ final class AgentComposerQueueTests: XCTestCase {
             AgentSessionQueuedComposerRuntime.workflowOnlyFallbackDraftLine(for: workflowA),
             "Earlier withdrawn workflow-only request must be preserved in draft rather than dropped"
         )
+
+        let hydrated = vm.session(for: UUID())
+        hydrated.adoptPersistedComposerQueueRecovery([
+            .init(id: UUID(), rawDraftText: "", workflowID: workflowA.id),
+            .init(id: UUID(), rawDraftText: "", workflowID: workflowB.id)
+        ])
+        AgentSessionHydrationRuntime.restoreAdoptedComposerQueueRecoveryIfNeeded(for: hydrated, scope: scope)
+        XCTAssertEqual(hydrated.selectedWorkflow, session.selectedWorkflow)
+        XCTAssertEqual(scope.drafts.text(for: hydrated.tabID), vm.draftRuntime.text(for: tabID))
 
         // (b) Competing transfer mismatch cannot steal a materialized instruction reserved by another active transfer.
         let mcpInstruction = AgentRunPendingInstruction.providerOnly("Reserved MCP direction")

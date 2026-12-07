@@ -215,27 +215,45 @@ final class AgentRunDispatchObservation: Equatable {
     private let onBeginAttempt: (@MainActor () -> Void)?
     private let onConfirmNotAttempted: (@MainActor () -> Void)?
     private let onSettled: (@MainActor (Outcome) -> Void)?
+    typealias PromotionDestination = @MainActor (AgentRunPendingInstruction) -> Void
+    private var settlePromotion: (@MainActor (AgentRunStartStopFence?, PromotionDestination) -> Bool)?
     private var attempted = false
-    private var settled = false
+    private var settledOutcome: Outcome?
+
+    private var settled: Bool {
+        settledOutcome != nil
+    }
+
+    let promotedQueueID: UUID?
+
+    var ownsPromotedTurn: Bool {
+        promotedQueueID != nil
+    }
 
     init(
         beforePhysicalWrite: (@MainActor () async -> Bool)? = nil,
         onBeginAttempt: (@MainActor () -> Void)? = nil,
         onConfirmNotAttempted: (@MainActor () -> Void)? = nil,
-        onSettled: (@MainActor (Outcome) -> Void)? = nil
+        onSettled: (@MainActor (Outcome) -> Void)? = nil,
+        promotedQueueID: UUID? = nil,
+        settlePromotion: (@MainActor (AgentRunStartStopFence?, PromotionDestination) -> Bool)? = nil
     ) {
         self.beforePhysicalWrite = beforePhysicalWrite
         self.onBeginAttempt = onBeginAttempt
         self.onConfirmNotAttempted = onConfirmNotAttempted
         self.onSettled = onSettled
+        self.settlePromotion = settlePromotion
+        self.promotedQueueID = promotedQueueID
     }
 
     /// Optional async pre-write fence (e.g. durable retirement of persisted restart-recovery
     /// records before the physical provider write). Returns `false` if pre-write retirement fails
     /// so callers refuse before attempting any transport write.
     func preparePhysicalWrite() async -> Bool {
+        guard !settled else { return false }
         guard let beforePhysicalWrite else { return true }
-        return await beforePhysicalWrite()
+        let prepared = await beforePhysicalWrite()
+        return prepared && !settled
     }
 
     func beginAttempt() {
@@ -246,7 +264,7 @@ final class AgentRunDispatchObservation: Equatable {
 
     func confirmDispatch() {
         guard !settled else { return }
-        settled = true
+        settledOutcome = .dispatched
         onSettled?(.dispatched)
         sink.resolve(.delivered(.runStarted))
     }
@@ -254,7 +272,7 @@ final class AgentRunDispatchObservation: Equatable {
     /// Use only when the transport guarantees that this input did not reach its write boundary.
     func confirmNotAttempted() {
         guard !settled else { return }
-        settled = true
+        settledOutcome = .notAttempted
         attempted = false
         onConfirmNotAttempted?()
         onSettled?(.notAttempted)
@@ -264,12 +282,26 @@ final class AgentRunDispatchObservation: Equatable {
     func finish() {
         guard !settled else { return }
         if attempted {
-            settled = true
+            settledOutcome = .unconfirmed
             onSettled?(.unconfirmed)
             sink.resolve(.unconfirmed(message: "Initial provider dispatch was not confirmed."))
         } else {
             confirmNotAttempted()
         }
+    }
+
+    /// A producer with definitive non-delivery proof may return a promoted input to a
+    /// deferred queue or to the composer, even if the transport already settled its receipt.
+    @discardableResult
+    func settleUnattemptedPromotion(
+        stopFence: AgentRunStartStopFence? = nil,
+        destination: @escaping PromotionDestination
+    ) -> Bool {
+        guard let settlePromotion else { return false }
+        self.settlePromotion = nil
+        confirmNotAttempted()
+        guard settledOutcome == .notAttempted else { return false }
+        return settlePromotion(stopFence, destination)
     }
 
     func outcome() async -> Outcome {

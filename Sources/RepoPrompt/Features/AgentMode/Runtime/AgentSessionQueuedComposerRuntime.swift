@@ -265,7 +265,7 @@ final class AgentSessionQueuedComposerRuntime {
         outcome.dispatchObservation = dispatchObservation
         let nativeOutcome = await start(
             .init(
-                skipsSlashExpansion: turn.skipsSlashExpansion,
+                skipsSlashExpansion: instruction.skipsSlashExpansion,
                 stopFence: stopFence,
                 localComposerCandidate: accepted.localComposerCandidate,
                 initialUserItemID: accepted.userItem.id,
@@ -308,6 +308,90 @@ final class AgentSessionQueuedComposerRuntime {
             session.clearPreDispatchMaterializedUserItem(queueID: instruction.id)
             session.settleLocalComposerOrigin(accepted.localComposerCandidate, disposition: .retained)
             outcome.deferredTurnRestorationEntry = nil
+        }
+    }
+
+    /// The original queued snapshot remains owned until the source producer either writes or
+    /// explicitly relinquishes it. A zero-write receipt alone is not a destination.
+    func makePromotedDispatchObservation(id: UUID, session: AgentTabSession) -> AgentRunDispatchObservation {
+        let binding = session.persistentSessionBindingIdentity
+        return AgentRunDispatchObservation(
+            beforePhysicalWrite: { [weak self, weak session] in
+                guard let self, let session,
+                      session.persistentSessionBindingIdentity == binding,
+                      session.continuationOwnedQueuedTurns.contains(where: { $0.id == id }) else { return false }
+                return await retireQueuedComposerRecoveryBeforeWrite(id: id, session: session)
+            },
+            onBeginAttempt: { [weak self, weak session] in
+                guard let self, let session, session.persistentSessionBindingIdentity == binding,
+                      session.continuationOwnedQueuedTurns.contains(where: { $0.id == id }) else { return }
+                session.markQueuedComposerWriteAttempted(id: id)
+                session.isDirty = true
+                scope?.persistence.scheduleSave(for: session)
+            },
+            onConfirmNotAttempted: { [weak self, weak session] in
+                guard let self, let session, session.persistentSessionBindingIdentity == binding,
+                      let owned = session.continuationOwnedQueuedTurns.first(where: { $0.id == id }) else { return }
+                session.revertQueuedComposerToQueuedOnProvenNotAttempted(id: id)
+                if let acceptance = owned.promotedAcceptance {
+                    session.registerPreDispatchMaterializedUserItem(queueID: id, userItemID: acceptance.userItem.id)
+                }
+                scope?.persistence.scheduleSave(for: session)
+            },
+            onSettled: { [weak self, weak session] outcome in
+                guard outcome != .notAttempted, let self, let session,
+                      session.persistentSessionBindingIdentity == binding,
+                      let owned = session.releaseContinuationOwnedQueuedTurn(id: id) else { return }
+                session.markQueuedComposerWriteAttempted(id: id)
+                session.settleLocalComposerOrigin(owned.promotedAcceptance?.localComposerCandidate, disposition: .retained)
+                scope?.presentation.bindingChanged(session)
+                scope?.persistence.scheduleSave(for: session)
+                scope?.presentation.requestUIRefresh(for: session, urgent: true)
+            },
+            promotedQueueID: id,
+            settlePromotion: { [weak self, weak session] stopFence, destination in
+                guard let self, let session, session.persistentSessionBindingIdentity == binding else { return false }
+                return settleUnattemptedPromotion(id: id, session: session, stopFence: stopFence, destination: destination)
+            }
+        )
+    }
+
+    private func settleUnattemptedPromotion(
+        id: UUID, session: AgentTabSession, stopFence: AgentRunStartStopFence?,
+        destination: AgentRunDispatchObservation.PromotionDestination
+    ) -> Bool {
+        guard let owner = scope, owner.sessions[session.tabID] === session,
+              session.queuedComposerDisposition(for: id) == .queued,
+              let owned = session.continuationOwnedQueuedTurns.first(where: { $0.id == id }) else { return false }
+        let binding = session.persistentSessionBindingIdentity
+        if let accepted = owned.promotedAcceptance {
+            if let index = session.items.firstIndex(where: { $0.id == accepted.userItem.id && $0.kind == .user }) {
+                _ = session.removeItem(at: index)
+                owner.turnTiming.rollbackAgentTurnUserAnchor(accepted.anchorRollback, session: session)
+            }
+            AgentSessionTranscriptRefreshRuntime.discardUndispatchedRequest(accepted.userItem.id, from: session)
+            session.automationTurnAudit.removeAll { $0.turnID == accepted.userItem.id }
+            session.settleLocalComposerOrigin(accepted.localComposerCandidate, disposition: .rolledBack)
+        }
+        guard owner.sessions[session.tabID] === session, session.persistentSessionBindingIdentity == binding else { return false }
+        destination(.init(deferredTurn: owned.turn, id: id, stopFence: stopFence))
+        guard owner.sessions[session.tabID] === session, session.persistentSessionBindingIdentity == binding else { return true }
+        session.clearPreDispatchMaterializedUserItem(queueID: id)
+        session.releaseContinuationOwnedQueuedTurn(id: id)
+        session.isDirty = true
+        owner.presentation.bindingChanged(session)
+        owner.persistence.scheduleSave(for: session)
+        owner.presentation.requestUIRefresh(for: session, urgent: true)
+        return true
+    }
+
+    @discardableResult
+    func restoreUnattemptedPromotion(
+        _ observation: AgentRunDispatchObservation, session: AgentTabSession, message: String
+    ) -> Bool {
+        let binding = BindingFence(session: session)
+        return observation.settleUnattemptedPromotion { [self] instruction in
+            restoreQueuedInstructionsFIFO([instruction], to: session, expectedBinding: binding, message: message)
         }
     }
 
@@ -434,11 +518,23 @@ final class AgentSessionQueuedComposerRuntime {
         session.noteAcceptedTaskInput()
 
         let anchorRollback = owner.turnTiming.recordAgentTurnUserAnchor(for: session, userItem: userItem)
+        let promotedQueueID: UUID? = if case .ordinarySubmission = mode { preDispatchQueueID } else { nil }
         if let preDispatchQueueID {
             session.registerPreDispatchMaterializedUserItem(queueID: preDispatchQueueID, userItemID: userItem.id)
         }
+        if let promotedQueueID, let index = session.continuationOwnedQueuedTurns.firstIndex(where: { $0.id == promotedQueueID }) {
+            session.continuationOwnedQueuedTurns[index].promotedAcceptance = .init(
+                userItem: userItem, localComposerCandidate: nil, anchorRollback: anchorRollback
+            )
+        }
         session.appendItem(userItem)
-        if isLocalComposerInput, !isManagedTurn, !hasCodexAttemptID {
+        if let promotedQueueID,
+           !session.continuationOwnedQueuedTurns.contains(where: { $0.id == promotedQueueID })
+           || !session.items.contains(where: { $0.id == userItem.id })
+        {
+            return .init(userItem: userItem, localComposerCandidate: nil, anchorRollback: anchorRollback, abortedBeforeNotifications: true)
+        }
+        if isLocalComposerInput, !isManagedTurn, !hasCodexAttemptID, preDispatchQueueID == nil {
             session.composerStartCancellation?.recordOptimisticInput(
                 userItem.id, on: session, workflow: restorationSelectedWorkflow
             )
@@ -454,6 +550,11 @@ final class AgentSessionQueuedComposerRuntime {
             ? session.registerLocalComposerCandidate(itemID: userItem.id, at: session.items.count - 1)
             : nil
 
+        if let promotedQueueID, let index = session.continuationOwnedQueuedTurns.firstIndex(where: { $0.id == promotedQueueID }) {
+            session.continuationOwnedQueuedTurns[index].promotedAcceptance = .init(
+                userItem: userItem, localComposerCandidate: localComposerCandidate, anchorRollback: anchorRollback
+            )
+        }
         if onAfterAppendShouldAbort?(publicationStillOwnsRow) == true {
             return AcceptedTurn(
                 userItem: userItem,
@@ -543,6 +644,7 @@ final class AgentSessionQueuedComposerRuntime {
             return false
         }
         _ = session.removeItem(at: index)
+        AgentSessionTranscriptRefreshRuntime.discardUndispatchedRequest(accepted.userItem.id, from: session)
         owner.turnTiming.rollbackAgentTurnUserAnchor(accepted.anchorRollback, session: session)
         session.automationTurnAudit.removeAll { $0.turnID == accepted.userItem.id }
         session.settleLocalComposerOrigin(accepted.localComposerCandidate, disposition: .rolledBack)

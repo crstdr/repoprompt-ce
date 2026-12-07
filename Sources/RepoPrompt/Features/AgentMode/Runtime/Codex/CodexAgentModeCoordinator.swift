@@ -3158,6 +3158,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
               session.codexFallbackQueue[index].state == .queued,
               let turn = session.codexFallbackQueue[index].deferredComposerTurn
         else { return nil }
+        session.registerContinuationOwnedQueuedTurn(id: id, turn: turn)
         session.codexFallbackQueue.remove(at: index)
         session.isDirty = true
         presentationRuntime.bindingChanged(session)
@@ -3177,7 +3178,8 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         reason: CodexTurnFallbackDecision,
         controller: any CodexSessionControlling,
         stopFence: AgentRunStartStopFence,
-        launchFence: AgentProviderLaunchInput.DispatchFence?
+        launchFence: AgentProviderLaunchInput.DispatchFence?,
+        dispatchObservation: AgentRunDispatchObservation? = nil
     ) -> NativeSendOutcome {
         guard stopFence.permitsStart(of: session) else { return .stale(reason: "Codex queued fallback was invalidated by Stop.") }
         guard let threadID = session.codexConversationID,
@@ -3187,6 +3189,9 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             return .stale(reason: "Codex could not queue fallback delivery because its run lineage changed.")
         }
         let submission = fallbackSubmissionContext(context, text: text, attachments: attachments, stopFence: stopFence)
+        if let promotedID = dispatchObservation?.promotedQueueID, promotedID != submission.queueID {
+            return .stale(reason: "The promoted composer input does not match this fallback.")
+        }
         let externalInputFence = submission.externalInputFence ?? launchFence
         guard externalInputFence?.isCurrent() != false else {
             return .stale(reason: "The queued input's originating route changed before admission.")
@@ -3204,33 +3209,43 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             attempt.periodicProducerDispatchID = .codexFallback(queueID: submission.queueID)
             session.oversight.pendingAutoWake = attempt
         }
-        let entry = AgentTabSession.CodexFallbackQueueEntry(
-            id: submission.queueID,
-            providerText: submission.providerText,
-            attachments: submission.attachments,
-            taggedFileAttachments: submission.taggedFileAttachments,
-            model: selection.model,
-            reasoningEffort: selection.reasoningEffort,
-            serviceTier: selection.serviceTier,
-            autoEffortApplied: autoEffortApplied,
-            attachmentReservationID: attachmentReservationID,
-            optimisticUserItemID: submission.optimisticUserItemID,
-            draftText: submission.draftText,
-            origin: submission.origin,
-            fallbackReason: reason,
-            originThreadID: threadID,
-            originControllerInstanceID: ObjectIdentifier(controller),
-            originControllerGeneration: session.codexControllerGeneration,
-            originRunID: runID,
-            originRunAttemptID: runAttemptID,
-            blockingTurn: recoverableCodexFallbackBlockingTurn(session: session),
-            state: .queued,
-            monitoringDispatchContext: AgentSessionLinkDispatchContext(session: session, dispatchID: .codexFallback(queueID: submission.queueID)),
-            stopFence: submission.stopFence ?? stopFence,
-            externalInputFence: externalInputFence
-        )
-        detachCodexFallbackAttachmentReservation(attachmentReservationID, session: session)
-        session.codexFallbackQueue.append(entry)
+        @MainActor func appendFallback(deferredPromotion: AgentQueuedComposerTurn?) {
+            let entry = AgentTabSession.CodexFallbackQueueEntry(
+                id: submission.queueID,
+                providerText: deferredPromotion?.composedBaseText ?? submission.providerText,
+                attachments: submission.attachments,
+                taggedFileAttachments: submission.taggedFileAttachments,
+                model: selection.model,
+                reasoningEffort: selection.reasoningEffort,
+                serviceTier: selection.serviceTier,
+                autoEffortApplied: autoEffortApplied,
+                attachmentReservationID: attachmentReservationID,
+                optimisticUserItemID: submission.optimisticUserItemID,
+                draftText: submission.draftText,
+                origin: submission.origin,
+                fallbackReason: reason,
+                originThreadID: threadID,
+                originControllerInstanceID: ObjectIdentifier(controller),
+                originControllerGeneration: session.codexControllerGeneration,
+                originRunID: runID,
+                originRunAttemptID: runAttemptID,
+                blockingTurn: recoverableCodexFallbackBlockingTurn(session: session),
+                state: .queued,
+                monitoringDispatchContext: deferredPromotion == nil ? AgentSessionLinkDispatchContext(session: session, dispatchID: .codexFallback(queueID: submission.queueID)) : nil,
+                stopFence: submission.stopFence ?? stopFence,
+                externalInputFence: externalInputFence,
+                payload: deferredPromotion.map { .deferredLocalComposer($0, materializedUserItemID: nil) }
+            )
+            detachCodexFallbackAttachmentReservation(attachmentReservationID, session: session)
+            session.codexFallbackQueue.append(entry)
+        }
+        if let dispatchObservation, dispatchObservation.ownsPromotedTurn {
+            guard dispatchObservation.settleUnattemptedPromotion(stopFence: submission.stopFence ?? stopFence, destination: { instruction in
+                appendFallback(deferredPromotion: instruction.deferredComposerTurn)
+            }) else { return .stale(reason: "The promoted composer input no longer owns this fallback.") }
+        } else {
+            appendFallback(deferredPromotion: nil)
+        }
         if let auditTurnID = submission.optimisticUserItemID {
             session.updateAutomationAudit(turnID: auditTurnID) { $0.recordCodexQueuedFallback() }
         }
@@ -8639,7 +8654,8 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                 reason: decision,
                 controller: controller,
                 stopFence: effectiveStopFence,
-                launchFence: providerLaunchInput?.dispatchFence
+                launchFence: providerLaunchInput?.dispatchFence,
+                dispatchObservation: resolvedDispatchObservation
             )
         }
 
@@ -9169,8 +9185,24 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                         acceptedDispatchTurnID: actualTurnID
                     )
                     session.codexPendingSteerLifecycleReconciliation = reconciliation
+                    func reconciliationFailure() -> Error {
+                        if resolvedDispatchObservation?.ownsPromotedTurn == true {
+                            // A successful retry receipt is not evidence of a rejected RPC.
+                            // Preserve the accepted/uncertain input instead of requeuing it.
+                            return NSError(
+                                domain: "RepoPrompt.CodexPromotedSteer", code: 1,
+                                userInfo: [NSLocalizedDescriptionKey: "Codex accepted the promoted steer but its turn identity could not be reconciled."]
+                            )
+                        }
+                        return CodexTurnSteerError.expectedTurnMismatch(
+                            expectedTurnID: expectedTurnID, actualTurnID: actualTurnID, failure: failure
+                        )
+                    }
                     do {
                         guard await computerUsePhysicalDispatchIsCurrent() else {
+                            if resolvedDispatchObservation?.ownsPromotedTurn == true {
+                                resolvedDispatchObservation?.confirmNotAttempted()
+                            }
                             return .preDispatchRejected(message: CodexComputerUseWorkflow.ineligibleMessage)
                         }
                         // This logical input already crossed handoff. A bounded transport retry
@@ -9185,21 +9217,13 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                         session.oracleBackgroundAwareness.accept(oracleAwareness)
                         recordAcceptedSteer()
                         guard receipt.acceptedTurnID == actualTurnID else {
-                            throw CodexTurnSteerError.expectedTurnMismatch(
-                                expectedTurnID: expectedTurnID,
-                                actualTurnID: actualTurnID,
-                                failure: failure
-                            )
+                            throw reconciliationFailure()
                         }
                         guard await controller.prepareLifecycleAuthorityReconciliationAfterAcceptedMismatch(
                             expectedCurrentTurnID: identity.turnID,
                             acceptedDispatchTurnID: actualTurnID
                         ) else {
-                            throw CodexTurnSteerError.expectedTurnMismatch(
-                                expectedTurnID: expectedTurnID,
-                                actualTurnID: actualTurnID,
-                                failure: failure
-                            )
+                            throw reconciliationFailure()
                         }
                         if session.codexPendingSteerLifecycleReconciliation == reconciliation,
                            session.codexAuthoritativeActiveTurn != identity
@@ -9210,6 +9234,9 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                         guard writerReceipt.disposition(for: session) != .claimLost else { throw error }
                         if session.codexPendingSteerLifecycleReconciliation == reconciliation {
                             session.codexPendingSteerLifecycleReconciliation = nil
+                        }
+                        if resolvedDispatchObservation?.ownsPromotedTurn == true {
+                            throw error
                         }
                         throw CodexTurnSteerError.expectedTurnMismatch(
                             expectedTurnID: expectedTurnID,
@@ -9283,6 +9310,9 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             await finishDeferredCodexCarrierAuthFailure(session: session, controller: controller, submissionID: authSubmissionID)
             return .sent
         } catch let steerError as CodexTurnSteerError {
+            if resolvedDispatchObservation?.ownsPromotedTurn == true, steerError.definitivelyRejectsInput {
+                resolvedDispatchObservation?.confirmNotAttempted()
+            }
             guard writerReceipt.disposition(for: session) != .claimLost else {
                 return .stale(reason: "The originating Codex writer changed before steer rejection settlement.")
             }
@@ -9328,7 +9358,8 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                 reason: decision,
                 controller: controller,
                 stopFence: effectiveStopFence,
-                launchFence: providerLaunchInput?.dispatchFence
+                launchFence: providerLaunchInput?.dispatchFence,
+                dispatchObservation: resolvedDispatchObservation
             )
         } catch {
             // A final input proof can suspend after this send's preparation. The same object,

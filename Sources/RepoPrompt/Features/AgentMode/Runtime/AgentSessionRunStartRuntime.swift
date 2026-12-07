@@ -542,7 +542,9 @@ final class AgentSessionRunStartRuntime {
             dispatchObservation: dispatchObservation
         )
         session.pendingClaudeSteeringInstructions.append(steering)
-        session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
+        if dispatchObservation?.ownsPromotedTurn != true {
+            session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
+        }
         accepted?()
         service.protectCurrentClaudeTurnForAcceptedSteeringIfNeeded(session: session, steeringID: steering.id)
         Self.steeringDebugLog("[AgentRunSteeringWake] Claude steering queued tab=\(session.tabID) runID=\(String(describing: session.runID)) attempt=\(String(describing: session.activeRunAttemptID)) queue=\(session.pendingClaudeSteeringInstructions.count) mcpDispatch=\(session.isMCPInstructionDispatchInProgress)")

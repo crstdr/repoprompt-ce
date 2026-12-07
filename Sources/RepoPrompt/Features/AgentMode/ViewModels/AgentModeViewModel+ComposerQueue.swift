@@ -282,7 +282,6 @@ extension AgentModeViewModel {
             return .blocked(message: "Another submission is already in progress.")
         }
 
-        let restorationBinding = AgentSessionQueuedComposerRuntime.BindingFence(session: session)
         let promotedTurn: AgentQueuedComposerTurn
         if session.selectedAgent == .codexExec {
             guard let turn = codexCoordinator.takeUnreservedUserQueuedTurnForPromotion(id: id, session: session) else {
@@ -298,68 +297,21 @@ extension AgentModeViewModel {
                 releaseComposerSubmitClaim(claim)
                 return .blocked(message: "This queued message is already starting.")
             }
+            session.registerContinuationOwnedQueuedTurn(id: id, turn: turn)
             session.pendingInstructions.remove(at: index)
             session.isDirty = true
             promotedTurn = turn
         }
 
-        session.registerContinuationOwnedQueuedTurn(id: id, turn: promotedTurn)
-
-        var canonicalRecoveryAlreadyHandled = false
-        let promotedDispatchObservation = AgentRunDispatchObservation(
-            beforePhysicalWrite: { [weak self, weak session] in
-                guard let self, let session else { return false }
-                return await runtimeSessionStore.queuedComposer.retireQueuedComposerRecoveryBeforeWrite(
-                    id: id,
-                    session: session
-                )
-            },
-            onBeginAttempt: { [weak self, weak session] in
-                guard let self, let session else { return }
-                session.markQueuedComposerWriteAttempted(id: id)
-                session.isDirty = true
-                persistenceRuntime.scheduleSave(for: tabID)
-            },
-            onConfirmNotAttempted: { [weak self, weak session] in
-                guard let self, let session else { return }
-                session.revertQueuedComposerToQueuedOnProvenNotAttempted(id: id)
-                session.clearPreDispatchMaterializedUserItem(queueID: id)
-                persistenceRuntime.scheduleSave(for: tabID)
-            },
-            onSettled: { [weak self, weak session] _ in
-                guard let self, let session else { return }
-                session.releaseContinuationOwnedQueuedTurn(id: id)
-                updateBindingsFromSession(session)
-                persistenceRuntime.scheduleSave(for: tabID)
-                requestUIRefresh(tabID: tabID, urgent: true)
-            }
-        )
+        let promotedDispatchObservation = runtimeSessionStore.queuedComposer.makePromotedDispatchObservation(id: id, session: session)
 
         @MainActor func settlePromotionIngress(_ outcome: UserTurnSubmissionResult) {
             releaseComposerSubmitClaim(claim)
             if case let .blocked(message) = outcome {
-                session.releaseContinuationOwnedQueuedTurn(id: id)
-                if !session.isQueuedComposerWriteAttempted(id: id) {
-                    session.revertQueuedComposerToQueuedOnProvenNotAttempted(id: id)
-                    session.clearPreDispatchMaterializedUserItem(queueID: id)
-                    if !canonicalRecoveryAlreadyHandled {
-                        runtimeSessionStore.queuedComposer.restoreQueuedTurnsFIFO(
-                            [.init(
-                                id: id,
-                                rawDraftText: promotedTurn.repromptedText ?? promotedTurn.rawDraftText,
-                                taggedFileAttachments: promotedTurn.taggedFileAttachments,
-                                workflow: promotedTurn.selectedWorkflow,
-                                workflowMutationGeneration: promotedTurn.workflowMutationGeneration
-                            )],
-                            to: session,
-                            expectedBinding: restorationBinding,
-                            message: message
-                        )
-                        if currentTabID == tabID {
-                            selectedWorkflow = session.selectedWorkflow
-                        }
-                    }
-                }
+                runtimeSessionStore.queuedComposer.restoreUnattemptedPromotion(
+                    promotedDispatchObservation, session: session, message: message
+                )
+                if currentTabID == tabID { selectedWorkflow = session.selectedWorkflow }
             }
             // Note: on `.submitted`, do NOT mark `id` attempted at the submission-acceptance
             // boundary; `promotedDispatchObservation` carries pre-write retirement, write-attempt
@@ -392,7 +344,6 @@ extension AgentModeViewModel {
             clearsLiveComposerStateOnPreparedSend: false,
             promotedQueueID: id,
             promotedDispatchObservation: promotedDispatchObservation,
-            onCanonicalRecoveryHandled: { canonicalRecoveryAlreadyHandled = true },
             scheduledProviderSwitchSubmission: { [self] task in
                 asyncTaskTransferred = true
                 let tracked = runtimeSessionStore.continuation.trackProducer(for: session) {
