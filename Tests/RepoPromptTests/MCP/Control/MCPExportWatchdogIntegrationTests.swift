@@ -1491,7 +1491,7 @@ import XCTest
 
         private static func prepareQueuedSessionAdminAgent(
             _ fixture: PersistentMCPTestFixture, context: PersistentMCPTestContext, antigravity: Bool = false,
-            verifyHelper: Bool = false
+            verifyHelper: Bool = false, listTools: Bool = true
         ) async throws -> QueuedSessionAdminAgent {
             let (session, sessionID, name, fileURL) = try await prepareRestoredSession(fixture, context: context, antigravity: antigravity)
             let window = context.window
@@ -1510,7 +1510,7 @@ import XCTest
             let endpoint = try await PersistentMCPTestEndpoint.make(
                 label: "queued-policy", networkManager: fixture.networkManager, clientName: clientName,
                 useProductionAgentAdmission: antigravity,
-                verifyHelper: verifyHelper,
+                verifyHelper: verifyHelper, listTools: listTools,
                 requiredToolNames: antigravity ? ["describe_tool", "call_tool"] : [MCPWindowToolName.sessionAdmin, MCPWindowToolName.readFile]
             )
             XCTAssertEqual(window.mcpServer.runRouteBindings.connectionIDByRunID[runID], endpoint.connectionID)
@@ -1531,7 +1531,7 @@ import XCTest
                 var agent: QueuedSessionAdminAgent?
                 var failure: Error?
                 do {
-                    let admitted = try await Self.prepareQueuedSessionAdminAgent(fixture, context: fixture.contextA, antigravity: true)
+                    let admitted = try await Self.prepareQueuedSessionAdminAgent(fixture, context: fixture.contextA, antigravity: true, listTools: false)
                     agent = admitted
                     let socket = admitted.endpoint
                     let route = await manager.authoritativeRunCatalogRouteToken(
@@ -1901,8 +1901,8 @@ import XCTest
             }
         }
 
-        private func withReadyCompactSocket(
-            verifyHelper: Bool = false,
+        private func withReadyCatalogSocket(
+            antigravity: Bool = true, verifyHelper: Bool = false,
             _ body: @MainActor (ServerNetworkManager, QueuedSessionAdminAgent, AgentSessionLinkRunCatalogRouteToken) async throws -> Void
         ) async throws {
             try await MCPSharedServerTestLease.shared.withLease { lease in
@@ -1912,7 +1912,7 @@ import XCTest
                 var failure: Error?
                 do {
                     let admitted = try await Self.prepareQueuedSessionAdminAgent(
-                        fixture, context: fixture.contextA, antigravity: true, verifyHelper: verifyHelper
+                        fixture, context: fixture.contextA, antigravity: antigravity, verifyHelper: verifyHelper, listTools: false
                     )
                     agent = admitted
                     let routeCandidate = await manager.authoritativeRunCatalogRouteToken(
@@ -1920,7 +1920,11 @@ import XCTest
                     )
                     let route = try XCTUnwrap(routeCandidate)
                     await manager.debugSetActiveSessionLinkEndpointsForTesting([route.observerEndpoint])
-                    _ = try await admitted.endpoint.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    let wire = try await admitted.endpoint.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    let result = try XCTUnwrap(Self.responseObject(from: wire)["result"] as? [String: Any], wire.rawJSON)
+                    let tools = try XCTUnwrap(result["tools"] as? [[String: Any]])
+                    let expectedTool = antigravity ? MCPWindowToolName.selfNoop : MCPWindowToolName.agentSessionLink
+                    XCTAssertTrue(tools.contains { $0["name"] as? String == expectedTool })
                     let projection = await manager.debugRunCatalogProjection(for: admitted.runID)
                     XCTAssertTrue(try XCTUnwrap(projection).isReady)
                     try await body(manager, admitted, route)
@@ -2015,7 +2019,7 @@ import XCTest
         }
 
         func testEmptyDisabledCompactListWithdrawsWrapperReadinessUntilRelist() async throws {
-            try await withReadyCompactSocket { manager, agent, route in
+            try await withReadyCatalogSocket { manager, agent, route in
                 await manager.setEnabled(false)
                 let wire = try await agent.endpoint.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
                 let result = try XCTUnwrap(Self.responseObject(from: wire)["result"] as? [String: Any])
@@ -2036,7 +2040,7 @@ import XCTest
         }
 
         func testCompactRelistCommitsWrapperReadinessAfterNotification() async throws {
-            try await withReadyCompactSocket { manager, agent, route in
+            try await withReadyCatalogSocket { manager, agent, route in
                 await manager.setEnabled(false)
                 _ = try await agent.endpoint.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
                 await manager.setEnabled(true)
@@ -2126,7 +2130,7 @@ import XCTest
         }
 
         func testCatalogRetirementSettlesWaiterBeforeMirrorPublication() async throws {
-            try await withReadyCompactSocket { manager, agent, route in
+            try await withReadyCatalogSocket { manager, agent, route in
                 await manager.setEnabled(false)
                 let before = await manager.debugRunCatalogProjection(for: agent.runID)
                 let waiter = Task {
@@ -2162,6 +2166,10 @@ import XCTest
                     } else {
                         waiter.cancel()
                     }
+                    await manager.setEnabled(true)
+                    await manager.setEnabled(false)
+                    let afterDisable = await manager.debugRunCatalogProjection(for: agent.runID)
+                    XCTAssertEqual(afterDisable, retiring, "Disabling MCP must not replace a retiring observation")
                     await manager.debugResumeRunCatalogPublicationBeforeMainActor()
                     await task.value
                     let hasState = await manager.debugHasRunCatalogState(for: agent.runID)
@@ -2186,7 +2194,7 @@ import XCTest
         }
 
         private func assertAntigravityWarmTurn(verifyHelper: Bool) async throws {
-            try await withReadyCompactSocket(verifyHelper: verifyHelper) { manager, agent, original in
+            try await withReadyCatalogSocket(verifyHelper: verifyHelper) { manager, agent, original in
                 let socket = agent.endpoint
                 let window = agent.context.window
                 let tabID = agent.context.tabID
@@ -2252,7 +2260,7 @@ import XCTest
         }
 
         func testAntigravityWarmTurnRejectsDisabledSelfNoop() async throws {
-            try await withReadyCompactSocket(verifyHelper: true) { manager, agent, original in
+            try await withReadyCatalogSocket(verifyHelper: true) { manager, agent, original in
                 await assertWarmSelfNoopProofDeniedAfterCleanup(manager: manager, agent: agent, original: original) {
                     await ToolAvailabilityStore.shared.toggle(MCPWindowToolName.selfNoop, enabled: false)
                 }
@@ -2277,7 +2285,7 @@ import XCTest
         }
 
         private func exerciseCompactWarmListOverlap(_ shape: CompactWarmListShape) async throws {
-            try await withReadyCompactSocket(verifyHelper: true) { manager, agent, original in
+            try await withReadyCatalogSocket(verifyHelper: true) { manager, agent, original in
                 let definition = AgentSessionLinkExecutionRuntime.selfNoopCatalogDefinition
                 let gate = TestReleaseFence(name: "Older compact list completion")
                 switch shape {
@@ -2306,7 +2314,8 @@ import XCTest
                     let offer = try XCTUnwrap(newer)
                     XCTAssertTrue(offer.containsReturnedTool(definition))
                     gate.release()
-                    _ = try await held.value
+                    let response = try await held.value
+                    _ = try XCTUnwrap(Self.responseObject(from: response)["result"] as? [String: Any], response.rawJSON)
                     let completed = await manager.debugRunCatalogProjection(for: agent.runID)
                     if shape != .exact {
                         XCTAssertNil(completed?.returnedCatalog)
@@ -2327,8 +2336,182 @@ import XCTest
             }
         }
 
+        func testRejectedContradictoryCompactListPreservesWarmEvidence() async throws {
+            try await withReadyCatalogSocket(verifyHelper: true) { manager, agent, original in
+                let initial = await manager.debugRunCatalogProjection(for: agent.runID)
+                let offer = try XCTUnwrap(initial)
+                let gate = TestReleaseFence(name: "Contradictory compact response before commitment")
+                await manager.debugSetReturnedCatalogToolsForTesting { tools, _ in
+                    tools.filter { $0.name != MCPWindowToolName.selfNoop }
+                }
+                await manager.debugSetBeforeCatalogResponseCommitForTesting { await gate.enterAndWait() }
+                let held = Task { try await agent.endpoint.client.request(method: "tools/list", params: [:], timeoutSeconds: 10) }
+                do {
+                    guard await gate.waitUntilEntered() else { throw CancellationError() }
+                    await manager.debugSetReturnedCatalogToolsForTesting(nil)
+                    await manager.notifyToolListChangedForAgentSession(agent.sessionID, forceRelist: true)
+                    gate.release()
+                    let response = try await held.value
+                    let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(response.rawJSON.utf8)) as? [String: Any])
+                    XCTAssertEqual((object["id"] as? NSNumber)?.intValue, response.id)
+                    XCTAssertNil(object["result"])
+                    let error = try XCTUnwrap(object["error"] as? [String: Any], response.rawJSON)
+                    XCTAssertTrue((error["message"] as? String)?.contains("Please retry") == true)
+                    let retained = await manager.debugRunCatalogProjection(for: agent.runID)
+                    XCTAssertEqual(retained, offer)
+                    try await assertWarmDirectOfferRehydrates(manager: manager, agent: agent, original: original, initial: offer)
+                } catch {
+                    await manager.debugSetReturnedCatalogToolsForTesting(nil)
+                    await manager.debugSetBeforeCatalogResponseCommitForTesting(nil)
+                    gate.release()
+                    _ = try? await held.value
+                    throw error
+                }
+            }
+        }
+
+        func testOlderCompactWrapperListRetriesAfterNewerCompletedWithdrawal() async throws {
+            try await withReadyCatalogSocket { manager, agent, _ in
+                let gate = TestReleaseFence(name: "Older compact list before newer withdrawal")
+                await manager.debugSetAfterExpectedCatalogSurfaceForTesting { await gate.enterAndWait() }
+                let held = Task { try await agent.endpoint.client.request(method: "tools/list", params: [:], timeoutSeconds: 10) }
+                do {
+                    guard await gate.waitUntilEntered() else { throw CancellationError() }
+                    await manager.debugSetAfterExpectedCatalogSurfaceForTesting(nil)
+                    await manager.setEnabled(false)
+                    let empty = try await agent.endpoint.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    let result = try XCTUnwrap(Self.responseObject(from: empty)["result"] as? [String: Any], empty.rawJSON)
+                    XCTAssertTrue(try XCTUnwrap(result["tools"] as? [[String: Any]]).isEmpty)
+                    await manager.setEnabled(true)
+                    let withdrawn = await manager.debugRunCatalogProjection(for: agent.runID)
+                    XCTAssertFalse(try XCTUnwrap(withdrawn).isReady)
+                    gate.release()
+                    let response = try await held.value
+                    let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(response.rawJSON.utf8)) as? [String: Any])
+                    XCTAssertEqual((object["id"] as? NSNumber)?.intValue, response.id)
+                    XCTAssertNil(object["result"])
+                    let error = try XCTUnwrap(object["error"] as? [String: Any], response.rawJSON)
+                    XCTAssertTrue((error["message"] as? String)?.contains("Please retry") == true)
+                    let retained = await manager.debugRunCatalogProjection(for: agent.runID)
+                    XCTAssertEqual(retained, withdrawn)
+                    let fresh = try await agent.endpoint.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    _ = try XCTUnwrap(Self.responseObject(from: fresh)["result"] as? [String: Any], fresh.rawJSON)
+                    let restored = await manager.debugRunCatalogProjection(for: agent.runID)
+                    XCTAssertTrue(try XCTUnwrap(restored).isReady)
+                } catch {
+                    await manager.debugSetAfterExpectedCatalogSurfaceForTesting(nil)
+                    gate.release()
+                    _ = try? await held.value
+                    throw error
+                }
+            }
+        }
+
+        func testFencedCompactWithdrawalCannotSucceedWithoutRecordingCompletion() async throws {
+            try await withReadyCatalogSocket { manager, agent, _ in
+                await manager.setEnabled(false)
+                let initial = try await agent.endpoint.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                let result = try XCTUnwrap(Self.responseObject(from: initial)["result"] as? [String: Any], initial.rawJSON)
+                XCTAssertTrue(try XCTUnwrap(result["tools"] as? [[String: Any]]).isEmpty)
+                let withdrawn = await manager.debugRunCatalogProjection(for: agent.runID)
+                XCTAssertFalse(try XCTUnwrap(withdrawn).isReady)
+                let gate = TestReleaseFence(name: "Empty compact list awaiting completion")
+                await manager.debugSetAfterExpectedCatalogSurfaceForTesting { await gate.enterAndWait() }
+                let held = Task { try await agent.endpoint.client.request(method: "tools/list", params: [:], timeoutSeconds: 10) }
+                do {
+                    guard await gate.waitUntilEntered() else { throw CancellationError() }
+                    await manager.debugSetAfterExpectedCatalogSurfaceForTesting(nil)
+                    await manager.notifyToolListChangedForAgentSession(agent.sessionID, forceRelist: true)
+                    gate.release()
+                    let response = try await held.value
+                    let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(response.rawJSON.utf8)) as? [String: Any])
+                    XCTAssertEqual((object["id"] as? NSNumber)?.intValue, response.id)
+                    XCTAssertNil(object["result"])
+                    let error = try XCTUnwrap(object["error"] as? [String: Any], response.rawJSON)
+                    XCTAssertTrue((error["message"] as? String)?.contains("Please retry") == true)
+                    let retained = await manager.debugRunCatalogProjection(for: agent.runID)
+                    XCTAssertEqual(retained, withdrawn)
+                } catch {
+                    await manager.debugSetAfterExpectedCatalogSurfaceForTesting(nil)
+                    gate.release()
+                    _ = try? await held.value
+                    throw error
+                }
+            }
+        }
+
+        func testFencedFirstWarmCompactListRequiresRetryUntilWrapperCommit() async throws {
+            try await withReadyCatalogSocket(verifyHelper: true) { manager, agent, original in
+                let baseline = await manager.debugRunCatalogProjection(for: agent.runID)
+                try await assertWarmDirectOfferRehydrates(manager: manager, agent: agent, original: original, initial: XCTUnwrap(baseline))
+                let directOnly = await manager.debugRunCatalogProjection(for: agent.runID)
+                XCTAssertFalse(try XCTUnwrap(directOnly).isReady)
+                let gate = TestReleaseFence(name: "First warm compact list awaiting completion")
+                await manager.debugSetAfterExpectedCatalogSurfaceForTesting { await gate.enterAndWait() }
+                let held = Task { try await agent.endpoint.client.request(method: "tools/list", params: [:], timeoutSeconds: 10) }
+                do {
+                    guard await gate.waitUntilEntered() else { throw CancellationError() }
+                    await manager.debugSetAfterExpectedCatalogSurfaceForTesting(nil)
+                    await manager.notifyToolListChangedForAgentSession(agent.sessionID, forceRelist: true)
+                    gate.release()
+                    let response = try await held.value
+                    let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(response.rawJSON.utf8)) as? [String: Any])
+                    XCTAssertEqual((object["id"] as? NSNumber)?.intValue, response.id)
+                    XCTAssertNil(object["result"])
+                    let error = try XCTUnwrap(object["error"] as? [String: Any], response.rawJSON)
+                    XCTAssertTrue((error["message"] as? String)?.contains("Please retry") == true)
+                    let retained = await manager.debugRunCatalogProjection(for: agent.runID)
+                    XCTAssertEqual(retained, directOnly)
+                    let fresh = try await agent.endpoint.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    _ = try XCTUnwrap(Self.responseObject(from: fresh)["result"] as? [String: Any], fresh.rawJSON)
+                    let ready = await manager.debugRunCatalogProjection(for: agent.runID)
+                    XCTAssertTrue(try XCTUnwrap(ready).isReady)
+                } catch {
+                    await manager.debugSetAfterExpectedCatalogSurfaceForTesting(nil)
+                    gate.release()
+                    _ = try? await held.value
+                    throw error
+                }
+            }
+        }
+
+        func testFencedNoncompactListRequiresRetryUntilCatalogCommit() async throws {
+            try await withReadyCatalogSocket(antigravity: false) { manager, agent, _ in
+                await manager.setEnabled(false)
+                await manager.setEnabled(true)
+                let withdrawn = await manager.debugRunCatalogProjection(for: agent.runID)
+                XCTAssertFalse(try XCTUnwrap(withdrawn).isReady)
+                let gate = TestReleaseFence(name: "Noncompact list awaiting completion")
+                await manager.debugSetAfterExpectedCatalogSurfaceForTesting { await gate.enterAndWait() }
+                let held = Task { try await agent.endpoint.client.request(method: "tools/list", params: [:], timeoutSeconds: 10) }
+                do {
+                    guard await gate.waitUntilEntered() else { throw CancellationError() }
+                    await manager.debugSetAfterExpectedCatalogSurfaceForTesting(nil)
+                    await manager.broadcastToolListChanged()
+                    gate.release()
+                    let response = try await held.value
+                    let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(response.rawJSON.utf8)) as? [String: Any])
+                    XCTAssertEqual((object["id"] as? NSNumber)?.intValue, response.id)
+                    XCTAssertNil(object["result"])
+                    let error = try XCTUnwrap(object["error"] as? [String: Any], response.rawJSON)
+                    XCTAssertTrue((error["message"] as? String)?.contains("Please retry") == true)
+                    let retained = await manager.debugRunCatalogProjection(for: agent.runID)
+                    XCTAssertEqual(retained, withdrawn)
+                    let fresh = try await agent.endpoint.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    _ = try XCTUnwrap(Self.responseObject(from: fresh)["result"] as? [String: Any], fresh.rawJSON)
+                    let ready = await manager.debugRunCatalogProjection(for: agent.runID)
+                    XCTAssertTrue(try XCTUnwrap(ready).isReady)
+                } catch {
+                    await manager.debugSetAfterExpectedCatalogSurfaceForTesting(nil)
+                    gate.release()
+                    _ = try? await held.value
+                    throw error
+                }
+            }
+        }
+
         func testWarmRehydrationWaitsForActivePhysicalList() async throws {
-            try await withReadyCompactSocket(verifyHelper: true) { manager, agent, original in
+            try await withReadyCatalogSocket(verifyHelper: true) { manager, agent, original in
                 let definition = AgentSessionLinkExecutionRuntime.selfNoopCatalogDefinition
                 let gate = TestReleaseFence(name: "Warm list active across route renewal")
                 await manager.debugSetAfterExpectedCatalogSurfaceForTesting { await gate.enterAndWait() }
@@ -2400,7 +2583,7 @@ import XCTest
         }
 
         func testAntigravityWarmTurnRejectsDifferentReturnedDefinition() async throws {
-            try await withReadyCompactSocket(verifyHelper: true) { manager, agent, original in
+            try await withReadyCatalogSocket(verifyHelper: true) { manager, agent, original in
                 await manager.debugSetReturnedCatalogToolsForTesting { tools, _ in
                     tools.map { tool in
                         guard tool.name == MCPWindowToolName.selfNoop else { return tool }
@@ -2503,7 +2686,7 @@ import XCTest
         }
 
         private func exerciseReplacementWarmOffer(displacesLiveRun: Bool) async throws {
-            try await withReadyCompactSocket(verifyHelper: true) { manager, agent, original in
+            try await withReadyCatalogSocket(verifyHelper: true) { manager, agent, original in
                 let client = agent.endpoint.clientName
                 let window = agent.context.window.windowID
                 let tab = agent.context.tabID
@@ -2598,7 +2781,7 @@ import XCTest
         }
 
         func testAntigravityWarmTurnRejectsReplacementWithoutList() async throws {
-            try await withReadyCompactSocket(verifyHelper: true) { manager, agent, original in
+            try await withReadyCatalogSocket(verifyHelper: true) { manager, agent, original in
                 let client = agent.endpoint.clientName
                 let window = agent.context.window.windowID
                 let tab = agent.context.tabID
@@ -2644,7 +2827,7 @@ import XCTest
         }
 
         private func assertWarmTurnRace(cleanupOverlap: Bool) async throws {
-            try await withReadyCompactSocket(verifyHelper: true) { manager, agent, _ in
+            try await withReadyCatalogSocket(verifyHelper: true) { manager, agent, _ in
                 let client = agent.endpoint.clientName
                 let window = agent.context.window.windowID
                 let run = agent.runID
@@ -2696,7 +2879,7 @@ import XCTest
         }
 
         func testAntigravityCompactReadinessFollowsSameClientLeaseRenewal() async throws {
-            try await withReadyCompactSocket { manager, admitted, route in
+            try await withReadyCatalogSocket { manager, admitted, route in
                 let socket = admitted.endpoint
                 await manager.installClientConnectionPolicy(
                     for: socket.clientName, windowID: admitted.context.window.windowID,
@@ -2719,7 +2902,7 @@ import XCTest
         }
 
         func testAntigravityGlobalDisableRetractsCompactReadinessWithoutRelist() async throws {
-            try await withReadyCompactSocket { manager, admitted, _ in
+            try await withReadyCatalogSocket { manager, admitted, _ in
                 await manager.setEnabled(false)
                 let afterDisable = await manager.debugRunCatalogProjection(for: admitted.runID)
                 XCTAssertFalse(try XCTUnwrap(afterDisable).isReady)
@@ -2741,7 +2924,7 @@ import XCTest
         }
 
         func testAntigravityCompactEventsAccountOnlyTheTargetOrTheRefusedWrapper() async throws {
-            try await withReadyCompactSocket { manager, admitted, _ in
+            try await withReadyCatalogSocket { manager, admitted, _ in
                 let vm = admitted.context.window.agentModeViewModel
                 let session = vm.session(for: admitted.context.tabID)
                 _ = session.beginRunAttempt(source: "compact-event-fixture")
@@ -2843,7 +3026,7 @@ import XCTest
         }
 
         func testAntigravityCompactRefusalSurvivesRebindBeforeRecording() async throws {
-            try await withReadyCompactSocket { manager, admitted, _ in
+            try await withReadyCatalogSocket { manager, admitted, _ in
                 let connectionID = admitted.endpoint.connectionID
                 let successor = UUID()
                 let trace = CompactRefusalTrace()
