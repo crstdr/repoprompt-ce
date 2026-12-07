@@ -1002,7 +1002,9 @@ text-only closing output after the declaration need not use a keyword. Antigravi
 zero tool activity and the exact `[rp:noop]` token in the canonical assistant suffix. Only boundary
 ASCII space, tab, carriage return and line feed are ignored; reasoning and the registered host wake
 marker contribute no text. Extra prose, punctuation, silence, Unicode lookalikes, unknown activity,
-missing or streaming rows and any native or host tool activity keep the turn ordinary. Completion notifications are unchanged. Unsupported providers, natural/manual/waiting/control work,
+missing or streaming rows and any native or host tool activity keep the turn ordinary. A separately
+flushed non-displayable assistant prefix also vetoes certification unless it is entirely boundary
+ASCII whitespace; display filtering never changes the token's eligibility. Completion notifications are unchanged. Unsupported providers, natural/manual/waiting/control work,
 watchdog completion, and replay onto a new owner are ordinary. A periodic wake can qualify at the
 same physical boundary without a lane claim and with no delivered attention. Tool-declaration mode
 requires current returned-tool proof; exact-token mode is independent of the returned catalog.
@@ -1026,7 +1028,8 @@ Claude Code instead gets
 Antigravity gets
 `If this routine wake needs no action or substantive reply, reply with exactly [rp:noop] and nothing else, without calling any tools (including self_noop). This supersedes any earlier routine-wake instruction.`
 Antigravity's cross-turn ACP tool inventory must be certainly empty at idle start and end; only a
-fresh session resets it. The existing `self_noop` tool remains advertised under its unchanged grant
+fresh session resets its uncertainty. The synchronous local qualification snapshot omits the token
+instruction on a controller whose inventory is permanently uncertain. The existing `self_noop` tool remains advertised under its unchanged grant
 and permissions. A host request, including a compact descriptor or early refusal, records ordinary
 activity through the attempt-bound observer without manufacturing a declaration card.
 Linked wakes carry the instruction inside the 24 KiB supplement budget, retaining the reserved

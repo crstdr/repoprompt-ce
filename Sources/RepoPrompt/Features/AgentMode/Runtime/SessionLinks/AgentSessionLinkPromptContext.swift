@@ -239,6 +239,17 @@ struct AgentSessionLinkPromptEpochToken: Hashable {
     }
 }
 
+enum AgentQuietCheckInMode: Hashable {
+    case selfNoopTool
+    case exactZeroToolToken
+
+    static let exactToken = "[rp:noop]"
+
+    static func isTokenBoundaryWhitespace(_ byte: UInt8) -> Bool {
+        byte == 32 || byte == 9 || byte == 13 || byte == 10
+    }
+}
+
 /// Exhaustive, nonlocalized identity of the **provider context** a supplement is rendered for.
 ///
 /// Deliberately one case per `AgentProviderKind` rather than a collapsed "renders the same today"
@@ -247,20 +258,13 @@ struct AgentSessionLinkPromptEpochToken: Hashable {
 /// rebuilds the conversation the fragment was rendered into. Both are cheaper to over-report — one
 /// redundant supplement — than to miss, and the exhaustive switch below forces a new provider kind
 /// to state its own answer instead of inheriting one.
-enum AgentQuietCheckInMode: Hashable {
-    case selfNoopTool
-    case exactZeroToolToken
-
-    static let exactToken = "[rp:noop]"
-}
-
 enum AgentSessionLinkPromptProviderContext: String, Hashable, CaseIterable {
     var quietMode: AgentQuietCheckInMode? {
         switch self {
         case .antigravity: .exactZeroToolToken
         case .claudeCode, .codexExec: .selfNoopTool
         // Devin remains unsupported until its raw negative-evidence qualification closes.
-        default: nil
+        case .unselected, .claudeCodeGLM, .kimiCode, .customClaudeCompatible, .openCode, .cursor, .grokBuild, .devin: nil
         }
     }
 

@@ -369,7 +369,19 @@ package actor ACPAgentSessionController {
     // ACP updates lack a turn ID. Keep the observed open-tool inventory across prompt boundaries,
     // and never treat an overlapping prompt response as an idle-start completion.
     private var antigravityOpenToolIDs: Set<String> = []
-    private var antigravityToolInventoryUncertain = false
+    private nonisolated let antigravityInventoryUncertaintyState = OSAllocatedUnfairLock(initialState: false)
+    private var antigravityToolInventoryUncertain = false {
+        didSet {
+            let uncertain = antigravityToolInventoryUncertain
+            antigravityInventoryUncertaintyState.withLock { $0 = uncertain }
+        }
+    }
+
+    /// Current session inventory uncertainty is permanent until a genuine fresh session fallback.
+    package nonisolated var isAntigravityToolInventoryUncertain: Bool {
+        antigravityInventoryUncertaintyState.withLock { $0 }
+    }
+
     private var antigravityIdleStartTurnID: UUID?
     private var activePromptRequestKey: String?
     private var supersededPromptTurnID: UUID?

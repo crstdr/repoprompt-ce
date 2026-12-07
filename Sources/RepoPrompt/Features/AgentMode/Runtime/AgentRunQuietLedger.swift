@@ -517,17 +517,15 @@ struct AgentRunQuietLedger {
                 executions.insert(invocationID)
                 if row.kind == .toolResult, row.toolResultJSON != nil { sawResult = true }
             case .assistant, .assistantInline:
+                // Tool mode relies on semantic ingress for temporal ordering: queued host
+                // callbacks can materialize canonical H after allowed closing text.
                 if tokenMode {
                     for byte in row.text.utf8 {
-                        let boundarySpace = byte == 32 || byte == 9 || byte == 13 || byte == 10
-                        if boundarySpace, matchedBytes == 0 || matchedBytes == token.count { continue }
+                        if AgentQuietCheckInMode.isTokenBoundaryWhitespace(byte), matchedBytes == 0 || matchedBytes == token.count { continue }
                         guard matchedBytes < token.count, byte == token[matchedBytes] else { return false }
                         matchedBytes += 1
                     }
                 }
-            // Semantic ingress irreversibly latches text before accepted body intent. Queued
-            // host callbacks can materialize canonical H after allowed closing text; source-row
-            // order is not a second temporal authority. Range/identity/result checks still apply.
             case .thinking:
                 break
             case .system:

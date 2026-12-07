@@ -935,7 +935,9 @@ extension AgentSessionLinkExecutionRuntime {
             // interaction checks remain at acquisition/terminal rather than suppressing that copy.
             if mode == .exactZeroToolToken, session.quietLedger.baseline(owner: owner) == nil { return false }
         }
-        if mode == .exactZeroToolToken { return !session.hasOwnPendingQuietInteraction }
+        if mode == .exactZeroToolToken {
+            return !session.hasOwnPendingQuietInteraction && session.acpController?.isAntigravityToolInventoryUncertain != true
+        }
         return selfNoopHintIsCurrent(for: session)
     }
 

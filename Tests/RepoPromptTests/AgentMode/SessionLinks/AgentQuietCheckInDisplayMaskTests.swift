@@ -1351,6 +1351,16 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
             XCTAssertNil(session.transcript.turns.last?.quietLocal)
         }
         XCTAssertFalse(session.stampQuietCheckInMembers(members, wakeID: id(900), turnID: turn.id, baseline: baseline, expectedSourceRevision: revision - 1))
+        var settlementChecks = 0
+        XCTAssertFalse(session.stampQuietCheckInMembers(members, wakeID: id(900), turnID: turn.id, baseline: baseline, expectedSourceRevision: revision, beforeSourceChange: {
+            settlementChecks += 1
+            return false
+        }))
+        XCTAssertEqual(settlementChecks, 1)
+        XCTAssertEqual(session.sourceItemsRevision, revision)
+        XCTAssertTrue(session.items.allSatisfy { $0.quietCheckInWakeID == nil })
+        XCTAssertNil(session.transcript.turns.last?.quietLocal)
+        XCTAssertTrue(publishedStampCounts.isEmpty)
         XCTAssertEqual(callbacks, 0)
         XCTAssertTrue(session.stampQuietCheckInMembers(members, wakeID: id(900), turnID: turn.id, baseline: baseline, expectedSourceRevision: revision))
         XCTAssertEqual(callbacks, 1)

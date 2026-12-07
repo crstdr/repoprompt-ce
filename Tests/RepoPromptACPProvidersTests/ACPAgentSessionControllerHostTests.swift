@@ -183,6 +183,8 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
             do {
                 let bootstrap = try await controller.bootstrap()
                 XCTAssertEqual(bootstrap.didFallbackToNewSessionAfterLoadFailure, variant == "fallback", variant)
+                let expectedUncertain = !["balanced", "unclosed", "fallback", "mode-update", "running-aliases", "duplicate-at-cap", "cross-turn"].contains(variant)
+                XCTAssertEqual(controller.isAntigravityToolInventoryUncertain, expectedUncertain, "\(variant) after bootstrap")
                 for turn in 1 ... (variant == "cross-turn" ? 3 : 2) {
                     if turn > 1 {
                         let prepared = await controller.prepareForNextTurn()
@@ -200,6 +202,7 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
                     let expectedIdle = ["balanced", "fallback", "mode-update", "running-aliases", "duplicate-at-cap"].contains(variant)
                         || (variant == "cross-turn" && turn == 3)
                     XCTAssertEqual(evidence.contains(.idleStartEndTurn), expectedIdle, "\(variant), turn \(turn)")
+                    XCTAssertEqual(controller.isAntigravityToolInventoryUncertain, expectedUncertain, "\(variant), turn \(turn)")
                 }
                 await controller.shutdown()
             } catch {

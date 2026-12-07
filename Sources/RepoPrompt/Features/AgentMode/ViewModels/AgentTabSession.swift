@@ -2765,7 +2765,7 @@ final class AgentTabSession: ObservableObject {
                         owner: owner, terminalState: terminalState, classifiesQuietCheckIn: true,
                         hasSuccessor: hasSuccessor, endKey: self.nextSequenceIndex - 1,
                         rangeIsComplete: start != nil, rows: rows
-                    )
+                    )?.isQuiet == true
                 }
             )
         }
@@ -3481,7 +3481,7 @@ final class AgentTabSession: ObservableObject {
         _ members: [(index: Int, id: UUID)], wakeID: UUID,
         turnID: UUID, baseline: AgentTranscriptQuietLocalTurn, expectedSourceRevision: Int,
         examinedRows: [AgentChatItem]? = nil,
-        beforeSourceChange: (() -> Void)? = nil
+        beforeSourceChange: (() -> Bool)? = nil
     ) -> Bool {
         guard sourceItemsRevision == expectedSourceRevision, !members.isEmpty,
               let turnIndex = transcript.turns.indices.last,
@@ -3513,7 +3513,7 @@ final class AgentTabSession: ObservableObject {
                 source[member.index].quietCheckInWakeID = wakeID
             }
         }
-        beforeSourceChange?()
+        guard beforeSourceChange?() != false else { return false }
         suppressSourceItemsChanged = true
         // One inout access publishes one complete array, not per-member @Published updates.
         applyStamps(to: &items)
