@@ -5,56 +5,61 @@ import XCTest
 
 final class AgentRunQuietLedgerTests: XCTestCase {
     @MainActor
-    func testAntigravityRequiresOneSuccessfulObservationPerStreamAndAnIdleStart() throws {
-        for variant in ["native-first", "host-first", "extra-native", "extra-host", "native-error", "host-error", "non-idle", "lookalike", "missing-native-result", "unqualified-extra-update"] {
+    func testAntigravityRequiresExactTokenAndZeroToolActivity() {
+        let accepted = [["[rp:noop]"], [" \t[rp:", "noop]\r\n"]]
+        let rejected = [[], [""], ["[rp:noop]."], ["`[rp:noop]`"], ["[RP:NOOP]"], ["\u{00A0}[rp:noop]"], ["[rp:noop]\u{200B}"], ["[rp: noop]"], ["[rp:noop][rp:noop]"], ["Done. [rp:noop]"], ["[rp:noop] Done"], ["［rp:noop］"]]
+        for (index, chunks) in (accepted + rejected).enumerated() {
             var fixture = AgentQuietCheckInFixture()
             fixture.begin(provider: .antigravity)
-            let hostRows = try fixture.declarationRows()
-            let hostID = try XCTUnwrap(hostRows[0].toolInvocationID)
-            let owner = fixture.owner
-            let nativeID = UUID()
-            func native(_ type: String, _ evidence: AIStreamResult.AntigravityQuietEvidence, id: UUID? = nil, error: Bool = false) -> AIStreamResult {
-                var result = AIStreamResult(
-                    type: type, text: nil, toolName: variant == "lookalike" ? "self_noop" : "mcp__RepoPromptCE__self_noop",
-                    toolInvocationID: id ?? nativeID, toolIsError: error
-                )
-                result.antigravityQuietEvidence = evidence
-                return result
+            for chunk in chunks {
+                fixture.ledger.noteDeclarationAssistantText(owner: fixture.owner, text: chunk)
             }
-            if variant != "host-first" {
-                fixture.ledger.noteAcceptedStream(native("tool_call", .call), owner: owner)
+            XCTAssertNil(fixture.ledger.displayCandidate)
+            var stop = AIStreamResult(type: "message_stop", text: nil)
+            stop.antigravityQuietEvidence = .idleStartEndTurn
+            fixture.ledger.noteAcceptedStream(stop, owner: fixture.owner)
+            let quiet = index < accepted.count
+            let seal = fixture.seal(fixture.rows(chunks))
+            XCTAssertEqual(seal?.isQuiet, quiet, String(describing: chunks))
+            XCTAssertEqual(seal?.facts, .init(settledThrough: 1, ordinaryThrough: quiet ? 0 : 1))
+        }
+        for type in ["tool_call", "tool_result", "event", "error"] {
+            var fixture = AgentQuietCheckInFixture()
+            fixture.begin(provider: .antigravity)
+            fixture.ledger.noteAcceptedStream(.init(type: type, text: nil), owner: fixture.owner)
+            var stop = AIStreamResult(type: "message_stop", text: nil)
+            stop.antigravityQuietEvidence = .idleStartEndTurn
+            fixture.ledger.noteAcceptedStream(stop, owner: fixture.owner)
+            XCTAssertEqual(fixture.seal(fixture.rows(["[rp:noop]"]))?.isQuiet, false, type)
+        }
+    }
+
+    @MainActor
+    func testAntigravityTokenRangeRejectsCorruptionAndHandlesLargeSuffix() {
+        for variant in ["large", "first-input", "streaming", "gap", "duplicate", "unregistered-marker", "tool-row", "host", "body", "no-idle", "repeat"] {
+            var fixture = AgentQuietCheckInFixture()
+            fixture.begin(provider: .antigravity)
+            var stop = AIStreamResult(type: "message_stop", text: nil)
+            stop.antigravityQuietEvidence = .idleStartEndTurn
+            if variant != "no-idle" { fixture.ledger.noteAcceptedStream(stop, owner: fixture.owner) }
+            var rows = fixture.rows(["[rp:", "noop]"])
+            switch variant {
+            case "large":
+                rows = fixture.rows(Array(repeating: "thought", count: 10000), kind: .thinking)
+                rows.append(.init(kind: .assistant, text: String(repeating: " ", count: 1_000_000) + "[rp:noop]", sequenceIndex: fixture.startKey + rows.count))
+            case "streaming": rows[0].isStreaming = true
+            case "gap": rows[1].sequenceIndex += 1
+            case "duplicate": rows[1] = .init(id: rows[0].id, kind: .assistantInline, text: "noop]", sequenceIndex: rows[1].sequenceIndex)
+            case "unregistered-marker": rows.append(.laneUpdateAutoWake(wakeID: fixture.wakeID, acceptedAt: Date(), sequenceIndex: rows[1].sequenceIndex + 1))
+            case "tool-row": rows.append(.toolCall(name: "self_noop", invocationID: UUID(), argsJSON: "{}", sequenceIndex: rows[1].sequenceIndex + 1))
+            case "host": fixture.ledger.noteOccurrence(owner: fixture.owner)
+            case "first-input", "repeat":
+                fixture.ledger.noteTokenProviderInputHandoff(owner: fixture.owner)
+                if variant == "repeat" { fixture.ledger.noteTokenProviderInputHandoff(owner: fixture.owner) }
+            case "body": XCTAssertFalse(fixture.ledger.enterDeclarationBody(owner: fixture.owner, hostInvocationID: UUID()))
+            default: break
             }
-            fixture.ledger.noteAntigravityHost(owner: owner, id: hostID, isNoop: true, isResult: false, isError: false)
-            fixture.ledger.noteAntigravityHost(owner: owner, id: hostID, isNoop: true, isResult: true, isError: variant == "host-error")
-            if variant == "host-first" {
-                fixture.ledger.noteAcceptedStream(native("tool_call", .call), owner: owner)
-            }
-            if variant != "missing-native-result" {
-                fixture.ledger.noteAcceptedStream(native("tool_result", .success, error: variant == "native-error"), owner: owner)
-            }
-            if variant == "extra-native" {
-                fixture.ledger.noteAcceptedStream(native("tool_call", .call, id: UUID()), owner: owner)
-            }
-            if variant == "unqualified-extra-update" {
-                fixture.ledger.noteAcceptedStream(.init(type: "tool_result", text: nil, toolInvocationID: nativeID), owner: owner)
-            }
-            if variant == "extra-host" {
-                fixture.ledger.noteAntigravityHost(owner: owner, id: UUID(), isNoop: false, isResult: false, isError: false)
-            }
-            if variant != "non-idle" {
-                var stop = AIStreamResult(type: "message_stop", text: nil)
-                stop.antigravityQuietEvidence = .idleStartEndTurn
-                fixture.ledger.noteAcceptedStream(stop, owner: owner)
-            }
-            fixture.ledger.noteDeclarationAssistantText(owner: owner, text: "Done.")
-            let rows: [AgentChatItem] = [
-                .toolResult(name: "self_noop", invocationID: nativeID, resultJSON: "{\"result\":\"done\"}", isError: false, sequenceIndex: fixture.startKey),
-                .init(kind: .assistant, text: "Done.", sequenceIndex: fixture.startKey + 1)
-            ]
-            let quiet = variant == "native-first" || variant == "host-first"
-            let seal = fixture.seal(rows)
-            XCTAssertEqual(seal?.isQuiet, quiet, variant)
-            XCTAssertEqual(seal?.facts, .init(settledThrough: 1, ordinaryThrough: quiet ? 0 : 1), variant)
+            XCTAssertEqual(fixture.seal(rows)?.isQuiet, variant == "large" || variant == "first-input", variant)
         }
     }
 

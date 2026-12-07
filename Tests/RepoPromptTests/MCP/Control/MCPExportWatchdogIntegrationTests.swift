@@ -2012,7 +2012,9 @@ import XCTest
                     await manager.cleanupRunRoutingState(for: agent.runID, windowID: agent.context.window.windowID)
                 }
                 await fixture.cleanup()
-                for agent in agents { try await AgentSessionDataService.shared.deleteAgentSessionFile(agent.fileURL) }
+                for agent in agents {
+                    try await AgentSessionDataService.shared.deleteAgentSessionFile(agent.fileURL)
+                }
                 try await fixture.assertCleanedUp()
                 if let failure { throw failure }
             }
@@ -3023,6 +3025,28 @@ import XCTest
             var started: [UUID] = []
             var completed: [UUID] = []
             var refusal: String?
+            var activityCount = 0
+        }
+
+        func testAntigravityCompactDescriptorAndEarlyRefusalsObserveActivityWithoutCards() async throws {
+            try await withReadyCatalogSocket { manager, admitted, _ in
+                let trace = CompactRefusalTrace()
+                let observer = await manager.registerToolEventObserver(for: admitted.runID, observer: .init(
+                    onCalled: { id, _, _ in await MainActor.run { trace.started.append(id) } },
+                    onCompleted: nil,
+                    onOrdinaryActivity: { await MainActor.run { trace.activityCount += 1 } }
+                ))
+                let descriptor = try await admitted.endpoint.callTool(name: "describe_tool", arguments: [:])
+                XCTAssertNotEqual(try (Self.responseObject(from: descriptor)["result"] as? [String: Any])?["isError"] as? Bool, true)
+                XCTAssertEqual(trace.activityCount, 1)
+                XCTAssertTrue(trace.started.isEmpty)
+                _ = try await admitted.endpoint.callTool(name: "describe_tool", arguments: ["unknown": "bad"])
+                XCTAssertEqual(trace.activityCount, 2)
+                XCTAssertTrue(trace.started.isEmpty)
+                _ = try await admitted.endpoint.callTool(name: "call_tool", arguments: ["name": "call_tool", "arguments": [:]])
+                XCTAssertEqual(trace.activityCount, 3)
+                await manager.unregisterToolEventObserver(for: admitted.runID, token: observer)
+            }
         }
 
         func testAntigravityCompactRefusalSurvivesRebindBeforeRecording() async throws {

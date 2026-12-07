@@ -103,7 +103,8 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
     func testAntigravityLoadReplayPreservesOnlyCertainEmptyInventoryAcrossPrompts() async throws {
         for variant in [
             "balanced", "unclosed", "malformed", "overflow", "foreign", "fallback", "missing-discriminator",
-            "invalid-discriminator", "unknown-update", "missing-session-id", "invalid-session-id", "invalid-status", "malformed-envelope"
+            "invalid-discriminator", "unknown-update", "missing-session-id", "invalid-session-id", "invalid-status", "malformed-envelope",
+            "mode-update", "contradictory-mode-update", "running-aliases", "duplicate-at-cap", "cross-turn"
         ] {
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent("AntigravityReplay-\(UUID().uuidString)")
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
@@ -112,6 +113,7 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
             try #"""
             import json, sys
             variant = "\#(variant)"
+            turn = 0
             def send(**frame):
                 print(json.dumps({"jsonrpc": "2.0", **frame}), flush=True)
             def update(session, **fields):
@@ -126,9 +128,17 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
                     send(id=id, result={"agentCapabilities": {"loadSession": True}})
                 elif method == "session/load":
                     session = "foreign" if variant == "foreign" else "restored"
-                    count = 257 if variant == "overflow" else 1
+                    count = 257 if variant == "overflow" else 256 if variant == "duplicate-at-cap" else 4 if variant == "running-aliases" else 1
                     for index in range(count):
-                        update(session, sessionUpdate="tool_call", toolCallId=str(index), status="in_progress")
+                        status = ("in_progress", "inprogress", "in-progress", "running")[index] if variant == "running-aliases" else "in_progress"
+                        update(session, sessionUpdate="tool_call", toolCallId=str(index), status=status)
+                    if variant == "duplicate-at-cap":
+                        update(session, sessionUpdate="tool_call_update", toolCallId="0", status="running")
+                    if variant in ("mode-update", "contradictory-mode-update"):
+                        fields = {"sessionUpdate": "current_mode_update", "currentModeId": "default"}
+                        if variant == "contradictory-mode-update":
+                            fields["toolCallId"] = "unexpected"
+                        update(session, **fields)
                     if variant not in ("unclosed", "fallback"):
                         for index in range(count):
                             update(session, sessionUpdate="tool_call_update", toolCallId=str(index), status="completed")
@@ -156,6 +166,13 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
                 elif method == "session/new":
                     send(id=id, result={"sessionId": "fresh"})
                 elif method == "session/prompt":
+                    turn += 1
+                    if variant == "cross-turn":
+                        if turn == 1:
+                            update("restored", sessionUpdate="tool_call", toolCallId="live", status="running")
+                        elif turn == 2:
+                            update("restored", sessionUpdate="tool_call_update", toolCallId="live", status="completed")
+                        update("restored", sessionUpdate="agent_message_chunk", content={"type": "text", "text": "[rp:noop]"})
                     send(id=id, result={"stopReason": "end_turn"})
                 else:
                     send(id=id, result={})
@@ -166,7 +183,9 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
             do {
                 let bootstrap = try await controller.bootstrap()
                 XCTAssertEqual(bootstrap.didFallbackToNewSessionAfterLoadFailure, variant == "fallback", variant)
-                for turn in 1 ... 2 {
+                let expectedUncertain = !["balanced", "unclosed", "fallback", "mode-update", "running-aliases", "duplicate-at-cap", "cross-turn"].contains(variant)
+                XCTAssertEqual(controller.isAntigravityToolInventoryUncertain, expectedUncertain, "\(variant) after bootstrap")
+                for turn in 1 ... (variant == "cross-turn" ? 3 : 2) {
                     if turn > 1 {
                         let prepared = await controller.prepareForNextTurn()
                         XCTAssertTrue(prepared, variant)
@@ -180,7 +199,10 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
                         }
                         if case .terminal = event { break }
                     }
-                    XCTAssertEqual(evidence.contains(.idleStartEndTurn), variant == "balanced" || variant == "fallback", "\(variant), turn \(turn)")
+                    let expectedIdle = ["balanced", "fallback", "mode-update", "running-aliases", "duplicate-at-cap"].contains(variant)
+                        || (variant == "cross-turn" && turn == 3)
+                    XCTAssertEqual(evidence.contains(.idleStartEndTurn), expectedIdle, "\(variant), turn \(turn)")
+                    XCTAssertEqual(controller.isAntigravityToolInventoryUncertain, expectedUncertain, "\(variant), turn \(turn)")
                 }
                 await controller.shutdown()
             } catch {

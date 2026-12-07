@@ -81,7 +81,7 @@ final class AgentQuietCheckInModelTests: XCTestCase {
                 lastReported = attempts
                 observe()
             case 6:
-                if let claim = store.claim(dispatchID: .autoWake(wakeID: event.identity), epoch: epoch, inventory: inventory, passiveNotices: reducer.snapshot, routineQuietCheckIn: true, render: AgentSessionLinkPrompts.rendered) {
+                if let claim = store.claim(dispatchID: .autoWake(wakeID: event.identity), epoch: epoch, inventory: inventory, passiveNotices: reducer.snapshot, routineQuietMode: epoch.providerContext.quietMode, render: AgentSessionLinkPrompts.rendered) {
                     frozen.append(.init(claim: claim, identities: Set(lastReported)))
                 }
             case 7:
@@ -129,7 +129,7 @@ final class AgentQuietCheckInModelTests: XCTestCase {
         }
         fresh = true
         observe()
-        if let claim = store.claim(dispatchID: .autoWake(wakeID: UUID()), epoch: epoch, inventory: inventory, passiveNotices: reducer.snapshot, routineQuietCheckIn: true, render: AgentSessionLinkPrompts.rendered), let receipt = claim.passive?.receipt {
+        if let claim = store.claim(dispatchID: .autoWake(wakeID: UUID()), epoch: epoch, inventory: inventory, passiveNotices: reducer.snapshot, routineQuietMode: epoch.providerContext.quietMode, render: AgentSessionLinkPrompts.rendered), let receipt = claim.passive?.receipt {
             store.accept(claim)
             reducer.apply(receipt)
         }

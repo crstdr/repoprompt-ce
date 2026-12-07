@@ -700,8 +700,13 @@ extension AgentSessionLinkExecutionRuntime {
             }
             guard let fingerprint = attempt.wakeFingerprint else { return false }
             if let owner = session.activeRunOwnership, session.isCurrentRunAttemptForCurrentBinding(owner) {
+                let mode = session.quietLedger.provider(owner: owner) == .init(agentKind: session.selectedAgent)
+                    && claim.observerEndpoint == attempt.observerEndpoint
+                    && attempt.admissionBasis == .routineStatusOrOverflow
+                    && claim.passive?.receipt.deliveredAttentionOccurrences.isEmpty == true
+                    ? claim.routineQuietMode : nil
                 session.quietLedger.recordPhysicalDispatch(
-                    owner: owner, wakeID: wakeID, routineQuietCheckIn: claim.routineQuietCheckIn, alreadyAcquired: false, sourceRevision: session.sourceItemsRevision
+                    owner: owner, wakeID: wakeID, routineQuietMode: mode, alreadyAcquired: false, sourceRevision: session.sourceItemsRevision
                 )
             }
             attempt.phase = .dispatching
@@ -737,7 +742,7 @@ extension AgentSessionLinkExecutionRuntime {
             )
         } else if let owner = session.activeRunOwnership, session.isCurrentRunAttemptForCurrentBinding(owner) {
             session.quietLedger.recordPhysicalDispatch(
-                owner: owner, wakeID: wakeID, routineQuietCheckIn: false, alreadyAcquired: true
+                owner: owner, wakeID: wakeID, routineQuietMode: nil, alreadyAcquired: true
             )
         }
         return true

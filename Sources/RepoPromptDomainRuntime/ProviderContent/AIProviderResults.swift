@@ -157,7 +157,7 @@ package struct AIStreamResult {
     package var nativeCompactInputID: UUID?
 
     package enum AntigravityQuietEvidence {
-        case call, progress, success, idleStartEndTurn, sessionInfo
+        case idleStartEndTurn, sessionInfo
     }
 
     /// Raw ACP evidence; never synthesized from a projected or repaired tool row.
