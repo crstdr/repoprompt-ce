@@ -1558,6 +1558,9 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                     XCTAssertFalse(stale.contains(MCPWindowToolName.agentSessionLink))
                     let observed = await manager.debugRunCatalogProjection(for: runID)
                     let projection = try XCTUnwrap(observed)
+                    XCTAssertFalse(projection.isReady, "A mismatched completion must not certify readiness")
+                    XCTAssertNotNil(projection.expectedSurface, "Repair needs the live expected fingerprint")
+                    XCTAssertNotNil(projection.returnedSurface, "Repair needs the actual returned fingerprint")
                     XCTAssertNotEqual(projection.expectedSurface, projection.returnedSurface, "A late bootstrap completion must preserve newer full expectations")
                     XCTAssertTrue(AgentSessionLinkCodexCatalogRepair.isStuckProjection(projection))
                 }
@@ -1981,10 +1984,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             XCTAssertEqual(content.count, 1)
             XCTAssertEqual(content.first?["type"] as? String, "text")
             let text = try XCTUnwrap(content.first?["text"] as? String)
-            XCTAssertTrue(text.hasPrefix("```json\n"))
-            XCTAssertTrue(text.hasSuffix("\n```"))
-            let body = String(text.dropFirst("```json\n".count).dropLast("\n```".count))
-            let decoded = try JSONDecoder().decode(Value.self, from: Data(body.utf8))
+            let decoded = try JSONDecoder().decode(Value.self, from: Data(text.utf8))
             XCTAssertEqual(decoded, .object(["result": .string("done")]), "Exact body, decoded through unchanged generic MCP envelope")
         }
 

@@ -136,9 +136,10 @@ struct AgentModeGeneralSettingsView: View {
                         description: "Each agent can change only its own chat's Keep-alive; overseers can also change their Auto-wake settings. More frequent wakes can use more model turns and incur provider charges.",
                         isOn: Binding(
                             get: { globalSettings.allowsSelfWakeConfiguration() },
-                            set: {
-                                globalSettings.setAllowsSelfWakeConfiguration($0)
+                            set: { enabled in
+                                guard globalSettings.allowsSelfWakeConfiguration() != enabled else { return }
                                 ServerNetworkManager.catalogAdvertisementDidChange()
+                                globalSettings.setAllowsSelfWakeConfiguration(enabled)
                                 Task { await ServerNetworkManager.shared.broadcastToolListChanged() }
                             }
                         )
