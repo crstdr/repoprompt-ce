@@ -13,6 +13,7 @@ enum AgentSessionPayloadBuilder {
         session: AgentTabSession, sessionID: UUID, workspaceID: UUID,
         name: String, snapshot: AgentPersistableTranscriptSnapshot
     ) -> AgentSession {
+        let queueRecovery = session.unattemptedPersistedComposerQueueRecovery
         var agentSession = AgentSession(
             id: sessionID,
             workspaceID: workspaceID,
@@ -61,8 +62,7 @@ enum AgentSessionPayloadBuilder {
             pendingHandoffExecutionLocationFailure: session.pendingHandoff.executionLocationFailure,
             selfCompactState: session.selfCompactState.active == nil && session.selfCompactState.latest == nil
                 ? nil : session.selfCompactState,
-            pendingComposerQueueRecovery: session.unattemptedPersistedComposerQueueRecovery.isEmpty
-                ? nil : session.unattemptedPersistedComposerQueueRecovery,
+            pendingComposerQueueRecovery: queueRecovery.isEmpty ? nil : queueRecovery,
             isMCPOriginated: session.isMCPOriginated,
             worktreeBindings: session.worktreeBindings,
             worktreeMergeOperations: session.worktreeMergeOperations

@@ -315,24 +315,31 @@ enum AgentSessionHydrationRuntime {
         let restoredTags = scope.queuedComposer.mergeRestoredTaggedFiles(
             entries.flatMap(\.taggedFileAttachments),
             into: session,
-            prepend: false
+            prepend: true
         )
         var restoredWorkflow: AgentWorkflowDefinition?
-        if session.selectedWorkflow == nil {
-            for entry in entries {
-                guard let workflowID = entry.workflowID,
-                      let resolved = scope.queuedComposer.resolveWorkflow(id: workflowID)
-                else { continue }
-                session.selectedWorkflow = resolved
-                restoredWorkflow = resolved
-                break
+        var restoredWorkflowPillIndex: Int?
+        let resolvedWorkflows: [AgentWorkflowDefinition?] = entries.map { entry in
+            entry.workflowID.flatMap { scope.queuedComposer.resolveWorkflow(id: $0) }
+        }
+        if session.selectedWorkflow == nil,
+           let pillIndex = resolvedWorkflows.indices.first(where: { resolvedWorkflows[$0] != nil }),
+           let resolved = resolvedWorkflows[pillIndex]
+        {
+            session.selectedWorkflow = resolved
+            restoredWorkflow = resolved
+            restoredWorkflowPillIndex = pillIndex
+        }
+        var orderedDrafts: [String] = []
+        for (index, entry) in entries.enumerated() {
+            let trimmed = entry.rawDraftText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                orderedDrafts.append(trimmed)
+            } else if index != restoredWorkflowPillIndex, let resolved = resolvedWorkflows[index] {
+                orderedDrafts.append(AgentSessionQueuedComposerRuntime.workflowOnlyFallbackDraftLine(for: resolved))
             }
         }
-        let combinedDraft = entries
-            .map(\.rawDraftText)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .joined(separator: "\n")
+        let combinedDraft = orderedDrafts.joined(separator: "\n")
         if !combinedDraft.isEmpty {
             scope.drafts.restore(
                 tabID: session.tabID,
@@ -482,8 +489,13 @@ enum AgentSessionHydrationRuntime {
         )
         session.selfCompactState = persisted.selfCompactState ?? .init()
         session.selfCompactPersistenceWarning = persisted.selfCompactPersistenceWarning
+        if let activeID = session.activeAgentSessionID, activeID != persisted.id {
+            session.resetComposerQueueRecoveryAndDispositionState()
+        }
         if let persistedQueue = persisted.pendingComposerQueueRecovery, !persistedQueue.isEmpty {
             _ = session.adoptPersistedComposerQueueRecovery(persistedQueue)
+        } else {
+            session.recordPersistedComposerQueueRecoveryOnDisk([])
         }
         session.contextWindowCapacity = persisted.contextWindowCapacity
         session.claudeWakeCompactionSpentConversation = persisted.claudeWakeCompactionSpentConversation

@@ -766,17 +766,23 @@ final class AgentTabSession: ObservableObject {
         }
     }
 
-    /// Authoritative per-session dispatch disposition for deferred local-composer queue entries
+    /// Single authoritative per-entry lifecycle disposition for deferred local-composer queue entries
     /// across all live runtime holders (`pendingInstructions`, `reservedPendingInstruction`,
     /// `scheduledACPFollowUp`, `continuationOwnedQueuedTurns`, promoted `Send now`, and Codex).
-    private var attemptedQueuedComposerIDs: Set<UUID> = []
-    private var attemptedQueuedComposerOrder: [UUID] = []
-    private static let maxAttemptedQueuedComposerIDs = 512
+    enum QueuedComposerDisposition: Equatable {
+        /// Unattempted: present in recovery payload and recoverable on Stop/crash.
+        case queued
+        /// Actively flushing pre-write durable retirement: excluded from recovery payload,
+        /// forces persistence dirty if on disk, and rolls back cleanly to `.queued` on any
+        /// pre-write refusal or `confirmNotAttempted()`.
+        case retiringBeforeWrite
+        /// Physical transport write began: excluded from recovery payload; only reversed when
+        /// a runner explicitly proves zero writes via `confirmNotAttempted()`, never on
+        /// genuinely uncertain post-write failures.
+        case attempted
+    }
 
-    /// Queue entry IDs currently executing their pre-write durable retirement flush.
-    /// Excluded from `unattemptedPersistedComposerQueueRecovery` during the flush so disk
-    /// records retirement before the physical provider write begins.
-    private var retiringBeforeWriteQueuedComposerIDs: Set<UUID> = []
+    private var queuedComposerDispositions: [UUID: QueuedComposerDisposition] = [:]
 
     /// Queue entry IDs known to be present in the last committed (or hydrated) on-disk
     /// `pendingComposerQueueRecovery` payload for this session.
@@ -794,6 +800,15 @@ final class AgentTabSession: ObservableObject {
 
     /// Pending restart-recovery entries adopted during hydration and awaiting draft restoration.
     var pendingHydratedComposerQueueRecovery: [AgentPersistedQueuedComposerTurn] = []
+
+    func resetComposerQueueRecoveryAndDispositionState() {
+        queuedComposerDispositions.removeAll()
+        persistedComposerQueueRecoveryIDsOnDisk.removeAll()
+        pendingPreDispatchMaterializedUserItemIDs.removeAll()
+        persistedQueuedComposerRecovery.removeAll()
+        appliedPersistedComposerQueueRecoveryIDs.removeAll()
+        pendingHydratedComposerQueueRecovery.removeAll()
+    }
 
     @discardableResult
     func adoptPersistedComposerQueueRecovery(_ entries: [AgentPersistedQueuedComposerTurn]) -> [AgentPersistedQueuedComposerTurn] {
@@ -842,20 +857,50 @@ final class AgentTabSession: ObservableObject {
         return dischargePersistedComposerQueueRecovery()
     }
 
+    func queuedComposerDisposition(for id: UUID) -> QueuedComposerDisposition {
+        queuedComposerDispositions[id] ?? .queued
+    }
+
     func isQueuedComposerWriteAttempted(id: UUID) -> Bool {
-        attemptedQueuedComposerIDs.contains(id)
+        queuedComposerDisposition(for: id) == .attempted
+    }
+
+    func isQueuedComposerExcludedFromRecovery(id: UUID) -> Bool {
+        queuedComposerDisposition(for: id) != .queued
     }
 
     func beginRetiringQueuedComposerRecoveryBeforeWrite(id: UUID) {
-        retiringBeforeWriteQueuedComposerIDs.insert(id)
+        guard queuedComposerDisposition(for: id) != .attempted else { return }
+        queuedComposerDispositions[id] = .retiringBeforeWrite
+        if persistedComposerQueueRecoveryIDsOnDisk.contains(id) {
+            isDirty = true
+        }
+    }
+
+    /// Reverts a `.retiringBeforeWrite` or `.attempted` disposition back to `.queued` when a
+    /// pre-write guard aborts OR a transport proves zero physical writes via `confirmNotAttempted()`.
+    /// Never call this on genuinely uncertain post-write failures.
+    func revertQueuedComposerToQueuedOnProvenNotAttempted(id: UUID) {
+        let previous = queuedComposerDispositions.removeValue(forKey: id)
+        if let index = continuationOwnedQueuedTurns.firstIndex(where: { $0.id == id }) {
+            continuationOwnedQueuedTurns[index].writeAttempted = false
+        }
+        if var inFlight = codexFallbackDispatchInFlight, inFlight.id == id {
+            inFlight.writeAttempted = false
+            codexFallbackDispatchInFlight = inFlight
+        }
+        if previous != nil {
+            isDirty = true
+        }
     }
 
     func cancelRetiringQueuedComposerRecoveryBeforeWrite(id: UUID) {
-        retiringBeforeWriteQueuedComposerIDs.remove(id)
+        guard queuedComposerDisposition(for: id) == .retiringBeforeWrite else { return }
+        revertQueuedComposerToQueuedOnProvenNotAttempted(id: id)
     }
 
     func registerPreDispatchMaterializedUserItem(queueID: UUID, userItemID: UUID) {
-        guard !attemptedQueuedComposerIDs.contains(queueID) else { return }
+        guard queuedComposerDisposition(for: queueID) != .attempted else { return }
         pendingPreDispatchMaterializedUserItemIDs[queueID] = userItemID
     }
 
@@ -864,14 +909,7 @@ final class AgentTabSession: ObservableObject {
     }
 
     func markQueuedComposerWriteAttempted(id: UUID) {
-        if attemptedQueuedComposerIDs.insert(id).inserted {
-            attemptedQueuedComposerOrder.append(id)
-            while attemptedQueuedComposerOrder.count > Self.maxAttemptedQueuedComposerIDs {
-                let expired = attemptedQueuedComposerOrder.removeFirst()
-                attemptedQueuedComposerIDs.remove(expired)
-            }
-        }
-        retiringBeforeWriteQueuedComposerIDs.remove(id)
+        queuedComposerDispositions[id] = .attempted
         pendingPreDispatchMaterializedUserItemIDs.removeValue(forKey: id)
         if let index = continuationOwnedQueuedTurns.firstIndex(where: { $0.id == id }) {
             continuationOwnedQueuedTurns[index].writeAttempted = true
@@ -880,6 +918,47 @@ final class AgentTabSession: ObservableObject {
             inFlight.writeAttempted = true
             codexFallbackDispatchInFlight = inFlight
         }
+        pruneInactiveAttemptedQueuedComposerDispositionsIfNeeded()
+    }
+
+    /// Prunes historical `.attempted` dispositions only when no live queue holder or on-disk
+    /// recovery set still references them, so live IDs can never be evicted by LRU pressure.
+    private func pruneInactiveAttemptedQueuedComposerDispositionsIfNeeded() {
+        guard queuedComposerDispositions.count > 512 else { return }
+        var liveIDs = persistedComposerQueueRecoveryIDsOnDisk
+        for item in persistedQueuedComposerRecovery {
+            liveIDs.insert(item.id)
+        }
+        for item in pendingHydratedComposerQueueRecovery {
+            liveIDs.insert(item.id)
+        }
+        for item in continuationOwnedQueuedTurns {
+            liveIDs.insert(item.id)
+        }
+        for item in pendingInstructions {
+            liveIDs.insert(item.id)
+        }
+        if let reserved = reservedPendingInstruction {
+            liveIDs.insert(reserved.instructionID)
+        }
+        if let scheduled = scheduledACPFollowUp {
+            liveIDs.insert(scheduled.instruction.id)
+            for queued in scheduled.queuedInstructions {
+                liveIDs.insert(queued.instruction.id)
+            }
+        }
+        if let inFlight = codexFallbackDispatchInFlight {
+            liveIDs.insert(inFlight.id)
+        }
+        for item in codexFallbackQueue {
+            liveIDs.insert(item.id)
+        }
+        for id in pendingPreDispatchMaterializedUserItemIDs.keys {
+            liveIDs.insert(id)
+        }
+        queuedComposerDispositions = queuedComposerDispositions.filter { id, disposition in
+            disposition != .attempted || liveIDs.contains(id)
+        }
     }
 
     func registerContinuationOwnedQueuedTurn(id: UUID, turn: AgentQueuedComposerTurn) {
@@ -887,7 +966,7 @@ final class AgentTabSession: ObservableObject {
         continuationOwnedQueuedTurns.append(.init(
             id: id,
             turn: turn,
-            writeAttempted: attemptedQueuedComposerIDs.contains(id)
+            writeAttempted: isQueuedComposerWriteAttempted(id: id)
         ))
     }
 
@@ -936,8 +1015,7 @@ final class AgentTabSession: ObservableObject {
         var result: [AgentPersistedQueuedComposerTurn] = []
         var seenIDs = Set<UUID>()
         func appendIfEligible(_ entry: AgentPersistedQueuedComposerTurn) {
-            guard !attemptedQueuedComposerIDs.contains(entry.id),
-                  !retiringBeforeWriteQueuedComposerIDs.contains(entry.id),
+            guard !isQueuedComposerExcludedFromRecovery(id: entry.id),
                   seenIDs.insert(entry.id).inserted
             else { return }
             result.append(entry)
@@ -1042,6 +1120,8 @@ final class AgentTabSession: ObservableObject {
         var providerTaggedFileAttachments: [AgentTaggedFileAttachment]?
         /// Managed input keeps the exact admitted writer/resource generation until its write.
         var runtimeInputAdmission: AgentSessionProviderInputRuntime.Admission?
+        /// Promoted `Send now` turns carry their durable pre-write retirement and physical write observation.
+        var dispatchObservation: AgentRunDispatchObservation?
     }
 
     var pendingClaudeSteeringInstructions: [ClaudeSteeringInstruction] = [] {
@@ -1125,6 +1205,8 @@ final class AgentTabSession: ObservableObject {
         var providerTaggedFileAttachments: [AgentTaggedFileAttachment]?
         /// Managed input keeps the exact admitted writer/resource generation until its write.
         var runtimeInputAdmission: AgentSessionProviderInputRuntime.Admission?
+        /// Promoted `Send now` turns carry their durable pre-write retirement and physical write observation.
+        var dispatchObservation: AgentRunDispatchObservation?
     }
 
     /// Lifecycle disposal withdraws only rows from the exact binding that accepted the steer.
@@ -2565,6 +2647,11 @@ final class AgentTabSession: ObservableObject {
     func installPersistentSessionBinding(_ binding: AgentPersistentSessionBindingIdentity?) {
         precondition(binding == nil || binding?.tabID == tabID)
         if persistentSessionBindingIdentity != binding {
+            if let previousSessionID = persistentSessionBindingIdentity?.sessionID,
+               previousSessionID != binding?.sessionID
+            {
+                resetComposerQueueRecoveryAndDispositionState()
+            }
             invalidateComputerUseParent()
             invalidateLocalInputStructure()
             oversight.overseerActivation = nil

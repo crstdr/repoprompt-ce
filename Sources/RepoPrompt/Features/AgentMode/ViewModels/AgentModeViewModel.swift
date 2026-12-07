@@ -15876,7 +15876,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         managedTurn: AgentNoncomposerTurn? = nil,
         localComposerCandidate: UUID? = nil,
         skipsSlashExpansion: Bool = false,
-        providerTaggedFiles: [AgentTaggedFileAttachment]? = nil
+        providerTaggedFiles: [AgentTaggedFileAttachment]? = nil,
+        promotedQueueID: UUID? = nil,
+        promotedDispatchObservation: AgentRunDispatchObservation? = nil
     ) {
         let expectedOwnership = session.activeRunOwnership
         let expectedWaitID = session.instructionWaitID
@@ -15887,7 +15889,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         )
         let dispatchTicket = session.codexDispatchSerialGate.issueTicket()
         Task { @MainActor [weak self, weak session] in
+            defer {
+                if let promotedQueueID {
+                    session?.clearPreDispatchMaterializedUserItem(queueID: promotedQueueID)
+                    session?.releaseContinuationOwnedQueuedTurn(id: promotedQueueID)
+                }
+            }
             guard let self, let session else {
+                promotedDispatchObservation?.confirmNotAttempted()
                 session?.codexDispatchSerialGate.cancel(dispatchTicket)
                 managedTurn?.sink.resolve(.unconfirmed(
                     message: "The overseen session closed before its waiting instruction was delivered."
@@ -15896,6 +15905,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
             defer { session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained) }
             guard await session.codexDispatchSerialGate.awaitTurn(dispatchTicket) else {
+                promotedDispatchObservation?.confirmNotAttempted()
                 managedTurn?.sink.resolve(.unconfirmed(
                     message: "The overseen session stopped dispatching before its waiting instruction was delivered."
                 ))
@@ -15906,6 +15916,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
 
             @MainActor func rollback(message: String) {
+                promotedDispatchObservation?.confirmNotAttempted()
                 rollbackWaitingInstructionSubmission(
                     repromptedText: repromptedText,
                     tabID: tabID,
@@ -15992,6 +16003,19 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 rollback(message: "The waiting request changed before dispatch. Your instruction was restored.")
                 return
             }
+            if let promotedDispatchObservation {
+                guard await promotedDispatchObservation.preparePhysicalWrite() else {
+                    rollbackUndispatched(message: "Queued message could not retire recovery state before dispatch.")
+                    return
+                }
+                guard stillOwnsContinuation(), !Task.isCancelled,
+                      linkExecutionRuntime.agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: readiness)
+                else {
+                    rollbackUndispatched(message: "The waiting request changed before dispatch. Your instruction was restored.")
+                    return
+                }
+            }
+            promotedDispatchObservation?.beginAttempt()
             guard stillOwnsContinuation(), let instructionCommand, let expectedWaitID,
                   linkExecutionRuntime.resumeWaitingInstructionContinuation(
                       command: instructionCommand, waitID: expectedWaitID,
@@ -16006,6 +16030,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 rollbackUndispatched(message: "The waiting request changed before dispatch. Your instruction was restored.")
                 return
             }
+            promotedDispatchObservation?.confirmDispatch()
             AgentSessionProviderInputRuntime.recordTaggedFileFailures(taggedFileFailures, session: session, scope: runtimeSessionStore)
             session.deferredActiveAgentRunTimerRollback = nil
             managedTurn?.sink.resolve(.delivered(.deliveredToWaitingInstruction))
@@ -16274,6 +16299,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         preparedTaggedInput: String? = nil,
         dischargesRestartRecovery: Bool = true,
         clearsLiveComposerStateOnPreparedSend: Bool = true,
+        promotedQueueID: UUID? = nil,
+        promotedDispatchObservation: AgentRunDispatchObservation? = nil,
+        onCanonicalRecoveryHandled: (@MainActor () -> Void)? = nil,
         scheduledProviderSwitchSubmission: ((Task<UserTurnSubmissionResult, Never>) -> Void)? = nil
     ) -> UserTurnSubmissionResult {
         guard repromptedText == nil || (isLocalComposerInput && managedTurn == nil) else { return .blocked(message: "Re-prompt is local composer input only.") }
@@ -16472,7 +16500,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                         providerSwitchPreparation: preparation, providerSwitchClaim: claim,
                         preparedTaggedInput: preparedInput,
                         dischargesRestartRecovery: dischargesRestartRecovery,
-                        clearsLiveComposerStateOnPreparedSend: clearsLiveComposerStateOnPreparedSend
+                        clearsLiveComposerStateOnPreparedSend: clearsLiveComposerStateOnPreparedSend,
+                        promotedQueueID: promotedQueueID,
+                        promotedDispatchObservation: promotedDispatchObservation,
+                        onCanonicalRecoveryHandled: onCanonicalRecoveryHandled
                     )
                     if result == .submitted, ownsClaim, isLocalComposerInput { clearComposerDraftIfUnchanged(for: claim) }
                     return result
@@ -16555,6 +16586,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 modelRouterSettingsStore: modelRouterSettingsStore,
                 cancelsPendingWake: true,
                 dischargesRestartRecovery: dischargesRestartRecovery,
+                preDispatchQueueID: promotedQueueID,
                 onAfterAppendShouldAbort: { publicationStillOwnsRow in
                     guard canonicalLocalDispatch, let originalHost = canonicalHost, let claim = providerSwitchClaim else {
                         return false
@@ -16580,7 +16612,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 userItemID: userItem.id, draftText: restorationDraftText, workflow: restorationSelectedWorkflow,
                 workflowMutationGeneration: restorationSelectedWorkflowMutationGeneration,
                 anchorRollback: turnRuntimeAnchorRollback, autoEffortSelection: autoEffortSelection,
-                options: options, providerSwitchPreparation: acceptedSwitchPreparation
+                options: options, providerSwitchPreparation: acceptedSwitchPreparation,
+                promotedQueueID: promotedQueueID,
+                promotedDispatchObservation: promotedDispatchObservation
             )
             let producer = originalHost.scope.submissions.submitCanonicalTurn(
                 turn, claim: claim, host: originalHost,
@@ -16599,6 +16633,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             case .queued:
                 return .submitted
             case let .refused(recovered):
+                if recovered {
+                    onCanonicalRecoveryHandled?()
+                }
                 session.settleLocalComposerOrigin(localComposerCandidate, disposition: recovered ? .rolledBack : .retained)
                 return .blocked(
                     message: recovered ? Self.staleComposerSubmitTargetMessage
@@ -16676,7 +16713,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 managedTurn: managedTurn,
                 localComposerCandidate: localComposerCandidate,
                 skipsSlashExpansion: providerSkipsSlashExpansion,
-                providerTaggedFiles: providerTaggedFiles
+                providerTaggedFiles: providerTaggedFiles,
+                promotedQueueID: promotedQueueID,
+                promotedDispatchObservation: promotedDispatchObservation
             )
         }
 
@@ -16694,7 +16733,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             let producerStopFence = stopFence ?? session.composerStartCancellation?.pendingStartFence(for: session)
                 ?? AgentRunStartStopFence(session: session)
             let fallbackContext = TabSession.CodexFallbackSubmissionContext(
-                queueID: UUID(),
+                queueID: promotedQueueID ?? UUID(),
                 providerText: wrappedText,
                 attachments: attachmentsToSend,
                 taggedFileAttachments: taggedFilesToSend,
@@ -16714,6 +16753,16 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             composerStart?.retainProducer()
             Task {
                 defer { composerStart?.releaseProducer() }
+                var queuedIntoCodexFallback = false
+                defer {
+                    if !queuedIntoCodexFallback {
+                        promotedDispatchObservation?.finish()
+                    }
+                    if let promotedQueueID {
+                        session.clearPreDispatchMaterializedUserItem(queueID: promotedQueueID)
+                        session.releaseContinuationOwnedQueuedTurn(id: promotedQueueID)
+                    }
+                }
                 // This producer owns every rollback decision. Close only after those decisions,
                 // including serial-gate cancellation that deliberately retains the row.
                 defer { session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained) }
@@ -16757,6 +16806,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                             && session.runID == managedSteerRunID
                             && session.activeRunAttemptID == managedSteerAttemptID
                     } ?? true
+                let promotedOutcome: AgentRunStartOutcomeRecorder? = promotedDispatchObservation.map { observation in
+                    let recorder = AgentRunStartOutcomeRecorder()
+                    recorder.dispatchObservation = observation
+                    return recorder
+                }
                 let sendOutcome: CodexAgentModeCoordinator.NativeSendOutcome? = if dispatchIsCurrent,
                                                                                    let refusal = AgentSessionAttachmentRuntime.activeSendRefusal(for: session, attachments: attachmentsToSend)
                 {
@@ -16770,12 +16824,16 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                         codexFallbackContext: fallbackContext,
                         autoEffortSelection: autoEffortSelection,
                         directStartOptions: AgentDirectRunStartOptions(skipsSlashExpansion: providerSkipsSlashExpansion, stopFence: producerStopFence),
+                        startOutcome: promotedOutcome,
                         providerSwitchPreparation: acceptedSwitchPreparation
                     )
                 } else {
                     .preDispatchRejected(
                         message: "Codex did not send because the tab session changed before provider dispatch."
                     )
+                }
+                if case .queuedFallback? = sendOutcome {
+                    queuedIntoCodexFallback = true
                 }
                 if sendOutcome?.didSend != true {
                     if codexAttemptID != nil {
@@ -16959,6 +17017,18 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             composerStart?.retainProducer()
             Task {
                 defer { composerStart?.releaseProducer() }
+                defer {
+                    promotedDispatchObservation?.finish()
+                    if let promotedQueueID {
+                        session.clearPreDispatchMaterializedUserItem(queueID: promotedQueueID)
+                        session.releaseContinuationOwnedQueuedTurn(id: promotedQueueID)
+                    }
+                }
+                let promotedOutcome: AgentRunStartOutcomeRecorder? = promotedDispatchObservation.map { observation in
+                    let recorder = AgentRunStartOutcomeRecorder()
+                    recorder.dispatchObservation = observation
+                    return recorder
+                }
                 let outcome = await startAgentRun(
                     tabID: tabID,
                     initialMessage: wrappedText,
@@ -16966,11 +17036,42 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                     taggedFileAttachments: providerTaggedFiles,
                     autoEffortSelection: autoEffortSelection,
                     directStartOptions: AgentDirectRunStartOptions(skipsSlashExpansion: providerSkipsSlashExpansion, stopFence: producerStopFence, localComposerCandidate: localComposerCandidate, initialUserItemID: userItem.id, restorationDraftText: restorationDraftText),
+                    startOutcome: promotedOutcome,
                     providerSwitchPreparation: acceptedSwitchPreparation
                 )
-                if case let .preDispatchRejected(message)? = outcome, composerStart?.isWithdrawn != true,
-                   isLocalComposerInput, !attachmentsToSend.isEmpty,
+                let promotedNotAttempted: Bool
+                if let promotedDispatchObservation {
+                    if promotedOutcome?.outcome.didStart != true {
+                        promotedDispatchObservation.finish()
+                    }
+                    promotedNotAttempted = await promotedDispatchObservation.outcome() == .notAttempted
+                } else {
+                    promotedNotAttempted = false
+                }
+                if promotedNotAttempted, let promotedQueueID, composerStart?.isWithdrawn != true,
                    sessions[tabID] === session, session.persistentSessionBindingIdentity == producerStopFence.binding
+                {
+                    let bindingFence = AgentSessionQueuedComposerRuntime.BindingFence(session: session)
+                    _ = runtimeSessionStore.queuedComposer.rollbackExactMaterializedTurn(
+                        session: session,
+                        accepted: acceptedTurn,
+                        expectedBinding: bindingFence
+                    )
+                    runtimeSessionStore.queuedComposer.restoreQueuedTurnsFIFO(
+                        [.init(
+                            id: promotedQueueID,
+                            rawDraftText: restorationDraftText,
+                            taggedFileAttachments: taggedFilesToSend,
+                            workflow: restorationSelectedWorkflow,
+                            workflowMutationGeneration: restorationSelectedWorkflowMutationGeneration
+                        )],
+                        to: session,
+                        expectedBinding: bindingFence,
+                        message: "Queued message was not dispatched to the provider."
+                    )
+                } else if case let .preDispatchRejected(message)? = outcome, composerStart?.isWithdrawn != true,
+                          isLocalComposerInput, !attachmentsToSend.isEmpty,
+                          sessions[tabID] === session, session.persistentSessionBindingIdentity == producerStopFence.binding
                 {
                     restoreRejectedManualSubmissionComposerState(
                         repromptedText: repromptedText, tabID: tabID, session: session,
@@ -16995,9 +17096,16 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 managedTurn: managedTurn,
                 localComposerCandidate: localComposerCandidate,
                 skipsSlashExpansion: providerSkipsSlashExpansion,
-                providerTaggedFiles: providerTaggedFiles
+                providerTaggedFiles: providerTaggedFiles,
+                promotedQueueID: promotedQueueID,
+                promotedDispatchObservation: promotedDispatchObservation
             )
             if !accepted {
+                promotedDispatchObservation?.confirmNotAttempted()
+                if let promotedQueueID {
+                    session.clearPreDispatchMaterializedUserItem(queueID: promotedQueueID)
+                    session.releaseContinuationOwnedQueuedTurn(id: promotedQueueID)
+                }
                 session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
                 if let managedTurn {
                     withdrawAgentSessionLinkManagedTurn(
@@ -17009,10 +17117,15 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         } else {
             // Shared follow-up queue for providers that consume queued instructions at the next turn boundary.
             session.pendingInstructions.append(.init(
+                id: promotedQueueID ?? UUID(),
                 providerText: wrappedText,
                 localDraftText: managedTurn == nil ? (preparedTaggedInput == nil && repromptedText == nil ? wrappedText : restorationDraftText) : nil,
                 skipsSlashExpansion: providerSkipsSlashExpansion
             ))
+            if let promotedQueueID {
+                session.clearPreDispatchMaterializedUserItem(queueID: promotedQueueID)
+                session.releaseContinuationOwnedQueuedTurn(id: promotedQueueID)
+            }
             // Accepted retained follow-up ownership: later Stop/provider failure restores drafts,
             // not this local user row. This is not the optimistic append boundary.
             session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
@@ -17126,7 +17239,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         managedTurn: AgentNoncomposerTurn? = nil,
         localComposerCandidate: UUID? = nil,
         skipsSlashExpansion: Bool = false,
-        providerTaggedFiles: [AgentTaggedFileAttachment]? = nil
+        providerTaggedFiles: [AgentTaggedFileAttachment]? = nil,
+        promotedQueueID: UUID? = nil,
+        promotedDispatchObservation: AgentRunDispatchObservation? = nil
     ) -> Bool {
         // Steering recovery restores a queued instruction's draft into the composer. A managed
         // steer carries none, so a withdrawn one can never reappear as the target user's draft.
@@ -17139,7 +17254,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             // submits the steering session/prompt. Do not prompt directly here.
             let interruptedPromptProviderText = interruptedACPProviderText(for: session, before: userItem)
             let steering = TabSession.ACPSteeringInstruction(
-                id: UUID(),
+                id: promotedQueueID ?? UUID(),
                 targetRunID: session.runID,
                 targetRunAttemptID: session.activeRunAttemptID,
                 providerText: wrappedText,
@@ -17158,7 +17273,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                     )
                 },
                 skipsSlashExpansion: skipsSlashExpansion,
-                providerTaggedFileAttachments: providerTaggedFiles
+                providerTaggedFileAttachments: providerTaggedFiles,
+                dispatchObservation: promotedDispatchObservation
             )
             session.pendingACPSteeringInstructions.append(steering)
             session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
@@ -17180,12 +17296,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             return true
         case .claudeNativeInterrupt:
             return runtimeSessionStore.startup.queueClaudeSteering(
+                id: promotedQueueID ?? UUID(),
                 session: session, service: runService, wrappedText: wrappedText,
                 attachments: attachmentsToSend, taggedFiles: taggedFilesToSend,
                 draftText: restorableDraftText, userItem: userItem,
                 localComposerCandidate: localComposerCandidate, skipsSlashExpansion: skipsSlashExpansion,
                 providerTaggedFiles: providerTaggedFiles,
-                accepted: { managedTurn?.sink.resolve(.delivered(.queuedInterrupt)) }
+                accepted: { managedTurn?.sink.resolve(.delivered(.queuedInterrupt)) },
+                dispatchObservation: promotedDispatchObservation
             )
         }
     }
@@ -18381,6 +18499,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 && ($0.stopFence?.permitsStart(of: session) ?? true)
         }) {
             let queuedInstruction = session.pendingInstructions.remove(at: unreservedIndex)
+            session.isDirty = true
             let inputFence = AgentRunStartStopFence(session: session)
             let restorationBinding = AgentSessionQueuedComposerRuntime.BindingFence(session: session)
             if case let .deferredLocalComposer(turn) = queuedInstruction.payload {
@@ -18395,6 +18514,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                    !session.isQueuedComposerWriteAttempted(id: queuedInstruction.id),
                    inputFence.binding == session.persistentSessionBindingIdentity
                 {
+                    session.revertQueuedComposerToQueuedOnProvenNotAttempted(id: queuedInstruction.id)
                     if inputFence.permitsStart(of: session) {
                         let insertIndex = min(unreservedIndex, session.pendingInstructions.count)
                         session.pendingInstructions.insert(queuedInstruction, at: insertIndex)

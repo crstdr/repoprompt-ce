@@ -585,7 +585,8 @@ final class AgentModeRunService {
         targetController: ACPAgentSessionController,
         writeReceipt: ACPAgentSessionController.PromptWriteReceipt? = nil,
         inputResourcesAreCurrent: @escaping @MainActor () -> Bool = { true },
-        validateInputResources: (@MainActor () async -> Bool)? = nil
+        validateInputResources: (@MainActor () async -> Bool)? = nil,
+        dispatchObservations: [AgentRunDispatchObservation] = []
     ) async -> Bool {
         guard inputResourcesAreCurrent() else { return false }
         guard session.operationAdmissionFailureMessage == nil else { return false }
@@ -629,7 +630,8 @@ final class AgentModeRunService {
             targetRunAttemptID: targetRunAttemptID,
             targetController: targetController,
             writeReceipt: writeReceipt,
-            inputResourcesAreCurrent: inputResourcesAreCurrent, validateInputResources: validateInputResources
+            inputResourcesAreCurrent: inputResourcesAreCurrent, validateInputResources: validateInputResources,
+            dispatchObservations: dispatchObservations
         )
         steeringDebugLog("[AgentRunSteeringWake] ACP active submit runner returned sent=\(sent) agent=\(selectedAgent.rawValue) model=\(runRequest.modelString ?? "default") runID=\(String(describing: targetRunID)) attempt=\(String(describing: targetRunAttemptID))")
         return sent
@@ -848,6 +850,7 @@ final class AgentModeRunService {
                     return
                 }
                 let writeReceipt = ACPAgentSessionController.PromptWriteReceipt()
+                let steeringObservations = steeringBatch.compactMap(\.dispatchObservation)
                 let sent = await submitActiveACPPromptIfSupported(
                     session: session,
                     messageForRun: augmentedSteeringText.text,
@@ -859,7 +862,8 @@ final class AgentModeRunService {
                     inputResourcesAreCurrent: {
                         augmentedSteeringText.dispatchIsCurrent()
                             && steeringBatch.allSatisfy { $0.runtimeInputAdmission?.isCurrent() != false }
-                    }, validateInputResources: augmentedSteeringText.validateResources
+                    }, validateInputResources: augmentedSteeringText.validateResources,
+                    dispatchObservations: steeringObservations
                 )
                 if !Task.isCancelled, session.acpSteeringFlushID == flushID,
                    session.acpController === controller,
@@ -1190,7 +1194,9 @@ final class AgentModeRunService {
         let localDrafts = current.filter { $0.managed == nil }
             .map(\.draftText)
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        current.forEach { $0.dispatchObservation?.confirmNotAttempted() }
         let followUp = AgentTabSession.PendingInstruction(
+            id: current.count == 1 ? current[0].id : UUID(),
             providerText: providerText,
             localDraftText: localDrafts.isEmpty ? nil : localDrafts.joined(separator: "\n"),
             stopFence: stopFence,
@@ -1485,10 +1491,18 @@ final class AgentModeRunService {
                     allowsCatalogRouteControllerRecovery: false,
                     inputAttemptChanged: { inputWasAttempted = $0 },
                     providerLaunchInput: augmentedSteeringText.providerLaunchInput,
+                    dispatchObservation: steering.dispatchObservation,
                     inputResourcesAreCurrent: {
                         augmentedSteeringText.dispatchIsCurrent() && steering.runtimeInputAdmission?.isCurrent() != false
                     }, validateInputResources: augmentedSteeringText.validateResources
                 )
+                if sendOutcome != .sent {
+                    if inputWasAttempted {
+                        steering.dispatchObservation?.finish()
+                    } else {
+                        steering.dispatchObservation?.confirmNotAttempted()
+                    }
+                }
                 steeringDebugLog("[AgentRunSteeringWake] Claude flush send completed id=\(steering.id) tab=\(tabID) runID=\(runID) attempt=\(runAttemptID) outcome=\(String(describing: sendOutcome))")
                 switch sendOutcome {
                 case .sent:
@@ -1681,11 +1695,22 @@ final class AgentModeRunService {
 
         // Preserve the existing relative Stop restoration order: steering drafts first, then
         // unattempted queued follow-up drafts prepended above them in FIFO order.
+        let steeringIDs = Set(session.pendingClaudeSteeringInstructions.map(\.id))
+            .union(session.pendingACPSteeringInstructions.map(\.id))
+        for steering in session.pendingClaudeSteeringInstructions {
+            steering.dispatchObservation?.confirmNotAttempted()
+        }
+        for steering in session.pendingACPSteeringInstructions {
+            steering.dispatchObservation?.confirmNotAttempted()
+        }
         restoreAllQueuedClaudeSteeringDrafts(tabID: tabID, session: session, strategy: .prependAlways)
         session.pendingClaudeSteeringInstructions.removeAll()
         restoreLocalACPSteeringDrafts(session.pendingACPSteeringInstructions, tabID: tabID, session: session)
         withdrawManagedACPSteering(session.pendingACPSteeringInstructions, session: session)
         session.pendingACPSteeringInstructions.removeAll()
+        for id in steeringIDs {
+            session.releaseContinuationOwnedQueuedTurn(id: id)
+        }
 
         var withdrawnPendingInstructions: [AgentRunPendingInstruction] = []
         if let scheduled = session.scheduledACPFollowUp {

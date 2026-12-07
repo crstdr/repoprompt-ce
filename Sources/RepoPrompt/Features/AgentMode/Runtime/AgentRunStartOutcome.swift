@@ -201,7 +201,11 @@ struct AgentDirectRunStartOptions: Equatable {
 /// An idle external submission observes the existing provider admission boundary, not
 /// the earlier transfer of a task to the session. Every provider-owned producer settles it.
 @MainActor
-final class AgentRunDispatchObservation {
+final class AgentRunDispatchObservation: Equatable {
+    nonisolated static func == (lhs: AgentRunDispatchObservation, rhs: AgentRunDispatchObservation) -> Bool {
+        lhs === rhs
+    }
+
     enum Outcome: Equatable {
         case dispatched, queued, notAttempted, unconfirmed
     }
@@ -209,14 +213,21 @@ final class AgentRunDispatchObservation {
     private let sink = AgentSessionLinkManagedSteerSink()
     private let beforePhysicalWrite: (@MainActor () async -> Bool)?
     private let onBeginAttempt: (@MainActor () -> Void)?
+    private let onConfirmNotAttempted: (@MainActor () -> Void)?
+    private let onSettled: (@MainActor (Outcome) -> Void)?
     private var attempted = false
+    private var settled = false
 
     init(
         beforePhysicalWrite: (@MainActor () async -> Bool)? = nil,
-        onBeginAttempt: (@MainActor () -> Void)? = nil
+        onBeginAttempt: (@MainActor () -> Void)? = nil,
+        onConfirmNotAttempted: (@MainActor () -> Void)? = nil,
+        onSettled: (@MainActor (Outcome) -> Void)? = nil
     ) {
         self.beforePhysicalWrite = beforePhysicalWrite
         self.onBeginAttempt = onBeginAttempt
+        self.onConfirmNotAttempted = onConfirmNotAttempted
+        self.onSettled = onSettled
     }
 
     /// Optional async pre-write fence (e.g. durable retirement of persisted restart-recovery
@@ -228,21 +239,33 @@ final class AgentRunDispatchObservation {
     }
 
     func beginAttempt() {
+        guard !settled else { return }
         attempted = true
         onBeginAttempt?()
     }
 
     func confirmDispatch() {
+        guard !settled else { return }
+        settled = true
+        onSettled?(.dispatched)
         sink.resolve(.delivered(.runStarted))
     }
 
     /// Use only when the transport guarantees that this input did not reach its write boundary.
     func confirmNotAttempted() {
+        guard !settled else { return }
+        settled = true
+        attempted = false
+        onConfirmNotAttempted?()
+        onSettled?(.notAttempted)
         sink.resolve(.notAccepted(message: "Initial provider dispatch was not attempted."))
     }
 
     func finish() {
+        guard !settled else { return }
         if attempted {
+            settled = true
+            onSettled?(.unconfirmed)
             sink.resolve(.unconfirmed(message: "Initial provider dispatch was not confirmed."))
         } else {
             confirmNotAttempted()

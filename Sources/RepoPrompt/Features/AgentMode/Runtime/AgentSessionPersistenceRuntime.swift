@@ -575,9 +575,13 @@ final class AgentSessionPersistenceRuntime {
     }
 
     func flushSave(for tabID: UUID) async {
-        guard let session = sessions[tabID] else { return }
+        _ = await flushSaveResult(for: tabID)
+    }
+
+    func flushSaveResult(for tabID: UUID) async -> AgentSessionSaveResult {
+        guard let session = sessions[tabID] else { return .notRequired }
         session.saveDebounceTask?.cancel()
-        _ = await saveSession(for: tabID)
+        return await saveSession(for: tabID)
     }
 
     /// Internal rather than private because the cross-session send transaction uses required

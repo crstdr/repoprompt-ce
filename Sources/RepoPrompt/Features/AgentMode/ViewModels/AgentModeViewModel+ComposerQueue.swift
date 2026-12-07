@@ -10,10 +10,14 @@ extension AgentModeViewModel {
     /// Derived, O(1) gate for opt-in composer queueing. Only enabled when the active session's
     /// provider runtime has a proven turn-boundary drain path for follow-up instructions.
     func canQueueComposerMessage(for session: TabSession) -> Bool {
+        let activeRewriteInTab = repromptOperations[session.tabID].map {
+            $0.phase.isBusy || $0.phase == .clarifying
+        } ?? false
         guard session.runState == .running
             || session.runState == .waitingForApproval
             || session.runState == .waitingForQuestion,
             session.purpose == nil,
+            !activeRewriteInTab,
             !session.isComposerSubmissionInFlight,
             !session.isPreparingInitialWorktree,
             !session.isChangingExecutionLocation,
@@ -36,8 +40,12 @@ extension AgentModeViewModel {
 
     /// Derived, O(1) gate for promoting an unreserved queued message to immediate steer (`Send now`).
     func canPromoteQueuedComposerMessage(for session: TabSession) -> Bool {
+        let activeRewriteInTab = repromptOperations[session.tabID].map {
+            $0.phase.isBusy || $0.phase == .clarifying
+        } ?? false
         guard !session.hasActiveQueuedFollowUpDispatch,
               !runtimeSessionStore.continuation.hasPendingStarts(for: session),
+              !activeRewriteInTab,
               !session.isComposerSubmissionInFlight,
               !session.terminalCommitInProgress,
               !session.isPreparingInitialWorktree,
@@ -183,12 +191,16 @@ extension AgentModeViewModel {
             linkExecutionRuntime.cancelAgentSessionLinkAutoWake(for: observerEndpoint, reason: .eligibilityLost)
         }
 
-        storeDraftText(for: tabID, "")
+        // The newly accepted live queue entry now owns crash recovery for the composer's
+        // draft, tagged files, and workflow; explicitly discharge any prior restart-recovery
+        // records so requeueing recovered tagged-file or workflow-only input never duplicates.
+        _ = session.dischargePersistedComposerQueueRecovery()
         session.pendingTaggedFileAttachments.removeAll()
         session.selectedWorkflow = nil
         if currentTabID == tabID {
             selectedWorkflow = nil
         }
+        storeDraftText(for: tabID, "")
         session.isDirty = true
         updateBindingsFromSession(session)
         persistenceRuntime.scheduleSave(for: tabID)
@@ -293,30 +305,66 @@ extension AgentModeViewModel {
 
         session.registerContinuationOwnedQueuedTurn(id: id, turn: promotedTurn)
 
-        @MainActor func settlePromotion(_ outcome: UserTurnSubmissionResult) {
+        var canonicalRecoveryAlreadyHandled = false
+        let promotedDispatchObservation = AgentRunDispatchObservation(
+            beforePhysicalWrite: { [weak self, weak session] in
+                guard let self, let session else { return false }
+                return await runtimeSessionStore.queuedComposer.retireQueuedComposerRecoveryBeforeWrite(
+                    id: id,
+                    session: session
+                )
+            },
+            onBeginAttempt: { [weak self, weak session] in
+                guard let self, let session else { return }
+                session.markQueuedComposerWriteAttempted(id: id)
+                session.isDirty = true
+                persistenceRuntime.scheduleSave(for: tabID)
+            },
+            onConfirmNotAttempted: { [weak self, weak session] in
+                guard let self, let session else { return }
+                session.revertQueuedComposerToQueuedOnProvenNotAttempted(id: id)
+                session.clearPreDispatchMaterializedUserItem(queueID: id)
+                persistenceRuntime.scheduleSave(for: tabID)
+            },
+            onSettled: { [weak self, weak session] _ in
+                guard let self, let session else { return }
+                session.releaseContinuationOwnedQueuedTurn(id: id)
+                updateBindingsFromSession(session)
+                persistenceRuntime.scheduleSave(for: tabID)
+                requestUIRefresh(tabID: tabID, urgent: true)
+            }
+        )
+
+        @MainActor func settlePromotionIngress(_ outcome: UserTurnSubmissionResult) {
             releaseComposerSubmitClaim(claim)
-            session.releaseContinuationOwnedQueuedTurn(id: id)
             if case let .blocked(message) = outcome {
+                session.releaseContinuationOwnedQueuedTurn(id: id)
                 if !session.isQueuedComposerWriteAttempted(id: id) {
-                    runtimeSessionStore.queuedComposer.restoreQueuedTurnsFIFO(
-                        [.init(
-                            id: id,
-                            rawDraftText: promotedTurn.repromptedText ?? promotedTurn.rawDraftText,
-                            taggedFileAttachments: promotedTurn.taggedFileAttachments,
-                            workflow: promotedTurn.selectedWorkflow,
-                            workflowMutationGeneration: promotedTurn.workflowMutationGeneration
-                        )],
-                        to: session,
-                        expectedBinding: restorationBinding,
-                        message: message
-                    )
-                    if currentTabID == tabID {
-                        selectedWorkflow = session.selectedWorkflow
+                    session.revertQueuedComposerToQueuedOnProvenNotAttempted(id: id)
+                    session.clearPreDispatchMaterializedUserItem(queueID: id)
+                    if !canonicalRecoveryAlreadyHandled {
+                        runtimeSessionStore.queuedComposer.restoreQueuedTurnsFIFO(
+                            [.init(
+                                id: id,
+                                rawDraftText: promotedTurn.repromptedText ?? promotedTurn.rawDraftText,
+                                taggedFileAttachments: promotedTurn.taggedFileAttachments,
+                                workflow: promotedTurn.selectedWorkflow,
+                                workflowMutationGeneration: promotedTurn.workflowMutationGeneration
+                            )],
+                            to: session,
+                            expectedBinding: restorationBinding,
+                            message: message
+                        )
+                        if currentTabID == tabID {
+                            selectedWorkflow = session.selectedWorkflow
+                        }
                     }
                 }
-            } else {
-                session.markQueuedComposerWriteAttempted(id: id)
             }
+            // Note: on `.submitted`, do NOT mark `id` attempted at the submission-acceptance
+            // boundary; `promotedDispatchObservation` carries pre-write retirement, write-attempt
+            // marking, pre-dispatch row exclusion, and continuation-owned turn release all the way
+            // to the provider's actual physical write boundary.
             updateBindingsFromSession(session)
             persistenceRuntime.scheduleSave(for: tabID)
             requestUIRefresh(tabID: tabID, urgent: true)
@@ -342,16 +390,23 @@ extension AgentModeViewModel {
             providerSwitchClaim: claim,
             dischargesRestartRecovery: false,
             clearsLiveComposerStateOnPreparedSend: false,
+            promotedQueueID: id,
+            promotedDispatchObservation: promotedDispatchObservation,
+            onCanonicalRecoveryHandled: { canonicalRecoveryAlreadyHandled = true },
             scheduledProviderSwitchSubmission: { [self] task in
                 asyncTaskTransferred = true
-                runtimeSessionStore.continuation.trackProducer(for: session) {
+                let tracked = runtimeSessionStore.continuation.trackProducer(for: session) {
                     let asyncResult = await task.value
-                    settlePromotion(asyncResult)
+                    settlePromotionIngress(asyncResult)
+                }
+                if tracked == nil {
+                    task.cancel()
+                    settlePromotionIngress(.blocked(message: Self.staleComposerSubmitTargetMessage))
                 }
             }
         )
         if !asyncTaskTransferred {
-            settlePromotion(result)
+            settlePromotionIngress(result)
         } else {
             updateBindingsFromSession(session)
             persistenceRuntime.scheduleSave(for: tabID)

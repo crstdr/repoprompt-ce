@@ -182,9 +182,12 @@ struct AgentRunPendingInstruction: Equatable, Identifiable, ExpressibleByStringL
         Self(providerText: text, localDraftText: nil)
     }
 
-    /// Value equality stays compatible with `ExpressibleByStringLiteral` and existing callers.
-    /// Reservation, cancel, and promote paths match explicitly by `id`.
+    /// Deferred local-composer turns compare by unique `id` so two identical queued drafts
+    /// are never conflated; materialized entries retain `ExpressibleByStringLiteral` compatibility.
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.payload == rhs.payload && lhs.stopFence == rhs.stopFence
+        if lhs.isDeferredLocalComposer || rhs.isDeferredLocalComposer {
+            return lhs.id == rhs.id && lhs.payload == rhs.payload && lhs.stopFence == rhs.stopFence
+        }
+        return lhs.payload == rhs.payload && lhs.stopFence == rhs.stopFence
     }
 }

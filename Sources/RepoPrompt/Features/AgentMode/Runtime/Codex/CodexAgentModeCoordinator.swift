@@ -3631,6 +3631,9 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                 session: session
             ) ?? true
             guard ownsFallbackDispatch() else {
+                if !session.isQueuedComposerWriteAttempted(id: liveEntry.id) {
+                    session.revertQueuedComposerToQueuedOnProvenNotAttempted(id: liveEntry.id)
+                }
                 linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchNotAttempted(
                     for: session,
                     dispatchID: promptDispatchID
@@ -3642,6 +3645,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                   liveEntry.externalInputFence?.isCurrent() != false,
                   liveEntry.stopFence?.permitsStart(of: session) ?? true
             else {
+                session.revertQueuedComposerToQueuedOnProvenNotAttempted(id: liveEntry.id)
                 linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchNotAttempted(
                     for: session,
                     dispatchID: promptDispatchID
@@ -3850,33 +3854,20 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             presentationRuntime.setAgentRunActive(session, isActive: false)
         }
         if restoresFailedEntry {
-            let remaining = session.codexFallbackQueue
-            session.codexFallbackQueue.removeAll()
-            let combined = [entry] + remaining
-            for item in remaining {
-                if case let .mcp(attemptID) = item.origin {
-                    session.codexSteerAckTracker.markStale(
-                        attemptID: attemptID,
-                        reason: "Codex queued follow-ups were cancelled after an earlier queued dispatch failed."
-                    )
-                }
-                if let optimisticUserItemID = item.optimisticUserItemID,
-                   let index = session.items.firstIndex(where: { $0.id == optimisticUserItemID })
-                {
-                    _ = session.removeItem(at: index)
-                }
-            }
-            restoreCodexFallbackEntriesFIFO(
-                combined,
-                session: session,
-                expectedBinding: restorationBinding,
-                reason: "Restored queued messages to draft after queued Codex dispatch failed."
-            )
-        } else if !session.codexFallbackQueue.isEmpty {
             abandonCodexFallbackQueue(
                 session: session,
-                reason: "Codex queued follow-ups were cancelled after an earlier queued dispatch failed."
+                reason: "Restored queued messages to draft after queued Codex dispatch failed.",
+                expectedBinding: restorationBinding,
+                additionalFailedHead: entry
             )
+            return
+        } else if !session.codexFallbackQueue.isEmpty || session.codexFallbackDispatchInFlight != nil {
+            abandonCodexFallbackQueue(
+                session: session,
+                reason: "Codex queued follow-ups were cancelled after an earlier queued dispatch failed.",
+                expectedBinding: restorationBinding
+            )
+            return
         }
         presentationRuntime.requestUIRefresh(for: session, urgent: true)
         persistenceRuntime?.scheduleSave(for: session)
@@ -3946,9 +3937,11 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     private func abandonCodexFallbackQueue(
         session: AgentTabSession,
         reason: String,
-        mode: CodexFallbackAbandonmentMode = .restoreInput
+        mode: CodexFallbackAbandonmentMode = .restoreInput,
+        expectedBinding: AgentSessionQueuedComposerRuntime.BindingFence? = nil,
+        additionalFailedHead: AgentTabSession.CodexFallbackQueueEntry? = nil
     ) {
-        let restorationBinding = AgentSessionQueuedComposerRuntime.BindingFence(session: session)
+        let restorationBinding = expectedBinding ?? AgentSessionQueuedComposerRuntime.BindingFence(session: session)
         session.codexFallbackPumpTask?.cancel()
         session.codexFallbackPumpTask = nil
         session.codexFallbackSuccessorRetryTask?.cancel()
@@ -3962,8 +3955,52 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             guard let entry else { return nil }
             return (attempt.wakeID, attempt.isPeriodic ? .codexFallback(queueID: entry.id) : .autoWake(wakeID: attempt.wakeID))
         }
+        // Clear both in-flight and queued ownership synchronously before restoring so any suspended
+        // pre-write dispatcher observes `ownsFallbackDispatch() == false` and cannot double-restore.
+        let inFlight = session.codexFallbackDispatchInFlight
+        session.codexFallbackDispatchInFlight = nil
         let queued = session.codexFallbackQueue
         session.codexFallbackQueue.removeAll()
+
+        var entriesToRestore: [AgentTabSession.CodexFallbackQueueEntry] = []
+        if let head = additionalFailedHead,
+           !head.writeAttempted,
+           !session.isQueuedComposerWriteAttempted(id: head.id)
+        {
+            session.revertQueuedComposerToQueuedOnProvenNotAttempted(id: head.id)
+            session.clearPreDispatchMaterializedUserItem(queueID: head.id)
+            entriesToRestore.append(head)
+        }
+        if let inFlight {
+            if case let .mcp(attemptID) = inFlight.origin {
+                session.codexSteerAckTracker.markStale(attemptID: attemptID, reason: reason)
+            }
+            let inFlightUnattempted = !inFlight.writeAttempted && !session.isQueuedComposerWriteAttempted(id: inFlight.id)
+            if inFlightUnattempted, inFlight.deferredComposerTurn != nil {
+                session.revertQueuedComposerToQueuedOnProvenNotAttempted(id: inFlight.id)
+                session.clearPreDispatchMaterializedUserItem(queueID: inFlight.id)
+                if let optimisticUserItemID = inFlight.optimisticUserItemID,
+                   let index = session.items.firstIndex(where: { $0.id == optimisticUserItemID })
+                {
+                    _ = session.removeItem(at: index)
+                }
+                attachmentRuntime?.finalizeAttachmentsForTurn(
+                    for: session,
+                    reservationID: inFlight.attachmentReservationID,
+                    disposition: .restoreToPending
+                )
+                entriesToRestore.append(inFlight)
+            } else {
+                attachmentRuntime?.finalizeAttachmentsForTurn(
+                    for: session,
+                    reservationID: inFlight.attachmentReservationID,
+                    disposition: .keepFiles
+                )
+                if mode == .restoreInput {
+                    session.appendItem(.error(reason, sequenceIndex: session.nextSequenceIndex))
+                }
+            }
+        }
         for entry in queued {
             if case let .mcp(attemptID) = entry.origin {
                 session.codexSteerAckTracker.markStale(attemptID: attemptID, reason: reason)
@@ -3973,28 +4010,18 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             {
                 _ = session.removeItem(at: index)
             }
+            if !entry.writeAttempted, !session.isQueuedComposerWriteAttempted(id: entry.id) {
+                session.cancelRetiringQueuedComposerRecoveryBeforeWrite(id: entry.id)
+                entriesToRestore.append(entry)
+            }
         }
-        if mode == .restoreInput, !queued.isEmpty {
+        if mode == .restoreInput, !entriesToRestore.isEmpty {
             restoreCodexFallbackEntriesFIFO(
-                queued,
+                entriesToRestore,
                 session: session,
                 expectedBinding: restorationBinding,
                 reason: reason
             )
-        }
-        if let inFlight = session.codexFallbackDispatchInFlight {
-            if case let .mcp(attemptID) = inFlight.origin {
-                session.codexSteerAckTracker.markStale(attemptID: attemptID, reason: reason)
-            }
-            attachmentRuntime?.finalizeAttachmentsForTurn(
-                for: session,
-                reservationID: inFlight.attachmentReservationID,
-                disposition: .keepFiles
-            )
-            session.codexFallbackDispatchInFlight = nil
-            if mode == .restoreInput {
-                session.appendItem(.error(reason, sequenceIndex: session.nextSequenceIndex))
-            }
         }
         if let (wakeID, dispatchID) = abandonedWake, session.oversight.pendingAutoWake?.wakeID == wakeID {
             linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchNotAttempted(

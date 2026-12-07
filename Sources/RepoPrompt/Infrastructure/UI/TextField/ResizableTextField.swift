@@ -103,23 +103,40 @@ final class AttachmentAwareTextView: NSTextView {
         super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
     }
 
+    private var consumedQueueReturnShortcutOnInitialKeyDown = false
+
+    override func keyUp(with event: NSEvent) {
+        if isQueueReturnTrigger(event) {
+            consumedQueueReturnShortcutOnInitialKeyDown = false
+        }
+        super.keyUp(with: event)
+    }
+
     override func keyDown(with event: NSEvent) {
         let previousEvent = currentKeyDownEvent
         currentKeyDownEvent = event
         defer { currentKeyDownEvent = previousEvent }
         if handleReadOnlyReturn(event) { return }
-        let hasActiveOverlay = hasActiveOverlayProvider?() == true
         // Remapped bindings without Command never reach performKeyEquivalent.
-        if !hasActiveOverlay, commandReturnMatcher != nil, isEditable, !hasMarkedText(), let commandReturnHandler,
+        if commandReturnMatcher != nil, isEditable, !hasMarkedText(), let commandReturnHandler,
            isCommandReturnTrigger(event), event.isARepeat || commandReturnHandler()
         {
+            consumedQueueReturnShortcutOnInitialKeyDown = false
             return
         }
+        let hasActiveOverlay = hasActiveOverlayProvider?() == true
         if !hasActiveOverlay, isEditable, !hasMarkedText(), let queueReturnHandler,
            isQueueReturnTrigger(event)
         {
-            if event.isARepeat { return }
-            if queueReturnHandler() { return }
+            if event.isARepeat {
+                if consumedQueueReturnShortcutOnInitialKeyDown { return }
+            } else {
+                let consumed = queueReturnHandler()
+                consumedQueueReturnShortcutOnInitialKeyDown = consumed
+                if consumed { return }
+            }
+        } else if !event.isARepeat {
+            consumedQueueReturnShortcutOnInitialKeyDown = false
         }
         super.keyDown(with: event)
     }
@@ -149,17 +166,25 @@ final class AttachmentAwareTextView: NSTextView {
         {
             beginUserEditingHandler?()
         }
-        let hasActiveOverlay = hasActiveOverlayProvider?() == true
-        if !hasActiveOverlay, isCommandReturnTrigger(event), window?.firstResponder === self, isEditable, !hasMarkedText(),
+        if isCommandReturnTrigger(event), window?.firstResponder === self, isEditable, !hasMarkedText(),
            let commandReturnHandler
         {
-            if event.isARepeat || commandReturnHandler() { return true }
+            if event.isARepeat || commandReturnHandler() {
+                consumedQueueReturnShortcutOnInitialKeyDown = false
+                return true
+            }
         }
+        let hasActiveOverlay = hasActiveOverlayProvider?() == true
         if !hasActiveOverlay, isQueueReturnTrigger(event), window?.firstResponder === self, isEditable, !hasMarkedText(),
            let queueReturnHandler
         {
-            if event.isARepeat { return true }
-            if queueReturnHandler() { return true }
+            if event.isARepeat {
+                if consumedQueueReturnShortcutOnInitialKeyDown { return true }
+            } else {
+                let consumed = queueReturnHandler()
+                consumedQueueReturnShortcutOnInitialKeyDown = consumed
+                if consumed { return true }
+            }
         }
         return super.performKeyEquivalent(with: event)
     }

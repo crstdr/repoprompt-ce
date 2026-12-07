@@ -512,19 +512,21 @@ final class AgentSessionRunStartRuntime {
     /// The existing run service remains the serialized transport/drain authority.
     @discardableResult
     func queueClaudeSteering(
+        id: UUID = UUID(),
         session: AgentTabSession, service: AgentModeRunService, wrappedText: String,
         attachments: [AgentFileAttachment], taggedFiles: [AgentTaggedFileAttachment],
         draftText: String, userItem: AgentChatItem, localComposerCandidate: UUID?,
         skipsSlashExpansion: Bool, providerTaggedFiles: [AgentTaggedFileAttachment]? = nil,
         accepted: (() -> Void)? = nil,
-        inputAdmission: AgentSessionProviderInputRuntime.Admission? = nil
+        inputAdmission: AgentSessionProviderInputRuntime.Admission? = nil,
+        dispatchObservation: AgentRunDispatchObservation? = nil
     ) -> Bool {
         guard let owner = scope, owner.sessions[session.tabID] === session,
               !owner.hasReleasedWriterClaims else { return false }
         // Claude Code preserves draft text and wakes current MCP waiters as soon
         // as the local steering request is accepted, then sends after MCP tools idle.
         let steering = AgentTabSession.ClaudeSteeringInstruction(
-            id: UUID(),
+            id: id,
             targetRunID: session.runID,
             targetRunAttemptID: session.activeRunAttemptID,
             providerText: wrappedText,
@@ -536,7 +538,8 @@ final class AgentSessionRunStartRuntime {
             supersedingProtectedTurnIDs: [],
             skipsSlashExpansion: skipsSlashExpansion,
             providerTaggedFileAttachments: providerTaggedFiles,
-            runtimeInputAdmission: inputAdmission
+            runtimeInputAdmission: inputAdmission,
+            dispatchObservation: dispatchObservation
         )
         session.pendingClaudeSteeringInstructions.append(steering)
         session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)

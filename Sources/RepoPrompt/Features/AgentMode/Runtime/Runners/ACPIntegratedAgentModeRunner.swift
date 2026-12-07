@@ -805,7 +805,8 @@ final class ACPIntegratedAgentModeRunner {
         targetController: ACPAgentSessionController,
         writeReceipt: ACPAgentSessionController.PromptWriteReceipt? = nil,
         inputResourcesAreCurrent: @escaping @MainActor () -> Bool = { true },
-        validateInputResources: (@MainActor () async -> Bool)? = nil
+        validateInputResources: (@MainActor () async -> Bool)? = nil,
+        dispatchObservations: [AgentRunDispatchObservation] = []
     ) async -> Bool {
         guard inputResourcesAreCurrent() else { return false }
         guard session.operationAdmissionFailureMessage == nil else { return false }
@@ -915,12 +916,31 @@ final class ACPIntegratedAgentModeRunner {
                 session: session, runID: runID, runAttemptID: runAttemptID,
                 controller: controller, dispatch: oversightDispatch
             ) else {
+                dispatchObservations.forEach { $0.confirmNotAttempted() }
                 return false
+            }
+            if !dispatchObservations.isEmpty {
+                var allRetired = true
+                for obs in dispatchObservations {
+                    if await !(obs.preparePhysicalWrite()) {
+                        allRetired = false
+                        break
+                    }
+                }
+                guard allRetired, inputResourcesAreCurrent(), retainPhysicalDispatchAfterProof(
+                    session: session, runID: runID, runAttemptID: runAttemptID,
+                    controller: controller, dispatch: oversightDispatch
+                ) else {
+                    dispatchObservations.forEach { $0.confirmNotAttempted() }
+                    hooks.providerInput.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, oversightDispatch)
+                    return false
+                }
             }
             guard hooks.providerInput.acquireAgentSessionLinkPhysicalDispatch(
                 session,
                 oversightDispatch
             ) else {
+                dispatchObservations.forEach { $0.confirmNotAttempted() }
                 hooks.providerInput.recordAgentSessionLinkPhysicalDispatchNotAttempted(
                     session,
                     oversightDispatch
@@ -928,11 +948,27 @@ final class ACPIntegratedAgentModeRunner {
                 return false
             }
             monitoring = decorated
+        } else if !dispatchObservations.isEmpty {
+            var allRetired = true
+            for obs in dispatchObservations {
+                if await !(obs.preparePhysicalWrite()) {
+                    allRetired = false
+                    break
+                }
+            }
+            guard allRetired, inputResourcesAreCurrent(),
+                  session.runID == runID, session.activeRunAttemptID == runAttemptID,
+                  session.acpController === controller
+            else {
+                dispatchObservations.forEach { $0.confirmNotAttempted() }
+                return false
+            }
         }
         if let dispatchID = carry.dispatchID {
             guard session.selfCompactNoteDispatchIsCurrent(dispatchID),
                   AgentSelfCompactParkedPrefix.markAttempted(dispatchID, session: session)
             else {
+                dispatchObservations.forEach { $0.confirmNotAttempted() }
                 // The failed claim does not own an attempt marker to clear.
                 if !carry.exactNote {
                     hooks.providerInput.recordAgentSessionLinkPhysicalDispatchFailure(session, oversightDispatch)
@@ -943,22 +979,30 @@ final class ACPIntegratedAgentModeRunner {
         }
 
         do {
-            guard inputResourcesAreCurrent() else { return false }
+            guard inputResourcesAreCurrent() else {
+                dispatchObservations.forEach { $0.confirmNotAttempted() }
+                return false
+            }
             if let owner = session.activeRunOwnership, session.quietLedger.quietMode(owner: owner) == .exactZeroToolToken {
                 session.quietLedger.noteOccurrence(owner: owner)
             }
             log("active steering session/prompt begin attempt=\(runAttemptID)", runID: runID)
             let released = inputProof.map { hooks.providerInput.handoffAgentSessionLinkProviderInput(session, oversightDispatch, monitoring?.claim, $0) }
-            guard released?.mustAbortDispatch != true else { return false }
+            guard released?.mustAbortDispatch != true else {
+                dispatchObservations.forEach { $0.confirmNotAttempted() }
+                return false
+            }
             let oracle = carry.exactNote ? nil : session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
             defer { session.oracleBackgroundAwareness.release(oracle) }
             let outbound = released?.message(agentMessage) ?? agentMessage
             let acknowledge = reserveWakeMarkerAcknowledgment(session: session, monitoring: monitoring, claim: released?.claim)
+            dispatchObservations.forEach { $0.beginAttempt() }
             try await controller.prompt(
                 oracle?.decorating(outbound) ?? outbound, request: runRequest,
                 writeReceipt: writeReceipt, steeringActivePrompt: steersWithoutCancel,
                 acknowledgeBeforeTerminal: acknowledge
             )
+            dispatchObservations.forEach { $0.confirmDispatch() }
             session.oracleBackgroundAwareness.accept(oracle)
             acceptPromptInput(session: session, monitoring: acknowledge == nil ? monitoring : nil, claim: released?.claim, carry: carry)
             log("active steering session/prompt completed attempt=\(runAttemptID)", runID: runID)
@@ -969,7 +1013,16 @@ final class ACPIntegratedAgentModeRunner {
             // the terminal and finalized the run, so do not require the original
             // activeRunAttemptID to still be present here.
             return true
+        } catch is ACPAgentSessionController.PromptTextBudgetExceeded {
+            dispatchObservations.forEach { $0.confirmNotAttempted() }
+            await recordPromptFailure(session: session, controller: controller, carry: carry, oversightDispatch: oversightDispatch)
+            return false
         } catch {
+            if writeReceipt?.mayHaveBeenWritten == false {
+                dispatchObservations.forEach { $0.confirmNotAttempted() }
+            } else {
+                dispatchObservations.forEach { $0.finish() }
+            }
             await recordPromptFailure(session: session, controller: controller, carry: carry, oversightDispatch: oversightDispatch)
             let normalized = await controller.normalizeError(error)
             let normalizedText = displayText(for: normalized)
@@ -1570,6 +1623,7 @@ final class ACPIntegratedAgentModeRunner {
                 session.quietLedger.noteOccurrence(owner: owner)
             }
         }
+        let dispatchObservation = providerLaunchInput?.dispatchObservation ?? startOutcome?.dispatchObservation
         // The exact framed note is the whole provider input and must not be decorated.
         if !carry.exactNote {
             validateQuietProvider()
@@ -1581,6 +1635,7 @@ final class ACPIntegratedAgentModeRunner {
             // Required lane content is the turn's only new provider input. Refusal is a quiet
             // pre-acceptance cancellation, not an ACP prompt failure.
             guard !decorated.mustAbortDispatch else {
+                dispatchObservation?.confirmNotAttempted()
                 hooks.providerInput.recordAgentSessionLinkPhysicalDispatchNotAttempted(
                     session,
                     oversightDispatch
@@ -1592,10 +1647,14 @@ final class ACPIntegratedAgentModeRunner {
                 testAtStartupBoundary?(.providerInputProved)
             #endif
             let disposition = receipt.disposition(for: session)
-            guard disposition != .claimLost else { return .superseded }
+            guard disposition != .claimLost else {
+                dispatchObservation?.confirmNotAttempted()
+                return .superseded
+            }
             guard !Task.isCancelled, session.runID == runID,
                   session.activeRunAttemptID == runAttemptID, session.acpController === controller
             else {
+                dispatchObservation?.confirmNotAttempted()
                 // Cleanup hooks address the session's wake namespace. They are not permission
                 // to cancel a later attempt merely because the writer itself stayed the same.
                 guard ownsOriginalAttemptOrTerminal(session, runID: runID, runAttemptID: runAttemptID) else { return .superseded }
@@ -1603,14 +1662,42 @@ final class ACPIntegratedAgentModeRunner {
                 return .cancelled
             }
             guard disposition == .current, providerLaunchInput?.isCurrent(for: session) != false else {
+                dispatchObservation?.confirmNotAttempted()
                 hooks.providerInput.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, oversightDispatch)
                 return retainsControllerOnRefusal ? .cancelledBeforeSend : .cancelled
+            }
+            // Durably retire persisted queue recovery BEFORE acquiring oversight physical dispatch
+            // or marking parked self-compact notes attempted, so a pre-write retirement failure
+            // records `NotAttempted` (never `Failure`) and preserves warm-controller refusal semantics.
+            if let dispatchObservation {
+                let retired = await dispatchObservation.preparePhysicalWrite()
+                let postRetireDisposition = receipt.disposition(for: session)
+                guard postRetireDisposition != .claimLost else {
+                    dispatchObservation.confirmNotAttempted()
+                    return .superseded
+                }
+                guard !Task.isCancelled, session.runID == runID,
+                      session.activeRunAttemptID == runAttemptID, session.acpController === controller
+                else {
+                    dispatchObservation.confirmNotAttempted()
+                    guard ownsOriginalAttemptOrTerminal(session, runID: runID, runAttemptID: runAttemptID) else { return .superseded }
+                    hooks.providerInput.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, oversightDispatch)
+                    return .cancelled
+                }
+                guard retired, postRetireDisposition == .current,
+                      providerLaunchInput?.isCurrent(for: session) != false
+                else {
+                    dispatchObservation.confirmNotAttempted()
+                    hooks.providerInput.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, oversightDispatch)
+                    return retainsControllerOnRefusal ? .cancelledBeforeSend : .cancelled
+                }
             }
             validateQuietProvider()
             guard hooks.providerInput.acquireAgentSessionLinkPhysicalDispatch(
                 session,
                 oversightDispatch
             ) else {
+                dispatchObservation?.confirmNotAttempted()
                 hooks.providerInput.recordAgentSessionLinkPhysicalDispatchNotAttempted(
                     session,
                     oversightDispatch
@@ -1618,11 +1705,28 @@ final class ACPIntegratedAgentModeRunner {
                 return .cancelled
             }
             monitoring = decorated
+        } else if let dispatchObservation {
+            let retired = await dispatchObservation.preparePhysicalWrite()
+            let postRetireDisposition = receipt.disposition(for: session)
+            guard postRetireDisposition != .claimLost else {
+                dispatchObservation.confirmNotAttempted()
+                return .superseded
+            }
+            guard retired, !Task.isCancelled,
+                  isStartupStillCurrent(session: session, runID: runID, runAttemptID: runAttemptID),
+                  session.acpController === controller,
+                  postRetireDisposition == .current,
+                  providerLaunchInput?.isCurrent(for: session) != false
+            else {
+                dispatchObservation.confirmNotAttempted()
+                return retainsControllerOnRefusal ? .cancelledBeforeSend : .cancelled
+            }
         }
         if let dispatchID = carry.dispatchID {
             guard session.selfCompactNoteDispatchIsCurrent(dispatchID),
                   AgentSelfCompactParkedPrefix.markAttempted(dispatchID, session: session)
             else {
+                dispatchObservation?.confirmNotAttempted()
                 // Another sender may already own this note's one-shot attempt. A stale dedicated
                 // sender has no marker to clear and must not re-park an ordinary in-flight send.
                 if !carry.exactNote {
@@ -1636,27 +1740,6 @@ final class ACPIntegratedAgentModeRunner {
             hooks.persistence.scheduleSave(session)
         }
 
-        let dispatchObservation = providerLaunchInput?.dispatchObservation ?? startOutcome?.dispatchObservation
-        if let dispatchObservation {
-            let retired = await dispatchObservation.preparePhysicalWrite()
-            let disposition = receipt.disposition(for: session)
-            guard disposition != .claimLost else {
-                dispatchObservation.confirmNotAttempted()
-                return .superseded
-            }
-            guard retired, !Task.isCancelled,
-                  isStartupStillCurrent(session: session, runID: runID, runAttemptID: runAttemptID),
-                  session.acpController === controller,
-                  disposition == .current,
-                  providerLaunchInput?.isCurrent(for: session) != false
-            else {
-                dispatchObservation.confirmNotAttempted()
-                if !carry.exactNote {
-                    hooks.providerInput.recordAgentSessionLinkPhysicalDispatchFailure(session, oversightDispatch)
-                }
-                return .cancelled
-            }
-        }
         if let owner = session.activeRunOwnership, session.quietLedger.quietMode(owner: owner) == .exactZeroToolToken,
            !antigravityHostIsDrained(runID) || toolTrackingByTabID[session.tabID]?.isTracking(runID: runID, attemptID: owner.attemptID) != true
         {

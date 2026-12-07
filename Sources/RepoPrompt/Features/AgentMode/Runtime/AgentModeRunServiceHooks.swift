@@ -483,10 +483,13 @@ extension AgentModeRunService.Hooks {
                 }
                 // Preserve existing MCP managed follow-up retry delivery: if retry exhaustion
                 // released the reservation on a materialized instruction, a later duplicate-commit
-                // acceptance can still deliver that untouched materialized instruction once.
-                guard let index = session.pendingInstructions.firstIndex(where: {
-                    $0.id == reservation.instructionID && !$0.isDeferredLocalComposer
-                }) else {
+                // acceptance can still deliver that untouched materialized instruction once —
+                // never stealing an instruction currently reserved by a competing active transfer.
+                guard session.reservedPendingInstruction?.instructionID != reservation.instructionID,
+                      let index = session.pendingInstructions.firstIndex(where: {
+                          $0.id == reservation.instructionID && !$0.isDeferredLocalComposer
+                      })
+                else {
                     return nil
                 }
                 let removed = session.pendingInstructions.remove(at: index)

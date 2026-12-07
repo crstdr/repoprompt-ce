@@ -106,6 +106,7 @@ final class AgentSessionQueuedComposerRuntime {
             modelRouterSettingsStore: GlobalSettingsStore? = nil,
             cancelsPendingWake: Bool,
             dischargesRestartRecovery: Bool = true,
+            preDispatchQueueID: UUID? = nil,
             onAfterAppendShouldAbort: ((_ publicationStillOwnsRow: Bool) -> Bool)? = nil
         )
         /// Materializing a deferred local-composer turn at turn-boundary continuation or Codex fallback dispatch.
@@ -172,32 +173,48 @@ final class AgentSessionQueuedComposerRuntime {
         var succeeded = false
         defer {
             if !succeeded, !session.isQueuedComposerWriteAttempted(id: id) {
-                session.cancelRetiringQueuedComposerRecoveryBeforeWrite(id: id)
+                session.revertQueuedComposerToQueuedOnProvenNotAttempted(id: id)
             }
         }
         guard let sessionID = session.activeAgentSessionID else {
             succeeded = true
             return true
         }
-        if owner.persistence.hasInFlightSave(sessionID: sessionID) {
-            await owner.persistence.waitForInFlightSave(sessionID: sessionID)
-            guard owner.sessions[session.tabID] === session, binding.matches(session) else {
+        for _ in 0 ..< 3 {
+            if owner.persistence.hasInFlightSave(sessionID: sessionID) {
+                await owner.persistence.waitForInFlightSave(sessionID: sessionID)
+                guard !Task.isCancelled,
+                      owner.sessions[session.tabID] === session,
+                      binding.matches(session)
+                else {
+                    return false
+                }
+            }
+            guard session.persistedComposerQueueRecoveryIDsOnDisk.contains(id) else {
+                succeeded = true
+                return true
+            }
+            // An already-clean saved session (or an intervening save that just finished and
+            // cleared `isDirty` while committing `id` to disk) must be marked dirty so the
+            // retirement projection actually persists instead of returning `.notRequired`.
+            session.isDirty = true
+            let result = await owner.persistence.flushSaveResult(for: session.tabID)
+            guard !Task.isCancelled,
+                  owner.sessions[session.tabID] === session,
+                  binding.matches(session)
+            else {
                 return false
             }
-        }
-        guard session.persistedComposerQueueRecoveryIDsOnDisk.contains(id) else {
-            succeeded = true
-            return true
-        }
-        await owner.persistence.flushSave(for: session.tabID)
-        guard owner.sessions[session.tabID] === session, binding.matches(session) else {
+            if !session.persistedComposerQueueRecoveryIDsOnDisk.contains(id) {
+                succeeded = true
+                return true
+            }
+            if case .deferred = result, owner.persistence.hasInFlightSave(sessionID: sessionID) {
+                continue
+            }
             return false
         }
-        if session.persistedComposerQueueRecoveryIDsOnDisk.contains(id) {
-            return false
-        }
-        succeeded = true
-        return true
+        return false
     }
 
     /// Shared scope-owned deferred continuation launch settlement used by both canonical and
@@ -237,6 +254,12 @@ final class AgentSessionQueuedComposerRuntime {
                 session.markQueuedComposerWriteAttempted(id: instruction.id)
                 session.isDirty = true
                 self?.scope?.persistence.scheduleSave(for: session)
+            },
+            onConfirmNotAttempted: { [weak self, weak session] in
+                guard let session else { return }
+                session.revertQueuedComposerToQueuedOnProvenNotAttempted(id: instruction.id)
+                session.clearPreDispatchMaterializedUserItem(queueID: instruction.id)
+                self?.scope?.persistence.scheduleSave(for: session)
             }
         )
         outcome.dispatchObservation = dispatchObservation
@@ -272,15 +295,14 @@ final class AgentSessionQueuedComposerRuntime {
             session.settleLocalComposerOrigin(accepted.localComposerCandidate, disposition: .retained)
             outcome.deferredTurnRestorationEntry = nil
         case .notAttempted:
-            session.cancelRetiringQueuedComposerRecoveryBeforeWrite(id: instruction.id)
+            session.revertQueuedComposerToQueuedOnProvenNotAttempted(id: instruction.id)
             session.clearPreDispatchMaterializedUserItem(queueID: instruction.id)
             _ = rollbackExactMaterializedTurn(
                 session: session,
                 accepted: accepted,
                 expectedBinding: restorationBinding
             )
-            outcome.deferredTurnRestorationEntry = session.isQueuedComposerWriteAttempted(id: instruction.id)
-                ? nil : RestorableEntry.from(instruction)
+            outcome.deferredTurnRestorationEntry = RestorableEntry.from(instruction)
             outcome.recordStartFailure(message: "Queued message was not dispatched to the provider.")
         case .unconfirmed:
             session.clearPreDispatchMaterializedUserItem(queueID: instruction.id)
@@ -297,7 +319,7 @@ final class AgentSessionQueuedComposerRuntime {
     ) -> AcceptedTurn {
         guard let owner = scope else {
             let fallbackItem: AgentChatItem = switch mode {
-            case let .ordinarySubmission(userItem, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _):
+            case let .ordinarySubmission(userItem, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _):
                 userItem
             case let .deferredQueueMaterialization(turn, _, _),
                  let .instructionWaitDelivery(turn, _):
@@ -337,7 +359,7 @@ final class AgentSessionQueuedComposerRuntime {
         case let .ordinarySubmission(
             item, rawDraftText, substantiveText, localInput, managed, codexAttemptID, origin,
             restorationWorkflow, publication, host, rAudit, aeAudit, rpAudit, routerSettings,
-            shouldCancelWake, shouldDischargeRecovery, abortCheck
+            shouldCancelWake, shouldDischargeRecovery, queueID, abortCheck
         ):
             userItem = item
             hasSubstantiveUserText = substantiveText
@@ -356,7 +378,7 @@ final class AgentSessionQueuedComposerRuntime {
             rawTextForAutoSelect = rawDraftText
             cancelsPendingWake = shouldCancelWake
             dischargesRestartRecovery = shouldDischargeRecovery && localInput && managed == nil && codexAttemptID == nil
-            preDispatchQueueID = nil
+            preDispatchQueueID = queueID
             onAfterAppendShouldAbort = abortCheck
 
         case let .deferredQueueMaterialization(turn, queueID, routerSettings):
@@ -562,19 +584,30 @@ final class AgentSessionQueuedComposerRuntime {
             prepend: true
         )
 
+        var restoredWorkflowPillIndex: Int?
         if session.selectedWorkflow == nil,
-           let workflowEntry = entries.first(where: { $0.workflow != nil }),
-           let workflow = workflowEntry.workflow,
-           workflowEntry.workflowMutationGeneration == nil
-           || session.userWorkflowSelectionMutationGeneration == workflowEntry.workflowMutationGeneration
+           let pillIndex = entries.lastIndex(where: {
+               $0.workflow != nil
+                   && (
+                       $0.workflowMutationGeneration == nil
+                           || session.userWorkflowSelectionMutationGeneration == $0.workflowMutationGeneration
+                   )
+           }),
+           let workflow = entries[pillIndex].workflow
         {
             session.selectedWorkflow = workflow
+            restoredWorkflowPillIndex = pillIndex
         }
 
-        let orderedDrafts = entries
-            .map(\.rawDraftText)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+        var orderedDrafts: [String] = []
+        for (index, entry) in entries.enumerated() {
+            let trimmed = entry.rawDraftText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                orderedDrafts.append(trimmed)
+            } else if index != restoredWorkflowPillIndex, let workflow = entry.workflow {
+                orderedDrafts.append(Self.workflowOnlyFallbackDraftLine(for: workflow))
+            }
+        }
         if !orderedDrafts.isEmpty {
             let combined = orderedDrafts.joined(separator: "\n")
             owner.drafts.restore(
@@ -589,6 +622,10 @@ final class AgentSessionQueuedComposerRuntime {
         owner.presentation.bindingChanged(session)
         owner.presentation.requestUIRefresh(for: session, urgent: true)
         owner.persistence.scheduleSave(for: session)
+    }
+
+    static func workflowOnlyFallbackDraftLine(for workflow: AgentWorkflowDefinition) -> String {
+        "Run workflow: \(workflow.displayName)"
     }
 
     private func makeDeferredUserItem(from turn: AgentQueuedComposerTurn, session: AgentTabSession) -> AgentChatItem {

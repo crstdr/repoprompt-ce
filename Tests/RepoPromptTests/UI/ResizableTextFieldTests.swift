@@ -471,18 +471,37 @@ final class ResizableTextFieldTests: XCTestCase {
         try fixture.sendReturn(modifiers: [.command, .option], repeatKey: true)
         XCTAssertEqual(queueCalls, 2)
 
-        // Idle fallthrough: handler returns false so AppKit inserts a newline instead of swallowing the key.
+        // Idle fallthrough: handler returns false so AppKit inserts newlines on BOTH initial
+        // keypress and key repeat instead of swallowing repeated Option+Return.
         assigned = .init(.return, modifiers: .option)
         isRunning = false
         let textBeforeIdleOptionReturn = fixture.textView.string
         fixture.textView.setSelectedRange(NSRange(location: textBeforeIdleOptionReturn.utf16.count, length: 0))
         try fixture.sendReturn(modifiers: .option)
+        try fixture.sendReturn(modifiers: .option, repeatKey: true)
         XCTAssertEqual(queueCalls, 2)
         XCTAssertEqual(
             fixture.textView.string,
-            textBeforeIdleOptionReturn + "\n",
-            "Idle Option+Return must fall through to AppKit newline insertion"
+            textBeforeIdleOptionReturn + "\n\n",
+            "Idle Option+Return initial press and key repeat must both fall through to AppKit newline insertion"
         )
+
+        // Overlay gating applies only to Queue; existing Rewrite (onCommandReturn) remains unaffected.
+        var overlayRewriteCalls = 0
+        var overlayActiveForRewrite = true
+        let rewriteOverlayFixture = try ResizableTextFieldHostingFixture(
+            initialText: "overlay rewrite",
+            onCommandReturn: {
+                overlayRewriteCalls += 1
+                return true
+            },
+            commandReturnMatcher: { event in LocalKeyboardShortcut.matches(event, .init(.return, modifiers: .command)) }
+        )
+        defer { rewriteOverlayFixture.tearDown() }
+        rewriteOverlayFixture.textView.hasActiveOverlayProvider = { overlayActiveForRewrite }
+        try rewriteOverlayFixture.sendReturn(modifiers: .command)
+        XCTAssertEqual(overlayRewriteCalls, 1, "Overlay detection must not newly gate the existing Rewrite shortcut")
+        overlayActiveForRewrite = false
 
         // Saved conflicting shortcut assignment: Rewrite (onCommandReturn) retains priority over Queue (onQueueReturn).
         let originalRewrite = KeyboardShortcuts.getShortcut(for: .repromptDraft)

@@ -47,6 +47,8 @@ extension AgentSessionComposerSubmitRuntime {
         let autoEffortSelection: AutoEffortTurnSelection?
         let options: AgentDirectRunStartOptions
         let providerSwitchPreparation: AgentProviderSwitchSendPreparation?
+        var promotedQueueID: UUID?
+        var promotedDispatchObservation: AgentRunDispatchObservation?
     }
 
     /// Refusal recovery consumes only the original publication evidence, not fresh admission.
@@ -123,7 +125,7 @@ extension AgentSessionComposerSubmitRuntime {
         let ticket = agent == .codexExec ? session.codexDispatchSerialGate.issueTicket() : nil
         let fallback = ticket.map { ticket in
             AgentTabSession.CodexFallbackSubmissionContext(
-                queueID: UUID(), providerText: turn.message, attachments: turn.attachments,
+                queueID: turn.promotedQueueID ?? UUID(), providerText: turn.message, attachments: turn.attachments,
                 taggedFileAttachments: turn.taggedFiles, draftText: turn.draftText,
                 optimisticUserItemID: turn.userItemID, origin: .manual, dispatchTicket: ticket,
                 stopFence: stop, isLocalUserInput: true
@@ -132,10 +134,24 @@ extension AgentSessionComposerSubmitRuntime {
         claim.cancellation.retainProducer()
         return .queued(Task { [self, host] in
             defer { claim.cancellation.releaseProducer() }
-            let startupOutcome: AgentRunStartOutcomeRecorder? = if agent == .antigravity, turn.providerSwitchPreparation != nil {
-                AgentRunStartOutcomeRecorder()
+            let startupOutcome: AgentRunStartOutcomeRecorder? = if turn.promotedDispatchObservation != nil
+                || (agent == .antigravity && turn.providerSwitchPreparation != nil)
+            {
+                {
+                    let recorder = AgentRunStartOutcomeRecorder()
+                    recorder.dispatchObservation = turn.promotedDispatchObservation
+                    return recorder
+                }()
             } else { nil }
+            var queuedIntoCodexFallback = false
             defer {
+                if !queuedIntoCodexFallback {
+                    turn.promotedDispatchObservation?.finish()
+                }
+                if let promotedQueueID = turn.promotedQueueID {
+                    session.clearPreDispatchMaterializedUserItem(queueID: promotedQueueID)
+                    session.releaseContinuationOwnedQueuedTurn(id: promotedQueueID)
+                }
                 if startupOutcome?.outcome.didStart != true {
                     session.settleLocalComposerOrigin(turn.options.localComposerCandidate, disposition: .retained)
                 }
@@ -174,19 +190,65 @@ extension AgentSessionComposerSubmitRuntime {
             } else {
                 .preDispatchRejected(message: "The originating session changed before provider dispatch.")
             }
+            if case .queuedFallback? = result {
+                queuedIntoCodexFallback = true
+                return result
+            }
             // Pending-start Stop owns recovery before the provider acquires the input.
             guard !claim.cancellation.isWithdrawn else { return result }
             // Ordinary non-Codex startup keeps its retained-row settlement. A file-bearing
-            // input explicitly refused before dispatch still owes the composer its input.
+            // input or promoted queued turn explicitly refused before dispatch still owes the
+            // composer its input.
             let filesRefused: Bool = if case .preDispatchRejected? = result { !turn.attachments.isEmpty } else { false }
-            if agent == .codexExec || filesRefused {
+            let promotedNotAttempted: Bool
+            if let obs = turn.promotedDispatchObservation {
+                if case .sent? = result {
+                    promotedNotAttempted = false
+                } else {
+                    if startupOutcome?.outcome.didStart != true {
+                        obs.finish()
+                    }
+                    promotedNotAttempted = await obs.outcome() == .notAttempted
+                }
+            } else {
+                promotedNotAttempted = false
+            }
+            if agent == .codexExec || filesRefused || promotedNotAttempted {
                 let message: String? = switch result {
                 case let .preDispatchRejected(message)?: message
                 case .cancelled?: "Codex send was cancelled before provider dispatch."
-                default: nil
+                default: promotedNotAttempted ? "Queued message was not dispatched to the provider." : nil
                 }
                 if let message, owner.membership(of: session)?.identity == membership.identity {
                     if rollbackCanonicalPublication(turn, claim: claim, message: message) {
+                        session.settleLocalComposerOrigin(turn.options.localComposerCandidate, disposition: .rolledBack)
+                        rejectedPresentation?(message)
+                    } else if promotedNotAttempted, let promotedQueueID = turn.promotedQueueID,
+                              owner.membership(of: session)?.identity == membership.identity
+                    {
+                        let bindingFence = AgentSessionQueuedComposerRuntime.BindingFence(session: session)
+                        let accepted = AgentSessionQueuedComposerRuntime.AcceptedTurn(
+                            userItem: turn.publication.item,
+                            localComposerCandidate: turn.options.localComposerCandidate,
+                            anchorRollback: turn.anchorRollback
+                        )
+                        _ = owner.queuedComposer.rollbackExactMaterializedTurn(
+                            session: session,
+                            accepted: accepted,
+                            expectedBinding: bindingFence
+                        )
+                        owner.queuedComposer.restoreQueuedTurnsFIFO(
+                            [.init(
+                                id: promotedQueueID,
+                                rawDraftText: turn.draftText,
+                                taggedFileAttachments: turn.taggedFiles,
+                                workflow: turn.workflow,
+                                workflowMutationGeneration: turn.workflowMutationGeneration
+                            )],
+                            to: session,
+                            expectedBinding: bindingFence,
+                            message: message
+                        )
                         rejectedPresentation?(message)
                     } else if filesRefused, owner.membership(of: session)?.identity == membership.identity {
                         // Streaming may invalidate row rollback without taking ownership of unsent files.
