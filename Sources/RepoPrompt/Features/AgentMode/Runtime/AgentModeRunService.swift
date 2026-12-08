@@ -822,6 +822,14 @@ final class AgentModeRunService {
                         }
                     )
                     : []
+                let interruptedIntentsAreCurrent = { [weak self, weak session] () -> Bool in
+                    guard let self, let session else { return false }
+                    return interruptedIntents.allSatisfy { intent in
+                        guard let managed = intent.managed else { return true }
+                        return self.managedACPSteeringIsCurrent(managed, session: session)
+                            && intent.runtimeInputAdmission?.isCurrent() != false
+                    }
+                }
 
                 let providerTextForSend = coalescedACPProviderText(
                     for: steeringBatch,
@@ -900,19 +908,18 @@ final class AgentModeRunService {
                     return
                 }
                 let stillCurrent = currentACPSteeringInstructions(steeringBatch, session: session)
-                if stillCurrent.count != steeringBatch.count {
+                if stillCurrent.count != steeringBatch.count || !interruptedIntentsAreCurrent() {
                     ledger.releaseInFlight(batchID: batchID)
-                    if steeringBatch.contains(where: { $0.runtimeInputAdmission?.isCurrent() == false }) {
+                    if !interruptedIntentsAreCurrent()
+                        || steeringBatch.contains(where: { $0.runtimeInputAdmission?.isCurrent() == false })
+                    {
                         let ids = Set(stillCurrent.map(\.id))
                         let retainedTokens = dequeuedUserInputTokens.enumerated().compactMap { index, tokens in
                             index < steeringBatch.count && ids.contains(steeringBatch[index].id) ? tokens : nil
                         }
                         session.pendingACPSteeringInstructions.insert(contentsOf: stillCurrent, at: 0)
                         session.pendingNonCodexUserInputTokenQueue.insert(contentsOf: retainedTokens, at: 0)
-                        continue // Recompose healthy siblings; never turn them into follow-ups for one stale managed row.
-                    }
-                    if !dequeuedUserInputTokens.isEmpty {
-                        session.pendingNonCodexUserInputTokenQueue.insert(contentsOf: dequeuedUserInputTokens, at: 0)
+                        continue // Recompose healthy siblings/predecessor; never send revoked managed text.
                     }
                     requeueACPSteeringAsFollowUp(
                         stillCurrent, tabID: tabID, session: session,
@@ -938,6 +945,7 @@ final class AgentModeRunService {
                     inputResourcesAreCurrent: {
                         augmentedSteeringText.dispatchIsCurrent()
                             && ledger.canWrite(batchID: batchID)
+                            && interruptedIntentsAreCurrent()
                             && steeringBatch.allSatisfy { instruction in
                                 instruction.runtimeInputAdmission?.isCurrent() != false
                                     && instruction.managed.map { self.managedACPSteeringIsCurrent($0, session: session) } != false
@@ -1013,10 +1021,21 @@ final class AgentModeRunService {
                         restoreLocalACPSteeringDrafts(steeringBatch, tabID: tabID, session: session, stopFence: flushStopFence)
                         return
                     }
-                    if steeringBatch.contains(where: {
-                        $0.runtimeInputAdmission?.isCurrent() == false
-                            || ($0.managed.map { !self.managedACPSteeringIsCurrent($0, session: session) } ?? false)
-                    }) {
+                    // If the run already ended in failure/cancel OR the predecessor was actually
+                    // cancelled (whose abandoned `.cancelled` terminal will not trigger a
+                    // completed-only follow-up), restore local drafts and withdraw managed entries
+                    // immediately so nothing is stranded or re-entered into the dying attempt.
+                    if wasActuallyCancelled || (!session.runState.isActive && session.runState != .completed) {
+                        withdrawManagedACPSteering(steeringBatch, session: session, stopFence: flushStopFence)
+                        restoreLocalACPSteeringDrafts(steeringBatch, tabID: tabID, session: session, stopFence: flushStopFence)
+                        return
+                    }
+                    if !interruptedIntentsAreCurrent()
+                        || steeringBatch.contains(where: {
+                            $0.runtimeInputAdmission?.isCurrent() == false
+                                || ($0.managed.map { !self.managedACPSteeringIsCurrent($0, session: session) } ?? false)
+                        })
+                    {
                         let retained = currentACPSteeringInstructions(steeringBatch, session: session)
                         let ids = Set(retained.map(\.id))
                         let retainedTokens = dequeuedUserInputTokens.enumerated().compactMap { index, tokens in
@@ -1025,15 +1044,6 @@ final class AgentModeRunService {
                         session.pendingACPSteeringInstructions.insert(contentsOf: retained, at: 0)
                         session.pendingNonCodexUserInputTokenQueue.insert(contentsOf: retainedTokens, at: 0)
                         continue
-                    }
-                    // If the run already ended in failure/cancel OR the predecessor was actually
-                    // cancelled (whose abandoned `.cancelled` terminal will not trigger a
-                    // completed-only follow-up), restore local drafts and withdraw managed entries
-                    // immediately so nothing is stranded in `pendingInstructions`.
-                    if wasActuallyCancelled || (!session.runState.isActive && session.runState != .completed) {
-                        withdrawManagedACPSteering(steeringBatch, session: session, stopFence: flushStopFence)
-                        restoreLocalACPSteeringDrafts(steeringBatch, tabID: tabID, session: session, stopFence: flushStopFence)
-                        return
                     }
                     session.pendingACPSteeringInstructions.insert(contentsOf: steeringBatch, at: 0)
                     if !dequeuedUserInputTokens.isEmpty {
@@ -1044,8 +1054,7 @@ final class AgentModeRunService {
                         session: session,
                         matching: { $0.targetRunID == runID && $0.targetRunAttemptID == runAttemptID },
                         reason: "ACP interrupt+prompt send returned false",
-                        stopFence: flushStopFence,
-                        interruptedLedger: wasActuallyCancelled ? ledger : nil
+                        stopFence: flushStopFence
                     )
                     return
                 }
@@ -1073,34 +1082,11 @@ final class AgentModeRunService {
         if session.acpSteeringAttemptLedger === ledger {
             session.acpSteeringAttemptLedger = nil
         }
-        let runID = ledger?.runID ?? session.runID
         let attemptID = ownership.attemptID
-        var pendingForAttempt: [AgentTabSession.ACPSteeringInstruction] = []
-        var keptPending: [AgentTabSession.ACPSteeringInstruction] = []
-        var keptTokens: [Int] = []
-        let hasAlignedTokens = session.pendingNonCodexUserInputTokenQueue.count == session.pendingACPSteeringInstructions.count
-        for (index, instruction) in session.pendingACPSteeringInstructions.enumerated() {
-            let matchesAttempt = (instruction.targetRunID == runID && instruction.targetRunAttemptID == attemptID)
-                || instruction.targetRunAttemptID == attemptID
-            if matchesAttempt {
-                pendingForAttempt.append(instruction)
-            } else {
-                keptPending.append(instruction)
-                if hasAlignedTokens {
-                    keptTokens.append(session.pendingNonCodexUserInputTokenQueue[index])
-                }
-            }
-        }
-        if !pendingForAttempt.isEmpty {
-            session.pendingACPSteeringInstructions = keptPending
-            if hasAlignedTokens {
-                session.pendingNonCodexUserInputTokenQueue = keptTokens
-            } else {
-                session.pendingNonCodexUserInputTokenQueue.removeFirst(
-                    min(pendingForAttempt.count, session.pendingNonCodexUserInputTokenQueue.count)
-                )
-            }
-        }
+        let pendingForAttempt = removePendingACPSteeringInstructions(
+            from: session,
+            where: { $0.targetRunAttemptID == attemptID }
+        )
         let allUnwritten = (unwrittenInFlight?.entries ?? []) + pendingForAttempt
         let stopFence = AgentRunStartStopFence(session: session)
         let supportsCompletedFollowUp = terminalState == .completed && controller != nil
@@ -1193,6 +1179,37 @@ final class AgentModeRunService {
             && session.acpController === controller
     }
 
+    private func removePendingACPSteeringInstructions(
+        from session: AgentTabSession,
+        where shouldRemove: (AgentTabSession.ACPSteeringInstruction) -> Bool
+    ) -> [AgentTabSession.ACPSteeringInstruction] {
+        var removed: [AgentTabSession.ACPSteeringInstruction] = []
+        var kept: [AgentTabSession.ACPSteeringInstruction] = []
+        var keptTokens: [Int] = []
+        let hasAlignedTokens = session.pendingNonCodexUserInputTokenQueue.count == session.pendingACPSteeringInstructions.count
+        for (index, instruction) in session.pendingACPSteeringInstructions.enumerated() {
+            if shouldRemove(instruction) {
+                removed.append(instruction)
+            } else {
+                kept.append(instruction)
+                if hasAlignedTokens {
+                    keptTokens.append(session.pendingNonCodexUserInputTokenQueue[index])
+                }
+            }
+        }
+        if !removed.isEmpty {
+            session.pendingACPSteeringInstructions = kept
+            if hasAlignedTokens {
+                session.pendingNonCodexUserInputTokenQueue = keptTokens
+            } else {
+                session.pendingNonCodexUserInputTokenQueue.removeFirst(
+                    min(removed.count, session.pendingNonCodexUserInputTokenQueue.count)
+                )
+            }
+        }
+        return removed
+    }
+
     private func requeueQueuedACPSteeringAsFollowUp(
         tabID: UUID,
         session: AgentTabSession,
@@ -1202,9 +1219,8 @@ final class AgentModeRunService {
         interruptedLedger: AgentACPSteeringAttemptLedger? = nil
     ) {
         guard stopFence.permitsStart(of: session) else { return }
-        let instructions = session.pendingACPSteeringInstructions.filter(shouldRequeue)
+        let instructions = removePendingACPSteeringInstructions(from: session, where: shouldRequeue)
         guard !instructions.isEmpty else { return }
-        session.pendingACPSteeringInstructions.removeAll(where: shouldRequeue)
         requeueACPSteeringAsFollowUp(
             instructions, tabID: tabID, session: session, reason: reason,
             stopFence: stopFence, interruptedLedger: interruptedLedger
@@ -1222,6 +1238,9 @@ final class AgentModeRunService {
         let instructions = Array(session.pendingACPSteeringInstructions.prefix(while: shouldRequeue))
         guard !instructions.isEmpty else { return }
         session.pendingACPSteeringInstructions.removeFirst(instructions.count)
+        session.pendingNonCodexUserInputTokenQueue.removeFirst(
+            min(instructions.count, session.pendingNonCodexUserInputTokenQueue.count)
+        )
         requeueACPSteeringAsFollowUp(instructions, tabID: tabID, session: session, reason: reason, stopFence: stopFence)
     }
 
@@ -1379,6 +1398,9 @@ final class AgentModeRunService {
         guard stopFence.permitsStart(of: session),
               let index = session.pendingACPSteeringInstructions.firstIndex(where: { $0.id == id }) else { return }
         let queued = session.pendingACPSteeringInstructions.remove(at: index)
+        if index < session.pendingNonCodexUserInputTokenQueue.count {
+            session.pendingNonCodexUserInputTokenQueue.remove(at: index)
+        }
         requeueACPSteeringAsFollowUp(
             [queued], tabID: session.tabID, session: session,
             reason: "submission lost active flush admission", stopFence: stopFence
@@ -2154,6 +2176,7 @@ final class AgentModeRunService {
                         if item.stopFence.binding == session.persistentSessionBindingIdentity,
                            let index = session.items.firstIndex(where: { $0.id == managed.attributedItemID })
                         {
+                            session.isDirty = true
                             _ = session.removeItem(at: index)
                             removedScheduledManagedRow = true
                         }
@@ -2169,6 +2192,7 @@ final class AgentModeRunService {
                 }
             }
             if removedScheduledManagedRow {
+                session.isDirty = true
                 hooks.bindingObservation.updateBindings(session)
                 hooks.persistence.scheduleSave(session)
             }

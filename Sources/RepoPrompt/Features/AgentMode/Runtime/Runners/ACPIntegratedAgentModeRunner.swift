@@ -794,6 +794,7 @@ final class ACPIntegratedAgentModeRunner {
               let ownership = session.activeRunOwnership,
               ownership.attemptID == runAttemptID
         else { return }
+        onACPSteeringTerminalCut?(session, ownership, nil, .failed)
         await terminalCommitBarrier.commit(.init(
             binding: hooks.bindTerminalSession(session),
             ownership: ownership,
@@ -1155,11 +1156,13 @@ final class ACPIntegratedAgentModeRunner {
               ownership.attemptID == runAttemptID
         else { return }
         hooks.providerInput.recordPendingHandoffSendOutcome(session, false)
+        let terminalState: AgentSessionRunState = errorText == nil ? .cancelled : .failed
+        onACPSteeringTerminalCut?(session, ownership, nil, terminalState)
         await terminalCommitBarrier.commit(.init(
             binding: hooks.bindTerminalSession(session),
             ownership: ownership,
             expectedRunID: runID,
-            terminalState: errorText == nil ? .cancelled : .failed,
+            terminalState: terminalState,
             source: errorText == nil ? "acp.startupCancelled" : "acp.startupFailure",
             errorText: errorText,
             attachmentReservationID: attachmentReservationID,
@@ -1185,6 +1188,7 @@ final class ACPIntegratedAgentModeRunner {
         guard isStartupStillCurrent(session: session, runAttemptID: ownership.attemptID),
               session.activeRunOwnership == ownership else { return }
         hooks.providerInput.recordPendingHandoffSendOutcome(session, false)
+        onACPSteeringTerminalCut?(session, ownership, nil, .cancelled)
         await terminalCommitBarrier.commit(.init(
             binding: hooks.bindTerminalSession(session), ownership: ownership,
             expectedRunID: session.runID, terminalState: .cancelled,
@@ -1859,15 +1863,17 @@ final class ACPIntegratedAgentModeRunner {
         let isRowlessSystemOrWakeTurn = dedicatedNoteID != nil
             || session.oversight.pendingAutoWakeOwnsTransportBoundary
         let trimmedInitialUserMessage = initialUserMessage.trimmingCharacters(in: .whitespacesAndNewlines)
-        let initialManaged = startOutcome?.acpInitialManagedProvenance
-        let initialProvenance: [AgentACPSteeringAttemptLedger.ReplayableUserIntent] = if !isRowlessSystemOrWakeTurn,
-                                                                                         !trimmedInitialUserMessage.isEmpty
-        {
-            [AgentACPSteeringAttemptLedger.ReplayableUserIntent(
-                sourceID: initialManaged?.attributedItemID ?? dispatchObservation?.promotedQueueID ?? UUID(),
-                providerText: initialUserMessage,
-                managed: initialManaged
-            )]
+        let initialProvenance: [AgentACPSteeringAttemptLedger.ReplayableUserIntent] = if !isRowlessSystemOrWakeTurn {
+            if let explicit = startOutcome?.acpInitialProvenance {
+                explicit
+            } else if !trimmedInitialUserMessage.isEmpty {
+                [AgentACPSteeringAttemptLedger.ReplayableUserIntent(
+                    sourceID: dispatchObservation?.promotedQueueID ?? UUID(),
+                    providerText: initialUserMessage
+                )]
+            } else {
+                []
+            }
         } else {
             []
         }
@@ -2552,6 +2558,18 @@ final class ACPIntegratedAgentModeRunner {
             log("finalize ignored; session no longer owns run", runID: runID)
             return
         }
+        // Drain already-enqueued MCP tool result callbacks while this attempt's tracker is still
+        // current so retiring the tracker at terminal commit does not drop final tool results.
+        if terminalState == .completed,
+           let tracker = toolTrackingByTabID[session.tabID],
+           tracker.isTracking(runID: runID, attemptID: ownership.attemptID)
+        {
+            await tracker.waitForPendingEventDeliveries()
+            guard session.activeRunOwnership == ownership else {
+                log("finalize ignored after tracker drain; session no longer owns run", runID: runID)
+                return
+            }
+        }
         // Synchronously close the ACP steering attempt owner and settle unwritten same-attempt
         // steering BEFORE terminalCommitBarrier.commit reserves any completed follow-up.
         onACPSteeringTerminalCut?(session, ownership, controller, terminalState)
@@ -2679,6 +2697,7 @@ final class ACPIntegratedAgentModeRunner {
         #if DEBUG
             print("[ACPAgentRunToolTracking] ACP startToolTracking session=\(session.activeAgentSessionID?.uuidString ?? "nil") tab=\(session.tabID.uuidString) agent=\(session.selectedAgent.rawValue) runID=\(runID.uuidString) clientHint=\(clientNameHint)")
         #endif
+        let previousController = toolTrackingByTabID[session.tabID]
         resetACPToolCorrelation(for: session.tabID)
         toolTrackingRunIDByTabID[session.tabID] = runID
         toolTrackingOwnerByTabID[session.tabID] = owner
@@ -2690,6 +2709,10 @@ final class ACPIntegratedAgentModeRunner {
             return session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID)
                 && toolTrackingByTabID[session.tabID] === controller
                 && toolTrackingOwnerByTabID[session.tabID] == owner
+        }
+        if let previousController {
+            await previousController.stopTracking()
+            guard isTrackerCurrent() else { return }
         }
         let ordinaryActivity: (@MainActor @Sendable () -> Void)? = if observesOrdinaryActivity {
             { [weak session] in

@@ -687,8 +687,8 @@ private struct FixtureProvider: ACPAgentProvider, ACPDirectSessionModelProvider 
         return ACPSessionConfiguration(mode: mode, workingDirectory: workingDirectory, mcpServers: [])
     }
 
-    func buildPromptBlocks(for _: AgentMessage, request _: ACPRunRequest) throws -> [[String: Any]] {
-        []
+    func buildPromptBlocks(for message: AgentMessage, request _: ACPRunRequest) throws -> [[String: Any]] {
+        message.userMessage.isEmpty ? [] : [["type": "text", "text": message.userMessage]]
     }
 
     func normalizeSessionUpdate(_ update: [String: Any], sessionID _: String) -> [NormalizedAgentRuntimeEvent] {
@@ -1197,6 +1197,78 @@ final class ACPCLIProviderExecutionTests: XCTestCase {
             let methods = try recordedMethods(at: fixture.observations)
             XCTAssertFalse(methods.contains("session/prompt"), "Revoked receipt must never write session/prompt to wire")
             await controller.shutdown()
+        } catch {
+            await controller.shutdown()
+            throw error
+        }
+    }
+
+    func testAntigravityOverlapZeroByteBrokenPipeRemainsDefinitivelyUnwritten() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ACPCLI-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let observations = directory.appendingPathComponent("antigravity-epipe.jsonl")
+        let script = directory.appendingPathComponent("server.py")
+        try #"""
+        import json, os, sys, time
+        for line in sys.stdin:
+            request = json.loads(line)
+            with open(os.environ['OBS_FILE'], 'a') as output:
+                output.write(json.dumps(request) + '\n')
+            method = request.get('method')
+            if 'id' not in request: continue
+            if method == 'initialize':
+                result = {'agentCapabilities': {}}
+            elif method == 'session/new':
+                result = {'sessionId': 'fixture-session', 'configOptions': [{'id': 'mode', 'name': 'Mode', 'category': 'mode', 'type': 'select', 'currentValue': 'default', 'options': [{'value': 'default', 'name': 'Fixture'}]}]}
+            elif method == 'session/prompt':
+                # Close stdin FD before emitting chunk so any overlap write hits immediate zero-byte EPIPE
+                # while the first prompt remains active and the process stays alive.
+                os.close(0)
+                print(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 'fixture-session', 'update': {'sessionUpdate': 'agent_message_chunk', 'fixtureText': 'Antigravity started'}}}), flush=True)
+                time.sleep(30)
+                break
+            else:
+                result = {}
+            print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}), flush=True)
+        """#.write(to: script, atomically: true, encoding: .utf8)
+
+        let provider = FixtureProvider(
+            providerID: .antigravity,
+            script: script.path,
+            observations: observations.path,
+            emitsFixtureText: true,
+            responseText: "Antigravity started"
+        )
+        let request = ACPRunRequest(agentKind: .antigravity, modelString: nil, workspacePath: nil, resumeSessionID: nil, attachments: [], taskLabelKind: nil)
+        let controller = try ACPAgentSessionController(provider: provider, runRequest: request, host: RecordingHost(), allowsProviderProcessLaunchForTesting: true)
+        do {
+            _ = try await controller.bootstrap()
+            let firstEvent = XCTestExpectation(description: "First Antigravity prompt started and closed stdin")
+            let events = await collectACPEvents(controller.currentEventsStream(), firstEvent: firstEvent)
+            let first = Task { try await controller.prompt(AgentMessage(systemPrompt: "", userMessage: "First")) }
+            guard await XCTWaiter.fulfillment(of: [firstEvent], timeout: 15) == .completed else {
+                XCTFail("Fixture did not start the first prompt")
+                first.cancel()
+                await controller.shutdown()
+                return
+            }
+
+            let receipt = ACPAgentSessionController.PromptWriteReceipt()
+            do {
+                try await controller.prompt(
+                    AgentMessage(systemPrompt: "", userMessage: "Overlap zero-byte EPIPE"),
+                    writeReceipt: receipt,
+                    steeringActivePrompt: true
+                )
+                XCTFail("Expected overlap prompt to throw on closed stdin pipe")
+            } catch {}
+
+            XCTAssertFalse(receipt.mayHaveBeenWritten, "Zero-byte EPIPE on Antigravity overlap must remain definitively unwritten")
+            XCTAssertFalse(receipt.wasWritten)
+            first.cancel()
+            await controller.shutdown()
+            _ = await events.value
         } catch {
             await controller.shutdown()
             throw error

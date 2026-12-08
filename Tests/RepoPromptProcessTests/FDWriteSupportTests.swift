@@ -35,21 +35,22 @@ final class FDWriteSupportTests: XCTestCase {
         defer { close(writeFD) }
         XCTAssertTrue(FDWriteSupport.configureNoSigPipe(fd: writeFD))
 
-        // First 64 KiB chunk fills the kernel pipe buffer and returns > 0 immediately, firing
-        // onFirstPositiveWrite once. When the reader consumes 1 byte and closes readFD, the
-        // subsequent chunk fails with EPIPE.
+        // First 64 KiB chunk fits in the kernel pipe buffer and returns > 0 synchronously,
+        // firing onFirstPositiveWrite once. Closing readFD synchronously inside that callback
+        // guarantees the subsequent chunk fails deterministically with EPIPE.
         let payload = Data(repeating: 0x41, count: 256 * 1024)
-        let reader = DispatchQueue(label: "fd-write-partial-test")
-        reader.async {
-            var byte: UInt8 = 0
-            _ = Darwin.read(readFD, &byte, 1)
-            close(readFD)
-        }
-
         var callbackCount = 0
+        var readClosed = false
+        defer {
+            if !readClosed { close(readFD) }
+        }
         XCTAssertThrowsError(
             try FDWriteSupport.writeAll(payload, to: writeFD) {
                 callbackCount += 1
+                if !readClosed {
+                    close(readFD)
+                    readClosed = true
+                }
             }
         ) { error in
             guard case FDWriteError.brokenPipe = error else {

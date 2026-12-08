@@ -149,6 +149,7 @@ final class AgentSessionRunContinuationRuntime {
                 return
             }
             let outcome = AgentRunStartOutcomeRecorder()
+            var headSkippedAsRevoked = false
             if owner.sessions[session.tabID] === session, !owner.isRetiring,
                !owner.hasReleasedWriterClaims, stopFence.permitsStart(of: session)
             {
@@ -158,7 +159,19 @@ final class AgentSessionRunContinuationRuntime {
                     outcome.dispatchObservation = owner.turnTiming.materializedDispatchObservation(
                         for: session, userItemIDs: launchInstruction.materializedUserItemIDs
                     )
+                    if let managedContext = launchInstruction.acpManagedContext {
+                        outcome.acpInitialProvenance = managedContext.segments.map { segment in
+                            AgentACPSteeringAttemptLedger.ReplayableUserIntent(
+                                sourceID: segment.sourceID,
+                                providerText: segment.providerText,
+                                managed: segment.managed,
+                                runtimeInputAdmission: segment.runtimeInputAdmission
+                            )
+                        }
+                    }
                     await launch?.start(session, launchInstruction.retainingStopFence(stopFence), outcome)
+                } else if instruction.acpManagedContext != nil {
+                    headSkippedAsRevoked = true
                 }
             }
             guard let settled = session.scheduledACPFollowUp, settled.id == scheduled.id else {
@@ -167,7 +180,7 @@ final class AgentSessionRunContinuationRuntime {
             }
             session.scheduledACPFollowUp = nil
             session.releaseContinuationOwnedQueuedTurn(id: settled.instruction.id)
-            if outcome.outcome.didStart {
+            if outcome.outcome.didStart || headSkippedAsRevoked {
                 let eligible = settled.queuedInstructions.filter { $0.stopFence.permitsStart(of: session) }
                 let cancelledEntries = settled.queuedInstructions
                     .filter { !$0.stopFence.permitsStart(of: session) }

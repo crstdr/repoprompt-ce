@@ -712,14 +712,18 @@ extension AgentSessionLinkExecutionRuntime {
             return .blocked(.persistenceFailed)
         }
 
-        let initialManagedProvenance: AgentTabSession.ACPSteeringManagedContext? = if let managedCandidate, let attribution {
-            .init(
-                sink: AgentSessionLinkManagedSteerSink(),
-                attributedItemID: userItem.id,
-                endpoint: managedCandidate.domainEndpoint,
-                attribution: attribution,
-                liveness: managedLiveness
-            )
+        let initialProvenance: [AgentACPSteeringAttemptLedger.ReplayableUserIntent]? = if let managedCandidate, let attribution {
+            [AgentACPSteeringAttemptLedger.ReplayableUserIntent(
+                sourceID: userItem.id,
+                providerText: providerMessage,
+                managed: .init(
+                    sink: AgentSessionLinkManagedSteerSink(),
+                    attributedItemID: userItem.id,
+                    endpoint: managedCandidate.domainEndpoint,
+                    attribution: attribution,
+                    liveness: managedLiveness
+                )
+            )]
         } else {
             nil
         }
@@ -729,7 +733,7 @@ extension AgentSessionLinkExecutionRuntime {
             acceptedAt: Date(), providerMessage: providerMessage, stopFence: stopFence,
             providerSwitchPreparation: switchPreparation,
             externalInputFence: prePersistIsCurrent.map { AgentProviderLaunchInput.DispatchFence($0) },
-            acpInitialManagedProvenance: initialManagedProvenance,
+            acpInitialProvenance: initialProvenance,
             dispatchIsCurrent: dispatchIsCurrent
         )
     }
@@ -740,7 +744,7 @@ extension AgentSessionLinkExecutionRuntime {
         stopFence: AgentRunStartStopFence,
         providerSwitchPreparation: ProviderSwitchSendPreparation? = nil,
         externalInputFence: AgentProviderLaunchInput.DispatchFence? = nil,
-        acpInitialManagedProvenance: AgentTabSession.ACPSteeringManagedContext? = nil,
+        acpInitialProvenance: [AgentACPSteeringAttemptLedger.ReplayableUserIntent]? = nil,
         dispatchIsCurrent: @MainActor () -> Bool
     ) async -> AgentSessionLinkSendTransactionOutcome {
         let persistedOnly = AgentSessionLinkSendDelivery(
@@ -820,7 +824,7 @@ extension AgentSessionLinkExecutionRuntime {
         let startRecorder = AgentRunStartOutcomeRecorder()
         let dispatchObservation = externalInputFence.map { _ in AgentRunDispatchObservation() }
         startRecorder.dispatchObservation = dispatchObservation
-        startRecorder.acpInitialManagedProvenance = acpInitialManagedProvenance
+        startRecorder.acpInitialProvenance = acpInitialProvenance
         let nativeOutcome = await startAgentRun(
             command: command,
             initialMessage: dispatchedProviderMessage,

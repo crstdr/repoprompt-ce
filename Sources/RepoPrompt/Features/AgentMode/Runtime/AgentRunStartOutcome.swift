@@ -357,9 +357,10 @@ final class AgentRunStartOutcomeRecorder {
     var dispatchObservation: AgentRunDispatchObservation?
     var deferredTurnHandledByLauncher = false
     var deferredTurnRestorationEntry: AgentSessionQueuedComposerRuntime.RestorableEntry?
-    /// Managed producer provenance for an initial ACP turn started via cross-session send,
-    /// so later consecutive steering can carry forward its liveness witness if interrupted.
-    var acpInitialManagedProvenance: AgentTabSession.ACPSteeringManagedContext?
+    /// Explicit replayable user-intent provenance for an initial ACP turn started via
+    /// cross-session send or a typed managed rollover, so later consecutive steering preserves
+    /// per-segment managed liveness witnesses if interrupted.
+    var acpInitialProvenance: [AgentACPSteeringAttemptLedger.ReplayableUserIntent]?
 
     private(set) var hasRecordedOutcome = false
     private(set) var outcome: Outcome = .startFailed(message: nil) {
