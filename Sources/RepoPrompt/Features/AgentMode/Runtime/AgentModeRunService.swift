@@ -1471,12 +1471,25 @@ final class AgentModeRunService {
                 }
             }
             let startsTypedFollowUp = allowImmediateFollowUpLaunch && session.runState == .completed && session.acpController != nil
-            for group in groups {
-                requeueACPSteeringAsFollowUp(
-                    group, tabID: tabID, session: session, reason: reason,
-                    stopFence: stopFence,
-                    allowImmediateFollowUpLaunch: startsTypedFollowUp
-                )
+            if startsTypedFollowUp {
+                for group in groups {
+                    requeueACPSteeringAsFollowUp(
+                        group, tabID: tabID, session: session, reason: reason,
+                        stopFence: stopFence,
+                        allowImmediateFollowUpLaunch: true
+                    )
+                }
+            } else {
+                // Insert in reverse order at index 0 so intra-batch FIFO order is preserved while
+                // keeping steering rollovers ahead of existing queued follow-ups (matching
+                // `testReorderedMaterializedDeliveryPreservesQueuedTimingAnchorAndFooters`).
+                for index in stride(from: groups.count - 1, through: 0, by: -1) {
+                    requeueACPSteeringAsFollowUp(
+                        groups[index], tabID: tabID, session: session, reason: reason,
+                        stopFence: stopFence,
+                        allowImmediateFollowUpLaunch: false
+                    )
+                }
             }
             return
         }
@@ -1493,10 +1506,6 @@ final class AgentModeRunService {
         let localDrafts = current.filter { $0.managed == nil }
             .map(\.draftText)
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        // Insert steering rollovers ahead of later deferred local composer turns, while appending
-        // after any earlier steering rollovers so repeated rollovers preserve strict FIFO order.
-        let rolloverInsertionIndex = session.pendingInstructions.firstIndex(where: \.isDeferredLocalComposer)
-            ?? session.pendingInstructions.endIndex
         if let observation = current.first?.dispatchObservation, observation.ownsPromotedTurn {
             let originalUserSequenceIndex = current.first?.optimisticUserItemID.flatMap { id in
                 session.items.first(where: { $0.id == id })?.sequenceIndex
@@ -1510,9 +1519,7 @@ final class AgentModeRunService {
                         originalUserSequenceIndex: originalUserSequenceIndex
                     )
                 )
-                let idx = session.pendingInstructions.firstIndex(where: \.isDeferredLocalComposer)
-                    ?? session.pendingInstructions.endIndex
-                session.pendingInstructions.insert(followUp, at: idx)
+                session.pendingInstructions.insert(followUp, at: 0)
                 successor = followUp
             }) else { return }
             if allowImmediateFollowUpLaunch, let successor, session.runState == .completed, session.acpController != nil {
@@ -1556,7 +1563,7 @@ final class AgentModeRunService {
             hooks.continuation.startTypedACPFollowUpRun(session, followUp)
             return
         }
-        session.pendingInstructions.insert(followUp, at: rolloverInsertionIndex)
+        session.pendingInstructions.insert(followUp, at: 0)
         session.isDirty = true
         hooks.bindingObservation.updateBindings(session)
         hooks.persistence.scheduleSave(session)

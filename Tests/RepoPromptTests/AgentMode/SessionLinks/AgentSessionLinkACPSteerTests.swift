@@ -3058,9 +3058,11 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         )
     }
 
-    func testRepeatedACPSteeringRolloversPreserveFIFOOrderInPendingInstructions() async throws {
+    func testMultiGroupACPSteeringRolloverPreservesIntraBatchFIFOOrder() async throws {
         let fixture = try await makeFixture()
         let session = fixture.session
+        let runID = try XCTUnwrap(session.runID)
+        let attemptID = try XCTUnwrap(session.activeRunAttemptID)
         let stopFence = AgentRunStartStopFence(session: session)
         let deferredLocal = AgentRunPendingInstruction(
             id: UUID(),
@@ -3080,29 +3082,30 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         )
         session.pendingInstructions = [deferredLocal]
 
+        // Two distinct groups (different `skipsSlashExpansion`) rolled over in one batch must
+        // preserve FIFO order ahead of existing deferred composer turns.
         let firstSteer = AgentTabSession.ACPSteeringInstruction(
-            id: UUID(), targetRunID: session.runID, targetRunAttemptID: session.activeRunAttemptID,
+            id: UUID(), targetRunID: runID, targetRunAttemptID: attemptID,
             providerText: "Rollover 1", attachments: [], taggedFileAttachments: [],
-            draftText: "Rollover 1", optimisticUserItemID: nil, createdAt: Date()
+            draftText: "Rollover 1", optimisticUserItemID: nil, createdAt: Date(),
+            skipsSlashExpansion: false
         )
         let secondSteer = AgentTabSession.ACPSteeringInstruction(
-            id: UUID(), targetRunID: session.runID, targetRunAttemptID: session.activeRunAttemptID,
+            id: UUID(), targetRunID: runID, targetRunAttemptID: attemptID,
             providerText: "Rollover 2", attachments: [], taggedFileAttachments: [],
-            draftText: "Rollover 2", optimisticUserItemID: nil, createdAt: Date()
+            draftText: "Rollover 2", optimisticUserItemID: nil, createdAt: Date(),
+            skipsSlashExpansion: true
         )
         session.pendingACPSteeringInstructions = [firstSteer, secondSteer]
 
-        fixture.viewModel.runService.settleRejectedACPSteeringSubmission(
-            id: firstSteer.id, session: session, stopFence: stopFence
-        )
-        fixture.viewModel.runService.settleRejectedACPSteeringSubmission(
-            id: secondSteer.id, session: session, stopFence: stopFence
+        fixture.viewModel.test_resumeStaleACPFlush(
+            session: session, runID: runID, runAttemptID: attemptID, stopFence: stopFence
         )
 
         XCTAssertEqual(
             session.pendingInstructions.map(\.providerText),
             ["Rollover 1", "Rollover 2", "Deferred Local Turn"],
-            "B1: Repeated ACP steering rollovers must preserve strict FIFO order ahead of deferred local turns"
+            "Multi-group ACP steering rollover must preserve intra-batch FIFO order ahead of deferred local turns"
         )
     }
 }
