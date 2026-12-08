@@ -109,8 +109,6 @@ struct AgentRunPendingInstruction: Equatable, Identifiable, ExpressibleByStringL
         }
 
         let segments: [Segment]
-        let interruptedProviderTexts: [String]
-        let cancelFirst: Bool
 
         var managedEntries: [AgentTabSession.ACPSteeringManagedContext] {
             segments.compactMap(\.managed)

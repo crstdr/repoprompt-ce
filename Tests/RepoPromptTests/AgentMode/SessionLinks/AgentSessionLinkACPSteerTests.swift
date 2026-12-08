@@ -125,9 +125,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         let ownership = session.beginRunAttempt(source: "managed-acp-steer-test")
         session.acpSteeringAttemptLedger = AgentACPSteeringAttemptLedger(
             ownership: ownership,
-            initiallyReady: true,
-            runID: session.runID,
-            controller: controller
+            initiallyReady: true
         )
         session.acpWorkspaceAdmission = .init(
             input: .init(fallbackWorkspacePath: directory.path), ownership: ownership,
@@ -2749,13 +2747,15 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         await fulfillment(of: [steeringHeld], timeout: 4.0)
         XCTAssertFalse(fixture.scheduler.hasPrompt(2), "Managed C must not active-steer Prompt A")
 
-        // Complete prompt 1 naturally so Managed C rolls over into a successor typed ACP attempt.
+        // Complete prompt 1 naturally and wait until Managed C launches in a successor typed ACP
+        // attempt BEFORE releasing the paused attempt-1 steering gate so active cancellation can
+        // never race ahead of prompt 1's completion.
         fixture.scheduler.complete(1, stopReason: "end_turn")
-        releaseSteering?.resume()
         let prompt2 = try await fixture.scheduler.waitForPrompt(2)
-        XCTAssertTrue(prompt2.text.contains("Rolled-over Managed C"))
         let attempt2 = try XCTUnwrap(session.activeRunAttemptID)
         XCTAssertNotEqual(attempt2, attempt1, "A4: Managed C must launch in a successor run attempt via typed rollover")
+        releaseSteering?.resume()
+        XCTAssertTrue(prompt2.text.contains("Rolled-over Managed C"))
         let outcomeC = await managedTask.value
         guard case let .delivered(deliveryC) = outcomeC else {
             return XCTFail("Expected Managed C delivered, got \(outcomeC)")
@@ -2773,6 +2773,64 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         XCTAssertFalse(
             prompt3.text.contains("Rolled-over Managed C"),
             "B1: Typed rollover must preserve managed provenance so revoked managed turn is not replayed"
+        )
+        fixture.scheduler.complete(3, stopReason: "end_turn")
+        try await AsyncTestWait.waitUntil("D completes", timeout: 4.0) {
+            session.runState == .completed
+        }
+    }
+
+    func testTypedRolloverPreservesLiveManagedProvenanceForSubsequentInterrupt() async throws {
+        let fixture = try await makeRealFixture(providerID: .openCode)
+        let vm = fixture.viewModel
+        let session = fixture.session
+        let tabID = session.tabID
+
+        vm.submitUserTurn(text: "OpenCode Prompt A", tabID: tabID)
+        _ = try await fixture.scheduler.waitForPrompt(1)
+        let attempt1 = try XCTUnwrap(session.activeRunAttemptID)
+
+        let steeringHeld = expectation(description: "active steering held before idle wait")
+        var releaseSteering: CheckedContinuation<Void, Never>?
+        vm.test_beforeACPToolIdleWait = {
+            vm.test_beforeACPToolIdleWait = nil
+            steeringHeld.fulfill()
+            await withCheckedContinuation { releaseSteering = $0 }
+        }
+        defer { vm.test_beforeACPToolIdleWait = nil }
+
+        let managedTask = Task {
+            await vm.linkExecutionRuntime.agentSessionLinkPerformSteer(
+                to: fixture.candidate,
+                request: self.request("Live Rolled-over Managed C"),
+                liveness: { Self.liveness },
+                commitAuthorization: { .committed }
+            )
+        }
+        await fulfillment(of: [steeringHeld], timeout: 4.0)
+        XCTAssertFalse(fixture.scheduler.hasPrompt(2), "Managed C must not active-steer Prompt A")
+
+        fixture.scheduler.complete(1, stopReason: "end_turn")
+        let prompt2 = try await fixture.scheduler.waitForPrompt(2)
+        let attempt2 = try XCTUnwrap(session.activeRunAttemptID)
+        XCTAssertNotEqual(attempt2, attempt1, "Managed C must launch in a successor run attempt via typed rollover")
+        releaseSteering?.resume()
+        XCTAssertTrue(prompt2.text.contains("Live Rolled-over Managed C"))
+        let outcomeC = await managedTask.value
+        guard case let .delivered(deliveryC) = outcomeC else {
+            return XCTFail("Expected Managed C delivered, got \(outcomeC)")
+        }
+        XCTAssertEqual(deliveryC.deliveryState, .queuedFollowUp)
+
+        // Positive control: when the rolled-over managed link remains live, interrupting prompt 2
+        // with local steer D MUST replay Managed C in <interrupted_user_messages>.
+        vm.submitUserTurn(text: "Local Steer D", tabID: tabID)
+        try await fixture.scheduler.waitForCancel(1)
+        let prompt3 = try await fixture.scheduler.waitForPrompt(3)
+        XCTAssertTrue(prompt3.text.contains("Local Steer D"))
+        XCTAssertTrue(
+            prompt3.text.contains("Live Rolled-over Managed C"),
+            "Live rolled-over managed turn provenance must be replayed on subsequent interrupt"
         )
         fixture.scheduler.complete(3, stopReason: "end_turn")
         try await AsyncTestWait.waitUntil("D completes", timeout: 4.0) {
@@ -2857,9 +2915,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
                 segments: [.init(
                     id: UUID(), sourceID: row.id, providerText: "Scheduled Managed Row",
                     draftText: "", optimisticUserItemID: row.id, managed: managed, runtimeInputAdmission: nil
-                )],
-                interruptedProviderTexts: [],
-                cancelFirst: false
+                )]
             )
         )
         session.scheduledACPFollowUp = .init(

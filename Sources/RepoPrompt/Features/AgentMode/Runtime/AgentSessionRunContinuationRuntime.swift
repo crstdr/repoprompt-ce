@@ -465,31 +465,7 @@ final class AgentSessionRunContinuationRuntime {
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         guard !steeringTexts.isEmpty else { return nil }
 
-        let recomposedProviderText: String
-        if context.cancelFirst, !context.interruptedProviderTexts.isEmpty || steeringTexts.count > 1 {
-            let interruptedSection = context.interruptedProviderTexts.isEmpty ? "" : """
-            <interrupted_user_messages>
-            \(context.interruptedProviderTexts.enumerated().map { index, text in
-                "<message index=\"\(index + 1)\">\n\(text)\n</message>"
-            }.joined(separator: "\n"))
-            </interrupted_user_messages>
-
-            """
-            let steeringSection = """
-            <steering_messages>
-            \(steeringTexts.enumerated().map { index, text in
-                "<message index=\"\(index + 1)\">\n\(text)\n</message>"
-            }.joined(separator: "\n"))
-            </steering_messages>
-            """
-            recomposedProviderText = """
-            \(interruptedSection)\(steeringSection)
-
-            The active ACP prompt was cancelled so this steering could be delivered. Treat the interrupted user messages, if any, followed by the steering messages above as the latest user messages in chronological order.
-            """
-        } else {
-            recomposedProviderText = steeringTexts.joined(separator: "\n\n")
-        }
+        let recomposedProviderText = steeringTexts.joined(separator: "\n\n")
 
         let localDrafts = surviving
             .filter { $0.managed == nil }
@@ -497,11 +473,7 @@ final class AgentSessionRunContinuationRuntime {
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         let survivingManagedContext: AgentRunPendingInstruction.ACPManagedFollowUpContext? =
             surviving.contains(where: { $0.managed != nil })
-                ? .init(
-                    segments: surviving,
-                    interruptedProviderTexts: context.interruptedProviderTexts,
-                    cancelFirst: context.cancelFirst
-                )
+                ? .init(segments: surviving)
                 : nil
 
         return AgentRunPendingInstruction(

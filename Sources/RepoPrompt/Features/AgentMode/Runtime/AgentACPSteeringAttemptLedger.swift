@@ -53,8 +53,6 @@ final class AgentACPSteeringAttemptLedger {
     }
 
     let ownership: AgentRunOwnership
-    private(set) var runID: UUID?
-    private(set) weak var controller: ACPAgentSessionController?
     private(set) var phase: Phase
     private(set) var consumerReady: Bool
     private(set) var initialPromptWritten: Bool
@@ -69,13 +67,9 @@ final class AgentACPSteeringAttemptLedger {
     init(
         ownership: AgentRunOwnership,
         initiallyReady: Bool = false,
-        runID: UUID? = nil,
-        controller: ACPAgentSessionController? = nil,
         initialProvenance: [ReplayableUserIntent] = []
     ) {
         self.ownership = ownership
-        self.runID = runID
-        self.controller = controller
         if initiallyReady {
             phase = .ready
             consumerReady = true
@@ -95,12 +89,6 @@ final class AgentACPSteeringAttemptLedger {
     var isClosed: Bool {
         if case .closed = phase { return true }
         return false
-    }
-
-    func bind(runID: UUID, controller: ACPAgentSessionController) {
-        guard !isClosed else { return }
-        self.runID = runID
-        self.controller = controller
     }
 
     func markConsumerReady() {

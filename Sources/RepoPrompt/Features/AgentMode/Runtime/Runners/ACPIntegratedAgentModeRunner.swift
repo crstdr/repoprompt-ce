@@ -503,9 +503,6 @@ final class ACPIntegratedAgentModeRunner {
                                     return nil
                                 }
                                 session.acpController = controller
-                                if session.acpSteeringAttemptLedger?.ownership == ownership {
-                                    session.acpSteeringAttemptLedger?.bind(runID: runID, controller: controller)
-                                }
                                 let requiresPrePromptMCPRouting = runRequest.agentKind.requiresPrePromptAgentModeMCPRouting
                                 session.installRunAttemptTerminalResources(ownership: ownership) { [weak self] terminalState in
                                     let trackerTeardown = self?.prepareToolTrackingTeardown(
@@ -631,9 +628,6 @@ final class ACPIntegratedAgentModeRunner {
         localComposerCandidate: UUID? = nil
     ) {
         let runAttemptID = ownership.attemptID
-        if session.acpSteeringAttemptLedger?.ownership == ownership {
-            session.acpSteeringAttemptLedger?.bind(runID: runID, controller: controller)
-        }
         let deferredLease = runRequest.agentKind.requiresPrePromptAgentModeMCPRouting
             ? nil
             : makeLease(runID)

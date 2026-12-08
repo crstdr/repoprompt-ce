@@ -1543,9 +1543,7 @@ final class AgentModeRunService {
                         managed: instruction.managed,
                         runtimeInputAdmission: instruction.runtimeInputAdmission
                     )
-                },
-                interruptedProviderTexts: [],
-                cancelFirst: false
+                }
             )
             : nil
         let followUp = AgentRunPendingInstruction(
