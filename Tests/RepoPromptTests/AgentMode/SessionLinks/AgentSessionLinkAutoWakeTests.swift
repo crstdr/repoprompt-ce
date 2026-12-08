@@ -4697,12 +4697,17 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             autoWakeLanes: lanes
         )
         fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(snap2, to: endpoint)
+        let originalWakeID = reserved.wakeID
         XCTAssertFalse(fixture.viewModel.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(
             for: fixture.session,
             dispatchID: claim.dispatchID
         ), "newer unrendered message must never justify older claim")
+        fixture.viewModel.linkExecutionRuntime.agentSessionLinkRecordPhysicalDispatchNotAttempted(
+            for: fixture.session,
+            dispatchID: claim.dispatchID
+        )
 
-        // 5. Monotonic publication (revision 3) carrying exact occurrence 2 admits and acquires cleanly
+        // 5. Monotonic publication (revision 3) carrying exact occurrence 2 admits a fresh wake and acquires cleanly
         let snap3 = AgentSessionLinkPassiveStatusNotices.Snapshot(
             observerEndpoint: endpoint,
             queueEpoch: Self.laneQueueEpoch,
@@ -4720,11 +4725,13 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(snap3, to: endpoint)
         let reReserved = try XCTUnwrap(fixture.session.oversight.pendingAutoWake)
         reReserved.task?.cancel()
+        XCTAssertNotEqual(reReserved.wakeID, originalWakeID, "monotonic recovery must reserve a distinct wake identity")
         XCTAssertEqual(reReserved.requiredOverseerMessageOccurrence, message2.occurrence)
         let reClaim = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.agentSessionLinkPromptClaim(
             for: fixture.session,
             dispatchID: .autoWake(wakeID: reReserved.wakeID)
         ))
+        XCTAssertEqual(reClaim.dispatchID, .autoWake(wakeID: reReserved.wakeID))
         XCTAssertEqual(reClaim.overseerMessage?.occurrence, message2.occurrence)
         XCTAssertTrue(reClaim.fragment.contains("Newer message"))
         var rePreparing = try XCTUnwrap(fixture.session.oversight.pendingAutoWake)
@@ -4735,11 +4742,90 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             for: fixture.session,
             dispatchID: reClaim.dispatchID
         ))
+        XCTAssertEqual(fixture.session.oversight.pendingAutoWake?.wakeID, reReserved.wakeID)
         XCTAssertEqual(fixture.session.oversight.pendingAutoWake?.phase, .dispatching)
         fixture.viewModel.linkExecutionRuntime.agentSessionLinkRecordPhysicalDispatchFailure(
             for: fixture.session,
             dispatchID: reClaim.dispatchID
         )
+    }
+
+    func testMessageRequiredWakeWithHitchhikingStatusFailsClosedViaProductionAdmissionDecision() async throws {
+        let fixture = try makeFixture()
+        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.viewModel, tabID: fixture.tabID)
+        let sampleAttention = Self.attentionRequest(0)
+        let ref = sampleAttention.reference
+        let targetEp = sampleAttention.targetEndpoint
+        let inventory = AgentSessionLinkPromptInventory(
+            observerSessionID: endpoint.sessionID,
+            linkSetRevision: 1,
+            items: [.init(targetSessionID: targetEp.sessionID, displayName: "Worker", capabilityNames: ["poll", "wait", "read", "send_when_idle", "manage"], reference: ref)]
+        )
+        fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPromptInventory(inventory, to: endpoint)
+        fixture.session.oversight.autoWakeOnUpdates = false
+        fixture.session.oversight.autoWakeTargetSessionIDs = []
+        fixture.session.runState = .running
+
+        var reducer = AgentSessionLinkPassiveStatusNotices(observerEndpoint: endpoint)
+        reducer.setAutoWakeLanes([
+            .init(reference: ref, targetEndpoint: targetEp, targetSessionID: targetEp.sessionID, isEffectivelySelected: false)
+        ])
+        reducer.enable(
+            samples: [.init(reference: ref, targetEndpoint: targetEp, targetSessionID: targetEp.sessionID, displayName: "Worker", status: .running, idleForSend: false)],
+            linkSetRevision: 1
+        )
+        // Hitchhiking routine status change (routine Auto-wake is OFF, so this status alone cannot admit a wake)
+        reducer.reconcile(
+            samples: [.init(reference: ref, targetEndpoint: targetEp, targetSessionID: targetEp.sessionID, displayName: "Worker", status: .idle, idleForSend: true)],
+            linkSetRevision: 1,
+            deliverable: true
+        )
+        XCTAssertEqual(
+            reducer.enqueueOverseerMessage(reference: ref, sourceEndpoint: targetEp, linkSetRevision: 1, body: "Required message with hitchhiker"),
+            .accepted
+        )
+        let snap = reducer.snapshot
+        let requiredMessage = try XCTUnwrap(snap.overseerMessages.first)
+        fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(snap, to: endpoint)
+
+        let reserved = try XCTUnwrap(fixture.session.oversight.pendingAutoWake)
+        reserved.task?.cancel()
+        XCTAssertEqual(reserved.requiredOverseerMessageOccurrence, requiredMessage.occurrence)
+        let claim = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.agentSessionLinkPromptClaim(
+            for: fixture.session,
+            dispatchID: .autoWake(wakeID: reserved.wakeID)
+        ))
+        XCTAssertNotNil(claim.strippingOverseerMessage?.passive, "claim must carry a hitchhiking status row")
+
+        fixture.viewModel.linkExecutionRuntime.test_agentSessionLinkOverseerMessageProof = { _ in true }
+        let proof = await fixture.viewModel.linkExecutionRuntime.agentSessionLinkProveProviderInput(for: fixture.session, claim: claim)
+
+        // While eligible, production admission supports both fresh handoff and accepted replay.
+        XCTAssertTrue(fixture.viewModel.linkExecutionRuntime.agentSessionLinkWakeClaimSupportsAdmission(claim, for: fixture.session))
+        XCTAssertTrue(fixture.viewModel.linkExecutionRuntime.agentSessionLinkWakeClaimSupportsAdmission(claim, for: fixture.session, isAcceptedReplay: true))
+
+        // Arm Computer Use -> production handoff and accepted replay must both fail closed despite hitchhiking status.
+        fixture.session.codexComputerUseArmingRequestID = UUID()
+        XCTAssertFalse(fixture.viewModel.linkExecutionRuntime.agentSessionLinkWakeClaimSupportsAdmission(claim, for: fixture.session))
+        XCTAssertFalse(fixture.viewModel.linkExecutionRuntime.agentSessionLinkWakeClaimSupportsAdmission(claim, for: fixture.session, isAcceptedReplay: true))
+        let freshReleased = fixture.viewModel.linkExecutionRuntime.agentSessionLinkHandoffProviderInput(
+            for: fixture.session,
+            dispatchID: claim.dispatchID,
+            claim: claim,
+            proof: proof
+        )
+        XCTAssertTrue(freshReleased.mustAbortDispatch, "production fresh handoff must abort message-required wake with only hitchhiking status")
+        XCTAssertNil(freshReleased.fragment)
+
+        let replayReleased = fixture.viewModel.linkExecutionRuntime.agentSessionLinkHandoffAcceptedReplay(
+            for: fixture.session,
+            claim: claim,
+            proof: proof,
+            requiresLaneBatch: true
+        )
+        XCTAssertTrue(replayReleased.mustAbortDispatch, "production accepted replay must abort message-required wake with only hitchhiking status")
+        XCTAssertNil(replayReleased.fragment)
+        fixture.session.codexComputerUseArmingRequestID = nil
     }
 
     private func assertAttentionSelectionBypassThroughAcquisition(_ reason: AttentionReason) throws {

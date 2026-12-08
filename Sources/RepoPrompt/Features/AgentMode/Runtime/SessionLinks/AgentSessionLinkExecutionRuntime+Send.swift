@@ -101,7 +101,11 @@ extension AgentSessionLinkExecutionRuntime {
         else { return .failure(.providerHandoverNeedsReview) }
         guard providerSwitchCatalogWindow(agent: agent, model: model) == catalogWindow,
               providerSwitchHistoryToolAllowed(session) == historyAllowed,
-              providerSwitchInstructionStrings(session, includeSupplement: !inputAlreadyIncludesSupplement) == instructions
+              providerSwitchInstructionStrings(
+                  session,
+                  includeSupplement: !inputAlreadyIncludesSupplement,
+                  requiredOverseerMessageOccurrence: requiredMessageOccurrence
+              ) == instructions
         else { return .failure(.providerHandoverNeedsReview) }
         guard let payload = handoff.payload, !payload.isEmpty else { return .failure(.providerHandoverNeedsReview) }
         let bytes = payload.utf8.count
@@ -395,6 +399,10 @@ extension AgentSessionLinkExecutionRuntime {
         guard session.pendingHandoff.providerSwitchDelivery == .sending,
               session.pendingHandoff.isStagedForSend else { return false }
         let effectiveID = agentSessionLinkEffectiveDispatchID(for: session, dispatchID: dispatchID)
+        let requiredMessageOccurrence = requiredOverseerMessageOccurrence(
+            for: session,
+            autoWakeID: effectiveID.autoWakeID
+        )
         guard let staged = session.pendingHandoff.providerSwitchDispatch,
               let writer = providerSwitchWriter(for: session, proof: staged),
               case .success = writer.admitCommand(),
@@ -407,7 +415,13 @@ extension AgentSessionLinkExecutionRuntime {
               staged.admission.catalogWindow == providerSwitchCatalogWindow(agent: session.selectedAgent, model: session.selectedModelRaw),
               staged.admission.computerUseArmed == session.isCodexComputerUseArmed,
               staged.admission.historyToolAllowed == providerSwitchHistoryToolAllowed(session),
-              staged.admission.instructionsDigest == ProviderSwitchAdmissionEvidence.digest(providerSwitchInstructionStrings(session, includeSupplement: !staged.admission.inputAlreadyIncludesSupplement))
+              staged.admission.instructionsDigest == ProviderSwitchAdmissionEvidence.digest(
+                  providerSwitchInstructionStrings(
+                      session,
+                      includeSupplement: !staged.admission.inputAlreadyIncludesSupplement,
+                      requiredOverseerMessageOccurrence: requiredMessageOccurrence
+                  )
+              )
         else { return false }
         if let boundID = staged.dispatchID { return boundID == effectiveID && staged.runID == runID }
         guard staged.runID == nil else { return false }

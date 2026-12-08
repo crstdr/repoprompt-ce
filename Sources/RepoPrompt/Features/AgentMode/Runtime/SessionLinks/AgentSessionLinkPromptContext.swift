@@ -781,6 +781,11 @@ struct AgentSessionLinkOutboundPromptClaim: Hashable {
     /// Exact rendered subset only; deferred rows impose no disclosure requirement.
     var managedMetadataRequirements: [DomainAgentSessionManagedObservationRequirement] = []
 
+    /// Whether final provider-input release (including accepted replay) requires an async proof pass.
+    var requiresProviderInputProof: Bool {
+        !managedMetadataRequirements.isEmpty || overseerMessage != nil
+    }
+
     /// Internal recovery is baseline-only even when the original handoff disclosed optional data.
     var baselineOnly: Self {
         var copy = self

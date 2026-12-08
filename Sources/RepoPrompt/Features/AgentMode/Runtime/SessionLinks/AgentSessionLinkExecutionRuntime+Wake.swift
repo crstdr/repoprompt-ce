@@ -787,13 +787,26 @@ extension AgentSessionLinkExecutionRuntime {
     func agentSessionLinkWakeClaimSupportsAdmission(
         _ claim: AgentSessionLinkOutboundPromptClaim,
         for session: TabSession,
-        isAcceptedReplay: Bool = false
+        isAcceptedReplay: Bool = false,
+        overseerMessageWasStripped: Bool = false
     ) -> Bool {
-        guard let wakeID = claim.dispatchID.autoWakeID,
-              let attempt = session.oversight.pendingAutoWake,
+        guard let wakeID = claim.dispatchID.autoWakeID else {
+            return false
+        }
+        guard let attempt = session.oversight.pendingAutoWake,
               attempt.wakeID == wakeID
         else {
-            return false
+            // Settled auto-wake auth-recovery replay: the original wake was already accepted and
+            // cleared `pendingAutoWake`. If its overseer message was stripped on replay, require
+            // another admissible basis; otherwise the accepted lane batch stands.
+            guard isAcceptedReplay, let passive = claim.passive else {
+                return false
+            }
+            if overseerMessageWasStripped {
+                return session.oversight.autoWakeOnUpdates
+                    || !passive.receipt.deliveredAttentionOccurrences.isEmpty
+            }
+            return true
         }
         if attempt.isPeriodic {
             return true
@@ -807,6 +820,7 @@ extension AgentSessionLinkExecutionRuntime {
             }
             if let requiredMessage = attempt.requiredOverseerMessageOccurrence {
                 if !session.isExcludedFromOverseerMessages,
+                   claim.overseerMessage?.occurrence == requiredMessage,
                    passive.receipt.deliveredOverseerMessageOccurrences.contains(requiredMessage)
                 {
                     return true

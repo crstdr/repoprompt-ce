@@ -1227,7 +1227,10 @@ extension AgentSessionLinkExecutionRuntime {
             },
             wakeClaimSupportsAdmission: { candidate in
                 self.agentSessionLinkWakeClaimSupportsAdmission(
-                    candidate, for: session, isAcceptedReplay: true
+                    candidate,
+                    for: session,
+                    isAcceptedReplay: true,
+                    overseerMessageWasStripped: claim?.overseerMessage != nil && candidate.overseerMessage == nil
                 )
             }
         )

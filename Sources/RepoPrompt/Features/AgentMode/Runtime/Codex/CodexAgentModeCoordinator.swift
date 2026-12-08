@@ -6053,7 +6053,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                 ?? AgentSessionLinkDispatchContext(session: session, dispatchID: replayDispatchID)
             let replayClaim = acceptedReplayClaim
             let replayProof: AgentSessionLinkProviderInputRelease.Proof?
-            if let replayClaim, !replayClaim.managedMetadataRequirements.isEmpty {
+            if let replayClaim, replayClaim.requiresProviderInputProof {
                 guard let linkExecutionRuntime else { return false }
                 replayProof = await linkExecutionRuntime.agentSessionLinkProveProviderInput(for: session, claim: replayClaim)
                 try requireReplayableSubmission()
