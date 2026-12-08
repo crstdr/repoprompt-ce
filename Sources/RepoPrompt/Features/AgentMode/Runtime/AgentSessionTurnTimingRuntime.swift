@@ -129,14 +129,6 @@ final class AgentSessionTurnTimingRuntime {
         presentation.requestUIRefresh(for: session, urgent: true)
     }
 
-    /// A materialized request that moves to a follow-up queue owns no delivered timing
-    /// anchor until its next provider delivery. Prior completed footers remain valid.
-    static func withdrawUndeliveredMaterializedAnchors(for session: TabSession, userItemIDs: [UUID]) {
-        let ids = Set(userItemIDs)
-        guard !ids.isEmpty else { return }
-        session.pendingTurnRuntimeAnchors.removeAll { ids.contains($0.userItemID) }
-    }
-
     /// A coalesced provider instruction is one physical turn, represented by its last request row.
     @discardableResult
     func advanceMaterializedInstructionDelivery(
@@ -148,12 +140,12 @@ final class AgentSessionTurnTimingRuntime {
         return recordAgentTurnUserAnchor(for: session, userItem: item, deliveredAt: deliveredAt)
     }
 
-    /// A typed follow-up creates its anchor only at provider dispatch. A proven zero-write
-    /// rolls back the same delivery receipt used by ordinary optimistic submission.
-    func materializedFollowUpDispatchObservation(
-        for session: TabSession, instruction: AgentRunPendingInstruction
+    /// Materialized steering and follow-ups share the physical provider dispatch boundary.
+    /// A proven zero-write rolls back its delivery timing receipt.
+    func materializedDispatchObservation(
+        for session: TabSession, userItemIDs: [UUID]
     ) -> AgentRunDispatchObservation? {
-        guard !instruction.materializedUserItemIDs.isEmpty else { return nil }
+        guard !userItemIDs.isEmpty else { return nil }
         let binding = session.persistentSessionBindingIdentity
         var attemptOwner: AgentRunOwnership?
         var rollback: AgentTurnUserAnchorRollbackState?
@@ -162,7 +154,7 @@ final class AgentSessionTurnTimingRuntime {
                 guard let self, let session, session.persistentSessionBindingIdentity == binding, rollback == nil else { return }
                 attemptOwner = session.activeRunOwnership
                 rollback = advanceMaterializedInstructionDelivery(
-                    for: session, userItemIDs: instruction.materializedUserItemIDs, deliveredAt: Date()
+                    for: session, userItemIDs: userItemIDs, deliveredAt: Date()
                 )
             },
             onConfirmNotAttempted: { [weak self, weak session] in

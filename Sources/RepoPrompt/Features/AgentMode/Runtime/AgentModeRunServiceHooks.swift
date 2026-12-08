@@ -276,6 +276,7 @@ extension AgentModeRunService {
             AgentTabSession, DomainAgentRunCancellationIntent, AgentModeRunService.CancellationOrigin
         ) -> (@MainActor () async -> Void)? = { _, _, _ in nil }
         var oracleCancellationDrain: (AgentTabSession) -> Task<Void, Never>? = { _ in nil }
+        var materializedDispatchObservation: @MainActor (AgentTabSession, [UUID]) -> AgentRunDispatchObservation? = { _, _ in nil }
     }
 }
 

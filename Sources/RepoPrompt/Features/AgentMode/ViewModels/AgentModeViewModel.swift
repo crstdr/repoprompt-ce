@@ -16606,7 +16606,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                     return !publicationStillOwnsRow || !originalHost.scope.submissions.isCurrent(claim)
                         || originalHost.workspaceActivation?.isCurrent != true || claim.command?.isCurrent != true
                 }
-            )
+            ),
+            defersTurnTiming: activeProviderSteeringRoute(for: session, attachments: attachmentsToSend) == .acpPrompt
         )
         let turnRuntimeAnchorRollback = acceptedTurn.anchorRollback
         let localComposerCandidate = acceptedTurn.localComposerCandidate
@@ -17200,7 +17201,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             skipsSlashExpansion: queued.skipsSlashExpansion,
             materializedUserItemIDs: queued.optimisticUserItemID.map { [$0] } ?? []
         )
-        AgentSessionTurnTimingRuntime.withdrawUndeliveredMaterializedAnchors(for: session, userItemIDs: instruction.materializedUserItemIDs)
         if session.runState.isActive {
             session.pendingInstructions.insert(instruction, at: 0)
             queued.managed?.sink.resolve(.delivered(.queuedFollowUp))

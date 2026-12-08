@@ -57,7 +57,11 @@ extension AgentSessionLinkExecutionRuntime {
             crossSessionAttribution: turn.attribution, externalInputMetadata: turn.externalInputMetadata,
             dispatchedProviderText: wrapped
         )
-        let rollback = owner.turnTiming.recordAgentTurnUserAnchor(for: session, userItem: row)
+        let rollback = if route == .acpQueued {
+            AgentTurnUserAnchorRollbackState(userItemID: row.id, previousActiveAgentRunStartedAt: session.activeAgentRunStartedAt)
+        } else {
+            owner.turnTiming.recordAgentTurnUserAnchor(for: session, userItem: row)
+        }
         session.appendItem(row)
         turn.sink.noteAppended(itemID: row.id)
         let router = environment.settings.modelRouterConfiguration().enabled

@@ -403,7 +403,8 @@ final class AgentSessionQueuedComposerRuntime {
     func acceptTurn(
         session: AgentTabSession,
         mode: AcceptanceMode,
-        originalUserSequenceIndex: Int? = nil
+        originalUserSequenceIndex: Int? = nil,
+        defersTurnTiming: Bool = false
     ) -> AcceptedTurn {
         guard let owner = scope else {
             let fallbackItem: AgentChatItem = switch mode {
@@ -521,7 +522,11 @@ final class AgentSessionQueuedComposerRuntime {
         owner.linkExecution?.agentSelfCompactCancelForAcceptedLocalInput(session)
         session.noteAcceptedTaskInput()
 
-        let anchorRollback = owner.turnTiming.recordAgentTurnUserAnchor(for: session, userItem: userItem)
+        let anchorRollback = if defersTurnTiming {
+            AgentTurnUserAnchorRollbackState(userItemID: userItem.id, previousActiveAgentRunStartedAt: session.activeAgentRunStartedAt)
+        } else {
+            owner.turnTiming.recordAgentTurnUserAnchor(for: session, userItem: userItem)
+        }
         let promotedQueueID: UUID? = if case .ordinarySubmission = mode { preDispatchQueueID } else { nil }
         if let preDispatchQueueID {
             session.registerPreDispatchMaterializedUserItem(queueID: preDispatchQueueID, userItemID: userItem.id)

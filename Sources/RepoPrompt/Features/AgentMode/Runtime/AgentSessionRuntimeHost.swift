@@ -543,7 +543,10 @@ final class AgentSessionRuntimeHost {
             prepareForCancellation: { session, intent, origin in
                 interactions.prepareRunCancellation(session: session, intent: intent, origin: origin, links: links)
             },
-            oracleCancellationDrain: { $0.oracleBackgroundDrain }
+            oracleCancellationDrain: { $0.oracleBackgroundDrain },
+            materializedDispatchObservation: { [timing = scope.turnTiming] session, userItemIDs in
+                timing.materializedDispatchObservation(for: session, userItemIDs: userItemIDs)
+            }
         )
         let toolTrackingHooks = scope.stream.makeToolTrackingHooks()
         claudeCoordinator.toolTrackingHooks = toolTrackingHooks

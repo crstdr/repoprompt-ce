@@ -850,7 +850,10 @@ final class AgentModeRunService {
                     return
                 }
                 let writeReceipt = ACPAgentSessionController.PromptWriteReceipt()
-                let steeringObservations = steeringBatch.compactMap(\.dispatchObservation)
+                var steeringObservations = steeringBatch.compactMap(\.dispatchObservation)
+                if let timingObservation = hooks.materializedDispatchObservation(session, steeringBatch.compactMap(\.optimisticUserItemID)) {
+                    steeringObservations.append(timingObservation)
+                }
                 let sent = await submitActiveACPPromptIfSupported(
                     session: session,
                     messageForRun: augmentedSteeringText.text,
@@ -1232,7 +1235,6 @@ final class AgentModeRunService {
             skipsSlashExpansion: current.contains(where: \.skipsSlashExpansion),
             materializedUserItemIDs: current.compactMap(\.optimisticUserItemID)
         )
-        AgentSessionTurnTimingRuntime.withdrawUndeliveredMaterializedAnchors(for: session, userItemIDs: followUp.materializedUserItemIDs)
         current.forEach { $0.managed?.sink.resolve(.delivered(.queuedFollowUp)) }
         if session.runState == .completed, session.acpController != nil {
             session.mcpFollowUpRunPending = true
