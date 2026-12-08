@@ -21,6 +21,7 @@ package struct NativeAgentRuntimeEventStreamHandle {
 package protocol NativeAgentRuntimeControlling: Actor {
     var hasActiveSession: Bool { get async }
     var hasTurnInFlight: Bool { get async }
+    var supportsCooperativeSteering: Bool { get async }
     var events: AsyncStream<NativeAgentRuntimeEvent> { get async }
     var eventStreamSnapshot: (generation: UInt64, stream: AsyncStream<NativeAgentRuntimeEvent>) { get async }
 
@@ -43,6 +44,11 @@ package protocol NativeAgentRuntimeControlling: Actor {
     /// Turn-scoped Auto application; fallback consumes only a still-current failure token.
     func applyModelAndEffortForTurn(model: String?, effortLevel: NativeAgentRuntimeEffortLevel?, replacingFailure: NativeAgentRuntimeConfigurationFailure?) async throws -> NativeAgentRuntimeTurnConfigurationOutcome
     func sendUserMessage(_ text: String, configuration: NativeAgentRuntimeConfigurationProof) async throws -> UUID
+    func sendUserMessage(
+        _ text: String,
+        configuration: NativeAgentRuntimeConfigurationProof,
+        delivery: NativeAgentRuntimeUserMessageDelivery
+    ) async throws -> UUID
     /// Maintenance commands intentionally do not require an ordinary-turn configuration proof.
     func sendUserMessage(_ text: String) async throws -> UUID
     /// A proactive compact must atomically prove this conversation is idle at the native write.
@@ -109,8 +115,25 @@ package extension NativeAgentRuntimeControlling {
         return .applied
     }
 
+    var supportsCooperativeSteering: Bool {
+        get async { false }
+    }
+
     func sendUserMessage(_: String, configuration _: NativeAgentRuntimeConfigurationProof) async throws -> UUID {
         throw NativeAgentRuntimeControllerError.configurationNotCurrent
+    }
+
+    func sendUserMessage(
+        _ text: String,
+        configuration: NativeAgentRuntimeConfigurationProof,
+        delivery: NativeAgentRuntimeUserMessageDelivery
+    ) async throws -> UUID {
+        switch delivery {
+        case .standard:
+            return try await sendUserMessage(text, configuration: configuration)
+        case .cooperativeNext:
+            throw NativeAgentRuntimeControllerError.cooperativeSteeringUnsupported
+        }
     }
 
     func sendIsolatedCompact(expectedConversation _: String) async throws -> UUID {

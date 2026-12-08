@@ -4110,4 +4110,396 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         }
         await cleanup(f)
     }
+
+    // MARK: - PR 2: Cooperative Mid-Turn Steering Integration Tests
+
+    private func startCooperativeSpyRun(
+        cooperative: Bool = true,
+        replacement: MonitorFakeNativeController? = nil
+    ) async throws -> (
+        harness: AgentSessionLinkRunnerHarness,
+        session: AgentTabSession,
+        controller: MonitorFakeNativeController,
+        hostTurnID: UUID
+    ) {
+        let (h, session, controller, _) = try await spyFixture(replacement: replacement)
+        await controller.setSupportsCooperativeSteering(cooperative)
+        let row = AgentChatItem.user("host A", sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(row)
+        let service = h.host.test_initializeRunService(expectedPIDPolicyArmer: { _ in true })
+        try await h.host.test_composeRunService(service).startRun(
+            tabID: session.tabID,
+            session: session,
+            origin: h.startCommand(for: session),
+            initialUserMessage: row.text,
+            initialMessageForRun: row.text,
+            attachments: [],
+            initialUserItemID: row.id
+        )
+        await until("host turn A is registered") { !session.claudeExpectedTurnIDs.isEmpty }
+        if cooperative {
+            await controller.emit(.runtimeInit(.init(
+                sessionID: "monitor-native-session",
+                tools: [],
+                mcpServerStatuses: [:],
+                initializeResponse: nil,
+                supportsCooperativeSteering: true
+            )))
+            await until("cooperative capability is observed on session") {
+                session.supportsClaudeCooperativeSteeringForCurrentController
+            }
+        }
+        let hostID = try XCTUnwrap(session.claudeExpectedTurnIDs.first)
+        return (h, session, controller, hostID)
+    }
+
+    @discardableResult
+    private func queueProductionClaudeSteer(
+        _ text: String,
+        in session: AgentTabSession,
+        harness: AgentSessionLinkRunnerHarness
+    ) -> Bool {
+        let row = AgentChatItem.user(text, sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(row)
+        return harness.host.runtimeSessionStore.startup.queueClaudeSteering(
+            session: session,
+            service: harness.service,
+            wrappedText: text,
+            attachments: [],
+            taggedFiles: [],
+            draftText: text,
+            userItem: row,
+            localComposerCandidate: nil,
+            skipsSlashExpansion: false
+        )
+    }
+
+    func testCooperativeSteerDefersSettlementWhenACompletesDuringSuspendedBPreparation() async throws {
+        let (h, session, controller, hostA) = try await startCooperativeSpyRun(cooperative: true)
+        await controller.setTurnInFlight(true)
+        let writeGate = Gate()
+        await controller.setSendSuspension { await writeGate.wait() }
+
+        XCTAssertTrue(queueProductionClaudeSteer("coop B", in: session, harness: h))
+        XCTAssertTrue(session.claudeSupersedingProtectedTurnIDs.isEmpty, "Cooperative steering must not claim superseding protection")
+        XCTAssertTrue(session.hasActiveClaudeCooperativeSettlementHolds(), "Cooperative hold must be acquired synchronously on acceptance")
+
+        await until("B is suspended in cooperative send") { writeGate.isWaiting }
+        await controller.emit(.turnsCompleted(turnIDs: [hostA], status: .completed))
+        await until("A is removed from expected turns while hold keeps run active") {
+            !session.claudeExpectedTurnIDs.contains(hostA)
+        }
+        XCTAssertTrue(session.runState.isActive, "Cooperative hold must keep run active while B is in flight")
+
+        writeGate.open()
+        await until("B registers in expected turns and releases hold") {
+            !session.claudeExpectedTurnIDs.isEmpty && !session.hasActiveClaudeCooperativeSettlementHolds()
+        }
+        let hostB = try XCTUnwrap(session.claudeExpectedTurnIDs.first)
+        await controller.emit(.turnsCompleted(turnIDs: [hostB], status: .completed))
+        await until("run settles completed") { session.runState == .completed && session.agentTask == nil }
+
+        XCTAssertEqual(session.lastTerminalCommitRevision?.terminalState, .completed)
+        let deliveries = await controller.sentDeliveries
+        XCTAssertEqual(deliveries, [.standard, .cooperativeNext])
+        let calls = await controller.inputBoundaryCalls
+        XCTAssertFalse(calls.contains { $0.hasPrefix("interrupt:") }, "Cooperative steering must not interrupt")
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
+    func testCooperativeSteerPreservesPredecessorFailureWhenBSucceeds() async throws {
+        let (h, session, controller, hostA) = try await startCooperativeSpyRun(cooperative: true)
+        await controller.setTurnInFlight(true)
+        let writeGate = Gate()
+        await controller.setSendSuspension { await writeGate.wait() }
+
+        XCTAssertTrue(queueProductionClaudeSteer("coop B", in: session, harness: h))
+        await until("B is suspended in cooperative send") { writeGate.isWaiting }
+
+        // A fails before B registers; cooperative B must NOT mask or wipe A's failure.
+        await controller.emit(.turnsCompleted(turnIDs: [hostA], status: .failed))
+        await until("A failure is consumed while hold keeps run active") {
+            !session.claudeExpectedTurnIDs.contains(hostA)
+        }
+        XCTAssertTrue(session.runState.isActive)
+
+        writeGate.open()
+        await until("B registers") { !session.claudeExpectedTurnIDs.isEmpty }
+        let hostB = try XCTUnwrap(session.claudeExpectedTurnIDs.first)
+        await controller.emit(.turnsCompleted(turnIDs: [hostB], status: .completed))
+        await until("aggregate outcome settles as failed") { session.runState == .failed && session.agentTask == nil }
+
+        XCTAssertEqual(session.lastTerminalCommitRevision?.terminalState, .failed)
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
+    func testCooperativeTwoHoldsWithdrawingOneKeepsRunActiveUntilSecondSettles() async throws {
+        for predecessorStatus in [NativeAgentRuntimeTurnStatus.completed, .failed] {
+            let (h, session, controller, hostA) = try await startCooperativeSpyRun(cooperative: true)
+            await controller.setTurnInFlight(true)
+            let writeGate = Gate()
+            await controller.setSendSuspension { await writeGate.wait() }
+
+            // Hold flush while both B1 and B2 are queued so both acquire cooperative holds.
+            session.isMCPInstructionDispatchInProgress = true
+            XCTAssertTrue(queueProductionClaudeSteer("coop B1", in: session, harness: h))
+            XCTAssertTrue(queueProductionClaudeSteer("coop B2", in: session, harness: h))
+            XCTAssertEqual(session.claudeCooperativeSettlementHolds?.holdIDs.count, 2)
+            let b1ID = try XCTUnwrap(session.pendingClaudeSteeringInstructions.first?.id)
+            let attemptID = try XCTUnwrap(session.activeRunAttemptID)
+
+            // A completes while both holds are active.
+            await controller.emit(.turnsCompleted(turnIDs: [hostA], status: predecessorStatus))
+            await until("A is consumed while 2 holds are active") {
+                !session.claudeExpectedTurnIDs.contains(hostA)
+            }
+            XCTAssertTrue(session.runState.isActive)
+
+            // Withdraw B1 only; B2's hold must keep the run active.
+            session.pendingClaudeSteeringInstructions.removeFirst()
+            XCTAssertTrue(session.releaseClaudeCooperativeSettlementHold(id: b1ID, attemptID: attemptID))
+            h.host.claudeCoordinator.recheckSteeringSettlement(session: session)
+            for _ in 0 ..< 10 {
+                await Task.yield()
+            }
+            XCTAssertTrue(session.runState.isActive, "Second cooperative hold must keep run active after withdrawing first")
+
+            // Now withdraw B2 (unwritten) as well; retained outcome from A must settle cleanly.
+            let b2ID = try XCTUnwrap(session.pendingClaudeSteeringInstructions.first?.id)
+            session.pendingClaudeSteeringInstructions.removeAll()
+            session.isMCPInstructionDispatchInProgress = false
+            XCTAssertTrue(session.releaseClaudeCooperativeSettlementHold(id: b2ID, attemptID: attemptID))
+            h.host.claudeCoordinator.recheckSteeringSettlement(session: session)
+
+            let expectedState: AgentSessionRunState = predecessorStatus == .failed ? .failed : .completed
+            await until("final hold withdrawal settles retained outcome") {
+                session.runState == expectedState && session.agentTask == nil
+            }
+            XCTAssertEqual(session.lastTerminalCommitRevision?.terminalState, expectedState)
+            writeGate.open()
+            await h.host.claudeCoordinator.shutdownClaudeSession(session)
+        }
+    }
+
+    func testCooperativeCompletionRacingHostRegistrationSettlesViaInputHandoff() async throws {
+        let (h, session, controller, hostA) = try await startCooperativeSpyRun(cooperative: true)
+        await controller.setTurnInFlight(true)
+        await controller.setImmediateReplyDuringSend(true)
+
+        XCTAssertTrue(queueProductionClaudeSteer("coop racing B", in: session, harness: h))
+        await until("B immediate completion is delivered after handoff registration") {
+            session.items.contains { $0.text.contains("immediate-steer-reply") }
+        }
+        // A is still outstanding; run must stay active until A completes.
+        XCTAssertTrue(session.runState.isActive)
+        XCTAssertTrue(session.claudeExpectedTurnIDs.contains(hostA))
+
+        await controller.emit(.turnsCompleted(turnIDs: [hostA], status: .completed))
+        await until("run settles cleanly once A completes") {
+            session.runState == .completed && session.agentTask == nil
+        }
+        XCTAssertEqual(session.lastTerminalCommitRevision?.terminalState, .completed)
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
+    func testCooperativeSteerPreservesPendingApprovalActionable() async throws {
+        let (h, session, controller, hostA) = try await startCooperativeSpyRun(cooperative: true)
+        await controller.setTurnInFlight(true)
+
+        let approval = AgentApprovalRequest(
+            id: UUID(),
+            requestID: .claudeControl("approval-receipt-1"),
+            method: "control/can_use_tool",
+            kind: .commandExecution,
+            threadID: "monitor-native-session",
+            turnID: "turn-1",
+            itemID: "toolu_approval",
+            reason: "Run command",
+            command: "echo hi",
+            cwd: nil,
+            grantRoot: nil,
+            details: []
+        )
+        await controller.emit(.approvalRequest(approval))
+        await until("session enters waitingForApproval") {
+            session.runState == .waitingForApproval && session.pendingApproval?.id == approval.id
+        }
+
+        XCTAssertTrue(queueProductionClaudeSteer("coop while waiting approval", in: session, harness: h))
+        await until("cooperative steer is sent") {
+            session.claudeAcceptedHostTurnIDs.count == 2
+        }
+
+        XCTAssertEqual(session.runState, .waitingForApproval, "Cooperative steering must not synthesize .running over .waitingForApproval")
+        XCTAssertEqual(session.pendingApproval?.id, approval.id, "Pending approval must remain actionable")
+        let responses = await controller.permissionResponses
+        XCTAssertTrue(responses.isEmpty, "Cooperative steering must not cancel pending permissions")
+
+        // User can still approve the preserved permission request.
+        await controller.respondToPermissionRequest(id: "approval-receipt-1", decision: .accept)
+        let afterApprove = await controller.permissionResponses
+        XCTAssertEqual(afterApprove.count, 1)
+        XCTAssertEqual(afterApprove.first?.id, "approval-receipt-1")
+        XCTAssertEqual(afterApprove.first?.decision, .accept)
+
+        let expectedIDs = Array(session.claudeExpectedTurnIDs)
+        XCTAssertTrue(expectedIDs.contains(hostA))
+        await controller.emit(.turnsCompleted(turnIDs: expectedIDs, status: .completed))
+        await until("run completes after approval") { session.runState == .completed && session.agentTask == nil }
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
+    func testCooperativeSteerPreservesActiveToolTrackingState() async throws {
+        let (h, session, controller, hostA) = try await startCooperativeSpyRun(cooperative: true)
+        await controller.setTurnInFlight(true)
+
+        let invocationID = UUID()
+        h.host.claudeCoordinator.handleClaudeTrackerToolCall(
+            invocationID: invocationID,
+            toolName: "read_file",
+            args: nil,
+            session: session
+        )
+        h.host.claudeCoordinator.handleClaudeProviderRepoPromptToolCall(
+            invocationID: invocationID,
+            toolName: "mcp__RepoPrompt__read_file",
+            argsJSON: "{}",
+            session: session
+        )
+
+        XCTAssertTrue(queueProductionClaudeSteer("coop during active tool", in: session, harness: h))
+        await until("cooperative steer is sent") {
+            session.claudeAcceptedHostTurnIDs.count == 2
+        }
+
+        // Because cooperative steering skips handler.resetTurnState, the active tool result still correlates.
+        let suppressed = h.host.claudeCoordinator.shouldSuppressClaudeProviderToolResult(
+            toolName: "mcp__RepoPrompt__read_file",
+            argsJSON: "{}",
+            outputJSON: "{}",
+            invocationID: invocationID,
+            session: session
+        )
+        XCTAssertTrue(suppressed, "Active tool tracking must remain correlated across cooperative steering")
+
+        let expectedIDs = Array(session.claudeExpectedTurnIDs)
+        XCTAssertTrue(expectedIDs.contains(hostA))
+        await controller.emit(.turnsCompleted(turnIDs: expectedIDs, status: .completed))
+        await until("run completes") { session.runState == .completed && session.agentTask == nil }
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
+    func testCooperativeSteerPreservesLiveProviderOwnedSuccessor() async throws {
+        let (h, session, controller, hostA) = try await startCooperativeSpyRun(cooperative: true)
+        await controller.setTurnInFlight(true)
+        let providerU = UUID()
+        await controller.emit(.providerTurnStarted(turnID: providerU))
+        await until("provider successor U is tracked") {
+            session.claudeLiveSuccessorTurnIDs.contains(providerU)
+        }
+
+        XCTAssertTrue(queueProductionClaudeSteer("coop B with live U", in: session, harness: h))
+        await until("cooperative B registers") {
+            session.claudeAcceptedHostTurnIDs.count == 2
+        }
+        XCTAssertTrue(session.claudeLiveSuccessorTurnIDs.contains(providerU), "Cooperative B registration must not wipe live provider successor U")
+
+        let hostB = try XCTUnwrap(session.claudeAcceptedHostTurnIDs.subtracting([hostA]).first)
+        await controller.emit(.turnsCompleted(turnIDs: [hostA, hostB], status: .completed))
+        await until("A and B settle while U remains live") {
+            !session.claudeExpectedTurnIDs.contains(hostA) && !session.claudeExpectedTurnIDs.contains(hostB)
+        }
+        XCTAssertTrue(session.runState.isActive, "Run must wait for live provider successor U")
+
+        await controller.emit(.turnsCompleted(turnIDs: [providerU], status: .completed))
+        await until("run settles once U completes") { session.runState == .completed && session.agentTask == nil }
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
+    func testExplicitStopOverridesCooperativeHoldsAndInterruptsRetires() async throws {
+        let (h, session, controller, _) = try await startCooperativeSpyRun(cooperative: true)
+        await controller.setTurnInFlight(true)
+        let writeGate = Gate()
+        await controller.setSendSuspension { await writeGate.wait() }
+
+        XCTAssertTrue(queueProductionClaudeSteer("coop B before stop", in: session, harness: h))
+        await until("B is held") { writeGate.isWaiting }
+        XCTAssertTrue(session.hasActiveClaudeCooperativeSettlementHolds())
+
+        await h.host.cancelAgentRun(tabID: session.tabID, completion: .terminalTeardownCompleted)
+        writeGate.open()
+
+        XCTAssertFalse(session.hasActiveClaudeCooperativeSettlementHolds(), "Explicit Stop must clear cooperative holds")
+        XCTAssertEqual(session.runState, .cancelled)
+        let calls = await controller.inputBoundaryCalls
+        XCTAssertTrue(calls.contains { $0.hasPrefix("interrupt:") }, "Explicit Stop must still interrupt")
+        let shutdowns = await controller.shutdownCount
+        XCTAssertGreaterThanOrEqual(shutdowns, 1, "Explicit Stop must retire the controller")
+    }
+
+    func testUnsupportedCLIRetainsLegacyInterruptAndResend() async throws {
+        let (h, session, controller, hostA) = try await startCooperativeSpyRun(cooperative: false)
+        await controller.setTurnInFlight(true)
+        await controller.setInterruptedTurnID(hostA)
+
+        XCTAssertTrue(queueProductionClaudeSteer("legacy B", in: session, harness: h))
+        XCTAssertFalse(session.hasActiveClaudeCooperativeSettlementHolds(), "Legacy steering must not acquire cooperative holds")
+        XCTAssertTrue(session.claudeSupersedingProtectedTurnIDs.contains(hostA), "Legacy steering must claim superseding protection")
+
+        await until("legacy B is sent") {
+            session.claudeAcceptedHostTurnIDs.count == 2
+        }
+        let calls = await controller.inputBoundaryCalls
+        XCTAssertTrue(calls.contains("interrupt:interrupt"), "Unsupported CLI must retain interrupt-and-resend")
+        let deliveries = await controller.sentDeliveries
+        XCTAssertEqual(deliveries, [.standard, .standard])
+
+        await controller.completeLastTurn(status: .completed)
+        await until("legacy run completes") { session.runState == .completed && session.agentTask == nil }
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
+    func testStaleCooperativeControllerIsDefinitiveZeroWriteRefusalWithoutInterruptFallback() async throws {
+        let (h, session, controller, hostA) = try await startCooperativeSpyRun(cooperative: true)
+        await controller.setTurnInFlight(true)
+
+        // Queue cooperative B while capability is advertised, then revoke capability before write.
+        session.isMCPInstructionDispatchInProgress = true
+        XCTAssertTrue(queueProductionClaudeSteer("stale coop B", in: session, harness: h))
+        await controller.setSupportsCooperativeSteering(false)
+        session.isMCPInstructionDispatchInProgress = false
+        let accepted = await h.service.submitQueuedClaudeSteeringIfSupported(session: session)
+        XCTAssertTrue(accepted)
+
+        await until("stale cooperative refusal releases hold and restores draft") {
+            !session.hasActiveClaudeCooperativeSettlementHolds()
+                && session.pendingClaudeSteeringInstructions.isEmpty
+                && session.claudeSteeringFlushTask == nil
+        }
+        let sentCount = await controller.sentCount
+        XCTAssertEqual(sentCount, 1, "Stale cooperative selection must perform zero writes")
+        let calls = await controller.inputBoundaryCalls
+        XCTAssertFalse(calls.contains { $0.hasPrefix("interrupt:") }, "Zero-write refusal must never fall back to interrupt")
+
+        await controller.emit(.turnsCompleted(turnIDs: [hostA], status: .completed))
+        await until("A still settles cleanly") { session.runState == .completed && session.agentTask == nil }
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
+    func testUncertainCooperativeWriteFailsClosedWithoutInterruptFallback() async throws {
+        let (h, session, controller, _) = try await startCooperativeSpyRun(cooperative: true)
+        await controller.setTurnInFlight(true)
+        await controller.setFailSendAfterRecord(true)
+
+        XCTAssertTrue(queueProductionClaudeSteer("uncertain coop B", in: session, harness: h))
+        await until("uncertain write fails closed and retires session") {
+            session.runState == .failed && session.agentTask == nil
+        }
+
+        XCTAssertEqual(session.lastTerminalCommitRevision?.terminalState, .failed)
+        let calls = await controller.inputBoundaryCalls
+        XCTAssertFalse(calls.contains("interrupt:interrupt"), "Uncertain cooperative write must never fall back to interrupt-and-resend")
+        let shutdowns = await controller.shutdownCount
+        XCTAssertGreaterThanOrEqual(shutdowns, 1, "Uncertain write must shut down the session")
+    }
 }
