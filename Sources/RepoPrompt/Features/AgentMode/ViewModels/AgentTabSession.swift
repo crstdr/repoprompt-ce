@@ -4299,11 +4299,11 @@ final class AgentTabSession: ObservableObject {
         return true
     }
 
-    /// A converted ACP promotion can fill its old sequence gap without rekeying later rows.
+    /// Reclaim only before another request; inserting before response activity would change its turn attribution.
     private func vacantPriorUserPosition(for sequenceIndex: Int) -> Int? {
         guard sequenceIndex < nextSequenceIndex else { return nil }
         let index = quietSourceSuffix(in: items, startKey: sequenceIndex).startIndex
-        guard index < items.endIndex, items[index].sequenceIndex > sequenceIndex else { return nil }
+        guard index < items.endIndex, items[index].sequenceIndex > sequenceIndex, items[index].kind == .user else { return nil }
         return index
     }
 

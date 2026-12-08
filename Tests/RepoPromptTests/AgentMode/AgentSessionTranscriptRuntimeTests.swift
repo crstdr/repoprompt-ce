@@ -7,6 +7,35 @@ import XCTest
 
 @MainActor
 final class AgentSessionTranscriptRuntimeTests: XCTestCase {
+    func testDeferredRequestPreservesResponseOnlyAttributionAcrossRefreshAndSave() {
+        for hasEarlierRequest in [false, true] {
+            let session = AgentTabSession(tabID: UUID())
+            session.runState = .completed
+            let earlier = AgentChatItem(kind: .user, text: "Earlier request", sequenceIndex: 0)
+            if hasEarlierRequest { session.appendItem(earlier) }
+            let original = AgentChatItem(kind: .user, text: "Promoted request", sequenceIndex: session.nextSequenceIndex)
+            session.appendItem(original)
+            let output = AgentChatItem(kind: .assistant, text: "Interim provider output", sequenceIndex: session.nextSequenceIndex)
+            session.appendItem(output)
+            XCTAssertTrue(AgentSessionTranscriptRefreshRuntime.discardUndispatchedRequest(original.id, from: session))
+            let owner = hasEarlierRequest ? earlier.id : output.id
+            let request = AgentChatItem(kind: .user, text: "Promoted request", sequenceIndex: session.sequenceIndexForDeferredUserItem(original: original.sequenceIndex))
+            let expectedSequence = session.nextSequenceIndex
+            session.appendItem(request, reclaimingUserSequence: true)
+            AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session, reason: .manualRefresh)
+            XCTAssertEqual(session.items.last?.id, request.id)
+            XCTAssertEqual(session.items.last?.sequenceIndex, expectedSequence)
+            XCTAssertEqual(session.transcript.turns.map(\.id), [owner, request.id])
+            XCTAssertEqual(session.transcript.turns.flatMap { turn in turn.allActivities.filter { $0.id == output.id }.map { _ in turn.id } }, [owner])
+            XCTAssertEqual(session.fullTranscriptProjection.workingRows.count(where: { $0.id == output.id }), 1)
+            let snapshot = AgentSessionTranscriptRefreshRuntime.prepareSave(
+                for: session, isActiveOwnedForSave: true, perfRecorder: session.perfRecorder, diagnosticPresentationID: "reclaimed request"
+            ).snapshot
+            XCTAssertEqual(snapshot.transcript.turns.map(\.id), [owner, request.id])
+            XCTAssertEqual(snapshot.transcript.turns.flatMap { turn in turn.allActivities.filter { $0.id == output.id }.map { _ in turn.id } }, [owner])
+        }
+    }
+
     func testRealSavedPayloadAppliesCanonicalTranscriptWithoutPresentationModels() async throws {
         try await withPayload { payload in
             let session = AgentTabSession(tabID: payload.restoredIndexEntry.tabID)
