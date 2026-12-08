@@ -803,8 +803,10 @@ extension AgentSessionLinkExecutionRuntime {
                 return false
             }
             if overseerMessageWasStripped {
-                return session.oversight.autoWakeOnUpdates
-                    || !passive.receipt.deliveredAttentionOccurrences.isEmpty
+                return agentSessionLinkSettledStrippedReplaySupportsAdmission(
+                    claim,
+                    for: session
+                )
             }
             return true
         }
@@ -844,6 +846,55 @@ extension AgentSessionLinkExecutionRuntime {
         return agentSessionLinkAutoWakeClaimSupportsPhysicalAcquisition(
             claim, attempt: attempt, session: session
         )
+    }
+
+    /// Evaluates whether the remaining passive payload of a settled accepted wake still has an
+    /// independent live admission basis after its overseer message was stripped on replay.
+    ///
+    /// Uses the same per-lane selection, snooze, overflow, and exact-link rules as fresh admission
+    /// so stripped replay neither leaks a snoozed/unselected hitchhiker when master Auto-wake is
+    /// on nor rejects an individually selected lane when master Auto-wake is off.
+    private func agentSessionLinkSettledStrippedReplaySupportsAdmission(
+        _ claim: AgentSessionLinkOutboundPromptClaim,
+        for session: TabSession
+    ) -> Bool {
+        guard let passive = claim.passive,
+              let snapshot = agentSessionLinkCurrentPassiveSnapshot(for: passive.observerEndpoint),
+              let context = agentSessionLinkPromptContext(for: session),
+              context.epoch.endpoint == passive.observerEndpoint,
+              context.epoch.allowsSupplement
+        else {
+            return false
+        }
+        let lanesByReference = agentSessionLinkAutoWakeLanesByReference(snapshot)
+        let currentAdmission = agentSessionLinkAutoWakeAdmission(
+            snapshot,
+            session: session,
+            endpoint: passive.observerEndpoint,
+            basis: .routineStatusOrOverflow
+        )
+        let hasAttentionBasis = passive.receipt.deliveredAttentionOccurrences.contains { occurrence in
+            guard let lane = lanesByReference[occurrence.reference] else { return false }
+            return context.inventory.items.contains {
+                $0.targetSessionID == lane.targetSessionID
+                    && ($0.reference == nil || $0.reference == occurrence.reference)
+            }
+        }
+        if hasAttentionBasis {
+            return true
+        }
+        for delivered in passive.receipt.deliveredStatuses {
+            guard currentAdmission.routineLaneAdmits(delivered.reference) else { continue }
+            if context.inventory.items.contains(where: {
+                $0.targetSessionID == delivered.targetEndpoint.sessionID
+                    && ($0.reference == nil || $0.reference == delivered.reference)
+            }) {
+                return true
+            }
+        }
+        return snapshot.linkSetRevision == context.inventory.linkSetRevision
+            && passive.includesUnattributedOverflow
+            && currentAdmission.overflowAloneMayWake
     }
 
     /// Revalidates the purposeful-attention exception against the immutable rendered claim and the
@@ -1411,7 +1462,7 @@ extension AgentSessionLinkExecutionRuntime {
         let switchInFlightOnActiveRun = Self.providerSwitchIsInFlightOnActiveRun(session)
         if !switchInFlightOnActiveRun, case .failure = await providerSwitchSendAdmission(
             session: session, input: claim.fragment, skipsAugmentation: true,
-            inputAlreadyIncludesSupplement: true,
+            inputAlreadyIncludesSupplement: true, autoWakeID: wakeID,
             isCurrent: { self.ownsInstructionWait(command: command, waitID: waitID)
                 && self.agentSessionLinkAutoWakeSession(for: endpoint) === session
                 && session.oversight.pendingAutoWake?.wakeID == wakeID
