@@ -1418,7 +1418,9 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
                     return true
                 }
             }
-            if correlation.enabled, correlation.hasOutstanding {
+            if correlation.enabled,
+               cooperativeInputIDs.contains(where: { correlation.containsOutstanding($0) })
+            {
                 correlationFailed = true
                 failProtocolAndShutdownSoon(message: "Claude input correlation failed; the process must be restarted.")
                 return true
@@ -1505,6 +1507,7 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
                 writeRawEventLogRecord(kind: "protocol.inbound.recoveredSegment", payload: lineRecordPayload(from: segment))
                 routeInboundMessage(inbound)
             } catch {
+                hookRejectionWitness = nil
                 let preview = String(data: segment.prefix(256), encoding: .utf8) ?? "<non-utf8>"
                 writeRawEventLogRecord(kind: "protocol.decode.recoveredSegmentSkipped", payload: [
                     "preview": preview,

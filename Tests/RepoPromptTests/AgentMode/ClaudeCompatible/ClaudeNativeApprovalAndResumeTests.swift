@@ -4157,7 +4157,8 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
     private func queueProductionClaudeSteer(
         _ text: String,
         in session: AgentTabSession,
-        harness: AgentSessionLinkRunnerHarness
+        harness: AgentSessionLinkRunnerHarness,
+        inputAdmission: AgentSessionProviderInputRuntime.Admission? = nil
     ) -> Bool {
         let row = AgentChatItem.user(text, sequenceIndex: session.nextSequenceIndex)
         session.appendItem(row)
@@ -4170,28 +4171,54 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
             draftText: text,
             userItem: row,
             localComposerCandidate: nil,
-            skipsSlashExpansion: false
+            skipsSlashExpansion: false,
+            inputAdmission: inputAdmission
         )
+    }
+
+    private func installCooperativePreparationGate(
+        _ gate: Gate,
+        for session: AgentTabSession,
+        harness: AgentSessionLinkRunnerHarness
+    ) {
+        harness.host.claudeCoordinator.installHostCapabilities(.init(
+            isSessionCurrent: { $0 === session },
+            requestUIRefresh: { _, _ in },
+            scheduleSave: { _ in },
+            stageClaudeResumeRecoveryHandoff: { _ in true },
+            prependPendingHandoff: { text, _ in text },
+            qualifyAgentSessionLinkProviderInputRoute: { _, _ in
+                await gate.wait()
+                return .notRequired
+            },
+            hasCurrentAgentSessionLinkProviderInputRoute: { _, _ in true },
+            decorateAgentSessionLinkPrompt: { text, _, _ in .init(text: text, claim: nil, mustAbortDispatch: false) },
+            acquireAgentSessionLinkPhysicalDispatch: { _, _ in true },
+            recordAgentSessionLinkPhysicalDispatchNotAttempted: { _, _ in },
+            recordAgentSessionLinkPhysicalDispatchFailure: { _, _ in },
+            acceptAgentSessionLinkPromptClaim: { _, _, _ in }
+        ), providerBindingService: harness.host.providerBindingService)
     }
 
     func testCooperativeSteerDefersSettlementWhenACompletesDuringSuspendedBPreparation() async throws {
         let (h, session, controller, hostA) = try await startCooperativeSpyRun(cooperative: true)
         await controller.setTurnInFlight(true)
-        let writeGate = Gate()
-        await controller.setSendSuspension { await writeGate.wait() }
+        let prepGate = Gate()
+        installCooperativePreparationGate(prepGate, for: session, harness: h)
 
         XCTAssertTrue(queueProductionClaudeSteer("coop B", in: session, harness: h))
         XCTAssertTrue(session.claudeSupersedingProtectedTurnIDs.isEmpty, "Cooperative steering must not claim superseding protection")
         XCTAssertTrue(session.hasActiveClaudeCooperativeSettlementHolds(), "Cooperative hold must be acquired synchronously on acceptance")
 
-        await until("B is suspended in cooperative send") { writeGate.isWaiting }
+        // Suspended in preparation BEFORE beginInputHandoff, so A's completion is consumed immediately.
+        await until("B is suspended in cooperative preparation") { prepGate.isWaiting }
         await controller.emit(.turnsCompleted(turnIDs: [hostA], status: .completed))
         await until("A is removed from expected turns while hold keeps run active") {
             !session.claudeExpectedTurnIDs.contains(hostA)
         }
-        XCTAssertTrue(session.runState.isActive, "Cooperative hold must keep run active while B is in flight")
+        XCTAssertTrue(session.runState.isActive, "Cooperative hold must keep run active while B is preparing")
 
-        writeGate.open()
+        prepGate.open()
         await until("B registers in expected turns and releases hold") {
             !session.claudeExpectedTurnIDs.isEmpty && !session.hasActiveClaudeCooperativeSettlementHolds()
         }
@@ -4210,11 +4237,12 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
     func testCooperativeSteerPreservesPredecessorFailureWhenBSucceeds() async throws {
         let (h, session, controller, hostA) = try await startCooperativeSpyRun(cooperative: true)
         await controller.setTurnInFlight(true)
-        let writeGate = Gate()
-        await controller.setSendSuspension { await writeGate.wait() }
+        let prepGate = Gate()
+        installCooperativePreparationGate(prepGate, for: session, harness: h)
 
         XCTAssertTrue(queueProductionClaudeSteer("coop B", in: session, harness: h))
-        await until("B is suspended in cooperative send") { writeGate.isWaiting }
+        // Suspended in preparation BEFORE beginInputHandoff, so A's failure is consumed immediately.
+        await until("B is suspended in cooperative preparation") { prepGate.isWaiting }
 
         // A fails before B registers; cooperative B must NOT mask or wipe A's failure.
         await controller.emit(.turnsCompleted(turnIDs: [hostA], status: .failed))
@@ -4223,7 +4251,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         }
         XCTAssertTrue(session.runState.isActive)
 
-        writeGate.open()
+        prepGate.open()
         await until("B registers") { !session.claudeExpectedTurnIDs.isEmpty }
         let hostB = try XCTUnwrap(session.claudeExpectedTurnIDs.first)
         await controller.emit(.turnsCompleted(turnIDs: [hostB], status: .completed))
@@ -4237,16 +4265,27 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         for predecessorStatus in [NativeAgentRuntimeTurnStatus.completed, .failed] {
             let (h, session, controller, hostA) = try await startCooperativeSpyRun(cooperative: true)
             await controller.setTurnInFlight(true)
-            let writeGate = Gate()
-            await controller.setSendSuspension { await writeGate.wait() }
+            let prepGate = Gate()
+            installCooperativePreparationGate(prepGate, for: session, harness: h)
 
-            // Hold flush while both B1 and B2 are queued so both acquire cooperative holds.
+            var b1Current = false
+            var b2Current = true
+            // Hold flush while both B1 and B2 are queued so both acquire cooperative holds via production admission.
             session.isMCPInstructionDispatchInProgress = true
-            XCTAssertTrue(queueProductionClaudeSteer("coop B1", in: session, harness: h))
-            XCTAssertTrue(queueProductionClaudeSteer("coop B2", in: session, harness: h))
+            XCTAssertTrue(queueProductionClaudeSteer(
+                "coop B1",
+                in: session,
+                harness: h,
+                inputAdmission: .init(isCurrent: { b1Current }, ownsCleanup: { false })
+            ))
+            XCTAssertTrue(queueProductionClaudeSteer(
+                "coop B2",
+                in: session,
+                harness: h,
+                inputAdmission: .init(isCurrent: { b2Current }, ownsCleanup: { false })
+            ))
             XCTAssertEqual(session.claudeCooperativeSettlementHolds?.holdIDs.count, 2)
-            let b1ID = try XCTUnwrap(session.pendingClaudeSteeringInstructions.first?.id)
-            let attemptID = try XCTUnwrap(session.activeRunAttemptID)
+            let b2ID = try XCTUnwrap(session.pendingClaudeSteeringInstructions.last?.id)
 
             // A completes while both holds are active.
             await controller.emit(.turnsCompleted(turnIDs: [hostA], status: predecessorStatus))
@@ -4255,28 +4294,28 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
             }
             XCTAssertTrue(session.runState.isActive)
 
-            // Withdraw B1 only; B2's hold must keep the run active.
-            session.pendingClaudeSteeringInstructions.removeFirst()
-            XCTAssertTrue(session.releaseClaudeCooperativeSettlementHold(id: b1ID, attemptID: attemptID))
-            h.host.claudeCoordinator.recheckSteeringSettlement(session: session)
-            for _ in 0 ..< 10 {
-                await Task.yield()
-            }
-            XCTAssertTrue(session.runState.isActive, "Second cooperative hold must keep run active after withdrawing first")
-
-            // Now withdraw B2 (unwritten) as well; retained outcome from A must settle cleanly.
-            let b2ID = try XCTUnwrap(session.pendingClaudeSteeringInstructions.first?.id)
-            session.pendingClaudeSteeringInstructions.removeAll()
+            // Run production flush: B1 is stale and withdrawn by production restoreQueuedClaudeSteeringDrafts;
+            // B2 proceeds to preparation and holds on prepGate.
             session.isMCPInstructionDispatchInProgress = false
-            XCTAssertTrue(session.releaseClaudeCooperativeSettlementHold(id: b2ID, attemptID: attemptID))
-            h.host.claudeCoordinator.recheckSteeringSettlement(session: session)
+            let started = await h.service.submitQueuedClaudeSteeringIfSupported(session: session)
+            XCTAssertTrue(started)
+            await until("B1 withdrawn via production flush while B2 holds in preparation") {
+                prepGate.isWaiting && session.claudeCooperativeSettlementHolds?.holdIDs == [b2ID]
+            }
+            XCTAssertTrue(session.runState.isActive, "Second cooperative hold must keep run active after B1's production withdrawal")
+
+            // Invalidate B2's admission and release preparation gate so production withdrawal releases the final hold.
+            b2Current = false
+            prepGate.open()
 
             let expectedState: AgentSessionRunState = predecessorStatus == .failed ? .failed : .completed
-            await until("final hold withdrawal settles retained outcome") {
+            await until("final production hold withdrawal settles retained outcome") {
                 session.runState == expectedState && session.agentTask == nil
             }
             XCTAssertEqual(session.lastTerminalCommitRevision?.terminalState, expectedState)
-            writeGate.open()
+            XCTAssertFalse(session.hasActiveClaudeCooperativeSettlementHolds())
+            let sentCount = await controller.sentCount
+            XCTAssertEqual(sentCount, 1, "Neither withdrawn cooperative instruction may write")
             await h.host.claudeCoordinator.shutdownClaudeSession(session)
         }
     }
@@ -4460,30 +4499,48 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
     }
 
     func testStaleCooperativeControllerIsDefinitiveZeroWriteRefusalWithoutInterruptFallback() async throws {
-        let (h, session, controller, hostA) = try await startCooperativeSpyRun(cooperative: true)
-        await controller.setTurnInFlight(true)
+        for replaceControllerInstance in [false, true] {
+            let (h, session, controller, hostA) = try await startCooperativeSpyRun(cooperative: true)
+            await controller.setTurnInFlight(true)
 
-        // Queue cooperative B while capability is advertised, then revoke capability before write.
-        session.isMCPInstructionDispatchInProgress = true
-        XCTAssertTrue(queueProductionClaudeSteer("stale coop B", in: session, harness: h))
-        await controller.setSupportsCooperativeSteering(false)
-        session.isMCPInstructionDispatchInProgress = false
-        let accepted = await h.service.submitQueuedClaudeSteeringIfSupported(session: session)
-        XCTAssertTrue(accepted)
+            // Queue cooperative B while capability is advertised, then either revoke capability
+            // on the same controller or replace the controller instance before write.
+            session.isMCPInstructionDispatchInProgress = true
+            XCTAssertTrue(queueProductionClaudeSteer("stale coop B", in: session, harness: h))
+            var replacementController: MonitorFakeNativeController?
+            if replaceControllerInstance {
+                let replacement = MonitorFakeNativeController()
+                await replacement.setSupportsCooperativeSteering(true)
+                session.claudeController = replacement
+                replacementController = replacement
+            } else {
+                await controller.setSupportsCooperativeSteering(false)
+            }
+            session.isMCPInstructionDispatchInProgress = false
+            let accepted = await h.service.submitQueuedClaudeSteeringIfSupported(session: session)
+            XCTAssertTrue(accepted)
 
-        await until("stale cooperative refusal releases hold and restores draft") {
-            !session.hasActiveClaudeCooperativeSettlementHolds()
-                && session.pendingClaudeSteeringInstructions.isEmpty
-                && session.claudeSteeringFlushTask == nil
+            await until("stale cooperative refusal releases hold and restores draft") {
+                !session.hasActiveClaudeCooperativeSettlementHolds()
+                    && session.pendingClaudeSteeringInstructions.isEmpty
+                    && session.claudeSteeringFlushTask == nil
+            }
+            let sentCount = await controller.sentCount
+            XCTAssertEqual(sentCount, 1, "Stale cooperative selection must perform zero writes on original controller")
+            let calls = await controller.inputBoundaryCalls
+            XCTAssertFalse(calls.contains { $0.hasPrefix("interrupt:") }, "Zero-write refusal must never fall back to interrupt")
+            if let replacementController {
+                let replacementSentCount = await replacementController.sentCount
+                XCTAssertEqual(replacementSentCount, 0, "Stale cooperative selection must perform zero writes on replacement controller")
+                let replacementCalls = await replacementController.inputBoundaryCalls
+                XCTAssertFalse(replacementCalls.contains { $0.hasPrefix("interrupt:") }, "Replacement controller must not be interrupted")
+                session.claudeController = controller
+            }
+
+            await controller.emit(.turnsCompleted(turnIDs: [hostA], status: .completed))
+            await until("A still settles cleanly") { session.runState == .completed && session.agentTask == nil }
+            await h.host.claudeCoordinator.shutdownClaudeSession(session)
         }
-        let sentCount = await controller.sentCount
-        XCTAssertEqual(sentCount, 1, "Stale cooperative selection must perform zero writes")
-        let calls = await controller.inputBoundaryCalls
-        XCTAssertFalse(calls.contains { $0.hasPrefix("interrupt:") }, "Zero-write refusal must never fall back to interrupt")
-
-        await controller.emit(.turnsCompleted(turnIDs: [hostA], status: .completed))
-        await until("A still settles cleanly") { session.runState == .completed && session.agentTask == nil }
-        await h.host.claudeCoordinator.shutdownClaudeSession(session)
     }
 
     func testUncertainCooperativeWriteFailsClosedWithoutInterruptFallback() async throws {
@@ -4495,11 +4552,17 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         await until("uncertain write fails closed and retires session") {
             session.runState == .failed && session.agentTask == nil
         }
+        await h.host.claudeCoordinator.awaitPendingClaudeResumeTransferIfNeeded(for: session)
 
         XCTAssertEqual(session.lastTerminalCommitRevision?.terminalState, .failed)
+        let sentCount = await controller.sentCount
+        XCTAssertEqual(sentCount, 2, "Uncertain cooperative write must never auto-resend or fall back to a standard send")
+        let deliveries = await controller.sentDeliveries
+        XCTAssertEqual(deliveries, [.standard, .cooperativeNext])
         let calls = await controller.inputBoundaryCalls
-        XCTAssertFalse(calls.contains("interrupt:interrupt"), "Uncertain cooperative write must never fall back to interrupt-and-resend")
+        let preCooperativeCalls = calls.prefix(while: { $0 != "send:cooperative" })
+        XCTAssertFalse(preCooperativeCalls.contains { $0.hasPrefix("interrupt:") }, "Cooperative send must not interrupt before attempting write")
         let shutdowns = await controller.shutdownCount
-        XCTAssertGreaterThanOrEqual(shutdowns, 1, "Uncertain write must shut down the session")
+        XCTAssertGreaterThanOrEqual(shutdowns, 1, "Uncertain write must retire and shut down the controller")
     }
 }

@@ -1851,6 +1851,67 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
         }
         XCTAssertEqual(writes.count, 2, "No interrupt control request may be written")
     }
+
+    func testStandardInputHookBlockedFrameDoesNotTriggerCooperativeProtocolShutdown() async throws {
+        let controller = await controller()
+        addTeardownBlock { await controller.shutdown() }
+        let application = try await controller.applyModelAndEffortWithProof(model: nil, effortLevel: nil)
+        guard case let .applied(proof) = application else { return XCTFail("Expected configuration proof") }
+        try await feed(cooperativeInitFrame, to: controller)
+
+        // Standard (non-cooperative) input A is outstanding; no cooperative input exists.
+        let a = try await controller.sendUserMessage("Standard A", configuration: proof, delivery: .standard)
+        try await feed(hookBlockedFrame(reason: "Standard hook warning", content: "Standard prompt blocked by hook"), to: controller)
+
+        // Controller must remain healthy (not shut down) and settle A normally, then accept Turn C.
+        let stillActive = await controller.hasActiveSession
+        XCTAssertTrue(stillActive, "Hook warning with only standard inputs outstanding must not trigger protocol shutdown")
+        try await feed(result([a], text: "Standard A result"), to: controller)
+        let c = try await controller.sendUserMessage("Standard C", configuration: proof, delivery: .standard)
+        try await feed(result([c], text: "Standard C result"), to: controller)
+
+        let events = await finish(controller)
+        let answers = completions(events)
+        XCTAssertEqual(answers.map(\.0), [[a], [c]])
+        if case .completed = answers.first?.1 {} else { XCTFail("A must settle normally") }
+        if case .completed = answers.last?.1 {} else { XCTFail("C must succeed on the retained controller") }
+        XCTAssertTrue(events.contains {
+            if case let .stream(item) = $0 { return item.type == "system" && item.text == "Standard prompt blocked by hook" }
+            return false
+        })
+    }
+
+    func testConcatenatedRecoveryDecodeGapInvalidatesHookRejectionWitness() async throws {
+        let controller = await controller()
+        addTeardownBlock { await controller.shutdown() }
+        let application = try await controller.applyModelAndEffortWithProof(model: nil, effortLevel: nil)
+        guard case let .applied(proof) = application else { return XCTFail("Expected configuration proof") }
+        try await feed(cooperativeInitFrame, to: controller)
+
+        let a = try await controller.sendUserMessage("A", configuration: proof, delivery: .standard)
+        let b = try await controller.sendUserMessage("B", configuration: proof, delivery: .cooperativeNext)
+
+        // Single concatenated line: started(B) + completed(B) + undecodable control_request segment + hookBlockedFrame.
+        // The skipped malformed segment inside concatenated recovery must invalidate the witness.
+        let startedData = try JSONSerialization.data(withJSONObject: [
+            "type": "command_lifecycle", "command_uuid": b.uuidString, "state": "started"
+        ])
+        let completedData = try JSONSerialization.data(withJSONObject: [
+            "type": "command_lifecycle", "command_uuid": b.uuidString, "state": "completed"
+        ])
+        let badControlSegment = Data(#"{"type":"control_request","request_id":123}"#.utf8)
+        let hookBlockedData = try JSONSerialization.data(withJSONObject: hookBlockedFrame(reason: "Across decode gap"))
+        var concatenated = Data()
+        concatenated.append(startedData)
+        concatenated.append(completedData)
+        concatenated.append(badControlSegment)
+        concatenated.append(hookBlockedData)
+
+        await controller.test_receiveConfigurationResponseLine(concatenated)
+        let events = await failureEvents(controller)
+        let failedIDs = Set(completions(events).flatMap(\.0))
+        XCTAssertEqual(failedIDs, [a, b], "A skipped segment in concatenated recovery must invalidate the witness and retire protocol")
+    }
 }
 
 private final class OwnerWrittenLines: @unchecked Sendable {
