@@ -148,7 +148,10 @@ final class AgentSessionTurnTimingRuntime {
         endedAt: Date,
         maxSequenceIndexExclusive explicitMaxSequenceIndexExclusive: Int? = nil
     ) -> AgentTurnUserAnchorRollbackState.CompletedFooter? {
-        guard !session.pendingTurnRuntimeAnchors.isEmpty else { return nil }
+        // A reclaimed request can precede an already-pending anchor. It cannot complete that later turn.
+        guard let first = session.pendingTurnRuntimeAnchors.first,
+              explicitMaxSequenceIndexExclusive.map({ first.userSequenceIndex < $0 }) ?? true
+        else { return nil }
         let anchor = session.pendingTurnRuntimeAnchors.removeFirst()
         let nextAnchorUpperBound = session.pendingTurnRuntimeAnchors.first?.userSequenceIndex
         let upperBound = explicitMaxSequenceIndexExclusive ?? nextAnchorUpperBound

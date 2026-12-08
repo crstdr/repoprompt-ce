@@ -229,6 +229,20 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         return (fixture, promoted, ordinary)
     }
 
+    func testReclaimedRequestDoesNotConsumeLaterPendingTimingAnchor() async throws {
+        let (fixture, promoted, _) = try await makeMixedPromotedACPFollowUps()
+        let session = fixture.session
+        let later = try XCTUnwrap(session.items.first { $0.kind == .user })
+        let reclaimedSequence = try XCTUnwrap(promoted.deferredProviderInput?.originalUserSequenceIndex)
+        XCTAssertLessThan(reclaimedSequence, later.sequenceIndex)
+        XCTAssertEqual(session.pendingTurnRuntimeAnchors.map(\.userItemID), [later.id])
+        let request = AgentChatItem(kind: .user, text: "Promoted A", sequenceIndex: session.sequenceIndexForDeferredUserItem(original: reclaimedSequence))
+        XCTAssertEqual(request.sequenceIndex, reclaimedSequence)
+        let rollback = fixture.viewModel.runtimeSessionStore.turnTiming.recordAgentTurnUserAnchor(for: session, userItem: request)
+        XCTAssertTrue(rollback.completedFooters.isEmpty)
+        XCTAssertEqual(session.pendingTurnRuntimeAnchors.map(\.userItemID), [request.id, later.id])
+    }
+
     func testMixedPromotedAndOrdinaryACPStaleBatchDoesNotReplayPromotedInput() async throws {
         let (fixture, promoted, ordinary) = try await makeMixedPromotedACPFollowUps()
         let vm = fixture.viewModel
