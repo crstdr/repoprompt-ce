@@ -603,6 +603,7 @@ struct AgentSessionLinkPassiveStatusNotices {
         let settledThrough: UInt64?
         let toStatus: Status
         let changeSequence: UInt64
+        let isRoutineWakeEligible: Bool
 
         init(entry: PendingEntry) {
             targetEndpoint = entry.targetEndpoint
@@ -610,6 +611,7 @@ struct AgentSessionLinkPassiveStatusNotices {
             reference = entry.reference
             toStatus = entry.toStatus
             changeSequence = entry.changeSequence
+            isRoutineWakeEligible = entry.isRoutineWakeEligible
         }
     }
 

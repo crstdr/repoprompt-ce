@@ -851,15 +851,18 @@ extension AgentSessionLinkExecutionRuntime {
     /// Evaluates whether the remaining passive payload of a settled accepted wake still has an
     /// independent live admission basis after its overseer message was stripped on replay.
     ///
-    /// Uses the same per-lane selection, snooze, overflow, and exact-link rules as fresh admission
-    /// so stripped replay neither leaks a snoozed/unselected hitchhiker when master Auto-wake is
-    /// on nor rejects an individually selected lane when master Auto-wake is off.
+    /// Recovery of an already-accepted dispatch is gated by global pause, queue epoch, live lane
+    /// membership/selection, active snooze, and immutable claim evidence (status eligibility and
+    /// unattributed overflow) — never by the original dispatch's own interval stamp or by current
+    /// unacknowledged overflow queue debt that acceptance already receipted.
     private func agentSessionLinkSettledStrippedReplaySupportsAdmission(
         _ claim: AgentSessionLinkOutboundPromptClaim,
         for session: TabSession
     ) -> Bool {
-        guard let passive = claim.passive,
+        guard !GlobalSettingsStore.shared.automaticWakesPaused(),
+              let passive = claim.passive,
               let snapshot = agentSessionLinkCurrentPassiveSnapshot(for: passive.observerEndpoint),
+              passive.receipt.queueEpoch == snapshot.queueEpoch,
               let context = agentSessionLinkPromptContext(for: session),
               context.epoch.endpoint == passive.observerEndpoint,
               context.epoch.allowsSupplement
@@ -867,24 +870,31 @@ extension AgentSessionLinkExecutionRuntime {
             return false
         }
         let lanesByReference = agentSessionLinkAutoWakeLanesByReference(snapshot)
-        let currentAdmission = agentSessionLinkAutoWakeAdmission(
-            snapshot,
-            session: session,
-            endpoint: passive.observerEndpoint,
-            basis: .routineStatusOrOverflow
-        )
         let hasAttentionBasis = passive.receipt.deliveredAttentionOccurrences.contains { occurrence in
-            guard let lane = lanesByReference[occurrence.reference] else { return false }
+            guard occurrence.queueEpoch == snapshot.queueEpoch,
+                  let lane = lanesByReference[occurrence.reference]
+            else {
+                return false
+            }
             return context.inventory.items.contains {
                 $0.targetSessionID == lane.targetSessionID
-                    && ($0.reference == nil || $0.reference == occurrence.reference)
+                    && $0.reference == occurrence.reference
             }
         }
         if hasAttentionBasis {
             return true
         }
+        let selectedLanes = agentSessionLinkLiveSelectedAutoWakeLanes(snapshot, session: session)
+        let snoozedReferences = session.oversight.activeSnoozedReferences(
+            observerEndpoint: passive.observerEndpoint
+        )
         for delivered in passive.receipt.deliveredStatuses {
-            guard currentAdmission.routineLaneAdmits(delivered.reference) else { continue }
+            guard delivered.isRoutineWakeEligible,
+                  selectedLanes[delivered.reference] != nil,
+                  !snoozedReferences.contains(delivered.reference)
+            else {
+                continue
+            }
             if context.inventory.items.contains(where: {
                 $0.targetSessionID == delivered.targetEndpoint.sessionID
                     && ($0.reference == nil || $0.reference == delivered.reference)
@@ -894,7 +904,11 @@ extension AgentSessionLinkExecutionRuntime {
         }
         return snapshot.linkSetRevision == context.inventory.linkSetRevision
             && passive.includesUnattributedOverflow
-            && currentAdmission.overflowAloneMayWake
+            && agentSessionLinkAllLiveLanesAdmitUnattributedOverflow(
+                snapshot,
+                selectedLanes: selectedLanes,
+                snoozedReferences: snoozedReferences
+            )
     }
 
     /// Revalidates the purposeful-attention exception against the immutable rendered claim and the
@@ -2143,12 +2157,12 @@ extension AgentSessionLinkExecutionRuntime {
     /// One predicate for both scheduling and the acceptance fence: an attempt that could be reserved
     /// under a rule the fence does not share would be scheduled and then silently refused, or worse,
     /// accepted on a broader rule than the one that admitted it.
-    private func agentSessionLinkOverflowAloneMayWake(
+    private func agentSessionLinkAllLiveLanesAdmitUnattributedOverflow(
         _ snapshot: AgentSessionLinkPassiveStatusNotices.Snapshot,
         selectedLanes: [DomainAgentSessionLinkReference: AgentSessionLinkPassiveStatusNotices.AutoWakeLane],
         snoozedReferences: Set<DomainAgentSessionLinkReference>
     ) -> Bool {
-        guard snapshot.unacknowledgedOverflowCount > 0, !snapshot.autoWakeLanes.isEmpty else {
+        guard !snapshot.autoWakeLanes.isEmpty else {
             return false
         }
         // An active snooze on *any* live lane blocks pure overflow for exactly the reason an
@@ -2157,6 +2171,21 @@ extension AgentSessionLinkExecutionRuntime {
         return snapshot.autoWakeLanes.allSatisfy {
             selectedLanes[$0.reference] != nil && !snoozedReferences.contains($0.reference)
         }
+    }
+
+    private func agentSessionLinkOverflowAloneMayWake(
+        _ snapshot: AgentSessionLinkPassiveStatusNotices.Snapshot,
+        selectedLanes: [DomainAgentSessionLinkReference: AgentSessionLinkPassiveStatusNotices.AutoWakeLane],
+        snoozedReferences: Set<DomainAgentSessionLinkReference>
+    ) -> Bool {
+        guard snapshot.unacknowledgedOverflowCount > 0 else {
+            return false
+        }
+        return agentSessionLinkAllLiveLanesAdmitUnattributedOverflow(
+            snapshot,
+            selectedLanes: selectedLanes,
+            snoozedReferences: snoozedReferences
+        )
     }
 
     // MARK: Admission
