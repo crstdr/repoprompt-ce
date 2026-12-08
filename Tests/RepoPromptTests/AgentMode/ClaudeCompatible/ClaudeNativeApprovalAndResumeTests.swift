@@ -4392,34 +4392,43 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         let (h, session, controller, hostA) = try await startCooperativeSpyRun(cooperative: true)
         await controller.setTurnInFlight(true)
 
-        let invocationID = UUID()
-        h.host.claudeCoordinator.handleClaudeTrackerToolCall(
-            invocationID: invocationID,
-            toolName: "read_file",
-            args: nil,
-            session: session
-        )
+        let providerInvocationID = UUID()
+        let trackerInvocationID = UUID()
         h.host.claudeCoordinator.handleClaudeProviderRepoPromptToolCall(
-            invocationID: invocationID,
-            toolName: "mcp__RepoPrompt__read_file",
-            argsJSON: "{}",
+            invocationID: providerInvocationID,
+            toolName: "mcp__\(MCPIntegrationHelper.repoPromptMCPServerName)__read_file",
+            argsJSON: #"{"path":"a"}"#,
             session: session
         )
+        h.host.claudeCoordinator.handleClaudeTrackerToolCall(
+            invocationID: trackerInvocationID,
+            toolName: "read_file",
+            args: ["path": .string("a")],
+            session: session
+        )
+        let toolItemsBeforeSteer = session.items.filter { $0.kind == .toolCall || $0.kind == .toolResult }
+        XCTAssertEqual(toolItemsBeforeSteer.count, 1)
+        XCTAssertEqual(toolItemsBeforeSteer.first?.toolInvocationID, providerInvocationID)
 
         XCTAssertTrue(queueProductionClaudeSteer("coop during active tool", in: session, harness: h))
         await until("cooperative steer is sent") {
             session.claudeAcceptedHostTurnIDs.count == 2
         }
 
-        // Because cooperative steering skips handler.resetTurnState, the active tool result still correlates.
-        let suppressed = h.host.claudeCoordinator.shouldSuppressClaudeProviderToolResult(
-            toolName: "mcp__RepoPrompt__read_file",
-            argsJSON: "{}",
-            outputJSON: "{}",
-            invocationID: invocationID,
+        // Because cooperative steering skips handler.resetTurnState, the tracker-to-provider
+        // invocation mapping survives and updates the existing tool item in place.
+        h.host.claudeCoordinator.handleClaudeTrackerToolResult(
+            invocationID: trackerInvocationID,
+            toolName: "read_file",
+            args: nil,
+            resultJSON: "{\"ok\":true}",
+            isError: false,
             session: session
         )
-        XCTAssertTrue(suppressed, "Active tool tracking must remain correlated across cooperative steering")
+        let toolItemsAfterResult = session.items.filter { $0.kind == .toolCall || $0.kind == .toolResult }
+        XCTAssertEqual(toolItemsAfterResult.count, 1, "Active tool tracking must update the existing correlated tool card without duplicating")
+        XCTAssertEqual(toolItemsAfterResult.first?.kind, .toolResult)
+        XCTAssertEqual(toolItemsAfterResult.first?.toolInvocationID, providerInvocationID)
 
         let expectedIDs = Array(session.claudeExpectedTurnIDs)
         XCTAssertTrue(expectedIDs.contains(hostA))
@@ -4551,6 +4560,9 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         XCTAssertTrue(queueProductionClaudeSteer("uncertain coop B", in: session, harness: h))
         await until("uncertain write fails closed and retires session") {
             session.runState == .failed && session.agentTask == nil
+        }
+        try await AsyncTestWait.waitUntil("retired controller cleanup finishes", timeout: 2) {
+            await controller.shutdownCount >= 1
         }
         await h.host.claudeCoordinator.awaitPendingClaudeResumeTransferIfNeeded(for: session)
 

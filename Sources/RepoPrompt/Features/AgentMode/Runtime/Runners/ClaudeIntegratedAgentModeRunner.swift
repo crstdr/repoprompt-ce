@@ -701,17 +701,12 @@ final class ClaudeIntegratedAgentModeRunner {
             case .settlementRecheck:
                 let hasRetainedOutcome = answeredUnprotected
                     || abandonedProtectedIDs.contains(where: { completedProtectedStatuses[$0] != nil })
-                let otherUnprotected = session.claudeExpectedTurnIDs.subtracting(session.claudeSupersedingProtectedTurnIDs)
                 if hasRetainedOutcome,
                    !session.hasActiveClaudeCooperativeSettlementHolds(for: runAttemptID),
                    session.claudeLiveSuccessorTurnIDs.isDisjoint(with: session.claudeExpectedTurnIDs),
-                   otherUnprotected.isEmpty,
-                   answeredUnprotected
-                   || (
-                       session.claudeExpectedTurnIDs.isEmpty
-                           && session.pendingClaudeSteeringInstructions.isEmpty
-                           && session.claudeSteeringFlushTask == nil
-                   )
+                   session.claudeExpectedTurnIDs.isEmpty,
+                   session.pendingClaudeSteeringInstructions.isEmpty,
+                   session.claudeSteeringFlushTask == nil
                 {
                     session.pendingSupersedingTurnCompletions = 0
                     session.claudeSupersedingProtectedTurnIDs.removeAll()
