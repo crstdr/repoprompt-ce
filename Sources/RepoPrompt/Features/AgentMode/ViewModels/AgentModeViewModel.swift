@@ -17194,7 +17194,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             providerText: queued.providerText,
             localDraftText: queued.managed == nil ? queued.draftText : nil,
             stopFence: stopFence,
-            skipsSlashExpansion: queued.skipsSlashExpansion
+            skipsSlashExpansion: queued.skipsSlashExpansion,
+            materializedUserItemIDs: queued.optimisticUserItemID.map { [$0] } ?? []
         )
         if session.runState.isActive {
             session.pendingInstructions.insert(instruction, at: 0)

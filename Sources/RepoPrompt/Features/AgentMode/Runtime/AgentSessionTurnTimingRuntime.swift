@@ -52,7 +52,8 @@ final class AgentSessionTurnTimingRuntime {
         let anchor = TabSession.AgentTurnRuntimeAnchor(
             userItemID: userItem.id,
             userSequenceIndex: userItem.sequenceIndex,
-            startedAt: userItem.timestamp
+            startedAt: userItem.timestamp,
+            responseSequenceFloor: userItem.sequenceIndex < session.nextSequenceIndex ? session.nextSequenceIndex - 1 : nil
         )
         if session.runState == .waitingForUser,
            !session.pendingTurnRuntimeAnchors.isEmpty
@@ -146,17 +147,24 @@ final class AgentSessionTurnTimingRuntime {
     /// An immediate delivery of an already-materialized request advances the physical turn boundary.
     /// Only the exact converted batch can claim this transition; other queued work remains pending.
     func advanceMaterializedInstructionDelivery(for session: TabSession, userItemIDs: [UUID], deliveredAt: Date) {
-        guard !userItemIDs.isEmpty,
-              let index = session.pendingTurnRuntimeAnchors.lastIndex(where: { userItemIDs.contains($0.userItemID) })
+        let deliveredIDs = Set(userItemIDs)
+        guard !deliveredIDs.isEmpty,
+              session.pendingTurnRuntimeAnchors.contains(where: { deliveredIDs.contains($0.userItemID) })
         else { return }
         let boundary = session.nextSequenceIndex
-        for offset in 0 ..< index {
-            _ = completeNextAgentTurnRuntimeFooterIfNeeded(
-                for: session, endedAt: deliveredAt,
-                maxSequenceIndexExclusive: offset == index - 1 ? boundary : nil
-            )
-        }
-        session.pendingTurnRuntimeAnchors[0].responseSequenceFloor = boundary - 1
+        let excludedIDs = queuedMaterializedUserItemIDs(for: session).union(deliveredIDs)
+        while completeNextDeliveredAnchor(
+            for: session, endedAt: deliveredAt, maxSequenceIndexExclusive: boundary, excluding: excludedIDs
+        ) != nil {}
+        // A fallback can deliver a newer source row before an older queued row. Move only
+        // the now-delivered anchors to the delivery tail and leave queued siblings untouched.
+        let delivered = session.pendingTurnRuntimeAnchors.filter { deliveredIDs.contains($0.userItemID) }
+        session.pendingTurnRuntimeAnchors.removeAll { deliveredIDs.contains($0.userItemID) }
+        session.pendingTurnRuntimeAnchors.append(contentsOf: delivered.map { anchor in
+            var anchor = anchor
+            anchor.responseSequenceFloor = boundary - 1
+            return anchor
+        })
     }
 
     func completeNextAgentTurnRuntimeFooterIfNeeded(
@@ -164,14 +172,33 @@ final class AgentSessionTurnTimingRuntime {
         endedAt: Date,
         maxSequenceIndexExclusive explicitMaxSequenceIndexExclusive: Int? = nil
     ) -> AgentTurnUserAnchorRollbackState.CompletedFooter? {
-        // A reclaimed request can precede an already-pending anchor. It cannot complete that later turn.
-        guard let first = session.pendingTurnRuntimeAnchors.first,
-              explicitMaxSequenceIndexExclusive.map({ first.userSequenceIndex < $0 }) ?? true
+        completeNextDeliveredAnchor(
+            for: session, endedAt: endedAt, maxSequenceIndexExclusive: explicitMaxSequenceIndexExclusive,
+            excluding: queuedMaterializedUserItemIDs(for: session)
+        )
+    }
+
+    private func queuedMaterializedUserItemIDs(for session: TabSession) -> Set<UUID> {
+        Set(session.pendingInstructions.flatMap(\.materializedUserItemIDs))
+    }
+
+    private func completeNextDeliveredAnchor(
+        for session: TabSession,
+        endedAt: Date,
+        maxSequenceIndexExclusive explicitMaxSequenceIndexExclusive: Int?,
+        excluding excludedIDs: Set<UUID>
+    ) -> AgentTurnUserAnchorRollbackState.CompletedFooter? {
+        // A later queued row is not a delivered turn boundary, even when its source
+        // sequence precedes the current response.
+        guard let index = session.pendingTurnRuntimeAnchors.firstIndex(where: { !excludedIDs.contains($0.userItemID) }),
+              explicitMaxSequenceIndexExclusive.map({ session.pendingTurnRuntimeAnchors[index].userSequenceIndex < $0 }) ?? true
         else { return nil }
-        let anchor = session.pendingTurnRuntimeAnchors.removeFirst()
+        let anchor = session.pendingTurnRuntimeAnchors.remove(at: index)
         let responseFloor = anchor.responseSequenceFloor ?? anchor.userSequenceIndex
-        let nextAnchorUpperBound = session.pendingTurnRuntimeAnchors.first?.userSequenceIndex
-        let upperBound = explicitMaxSequenceIndexExclusive ?? nextAnchorUpperBound.flatMap { $0 > responseFloor ? $0 : nil }
+        let nextAnchorUpperBound = session.pendingTurnRuntimeAnchors.dropFirst(index).first { !excludedIDs.contains($0.userItemID) }.map {
+            $0.responseSequenceFloor.map { $0 + 1 } ?? $0.userSequenceIndex
+        }
+        let upperBound = [explicitMaxSequenceIndexExclusive, nextAnchorUpperBound].compactMap(\.self).min()
         guard let target = session.items.last(where: { item in
             guard item.sequenceIndex > responseFloor else { return false }
             if let upperBound, item.sequenceIndex >= upperBound {
