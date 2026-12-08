@@ -17120,11 +17120,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 }
                 return .submitted
             }
+            // This route never attempted steering. Restore the active turn's optimistic timing settlement.
+            rollbackAgentTurnUserAnchor(turnRuntimeAnchorRollback, session: session)
             session.pendingInstructions.append(.init(
                 id: promotedQueueID ?? UUID(),
                 providerText: wrappedText,
                 localDraftText: managedTurn == nil ? (preparedTaggedInput == nil && repromptedText == nil ? wrappedText : restorationDraftText) : nil,
-                skipsSlashExpansion: providerSkipsSlashExpansion
+                skipsSlashExpansion: providerSkipsSlashExpansion,
+                materializedUserItemIDs: [userItem.id]
             ))
             // Accepted retained follow-up ownership: later Stop/provider failure restores drafts,
             // not this local user row. This is not the optimistic append boundary.
@@ -17197,6 +17200,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             skipsSlashExpansion: queued.skipsSlashExpansion,
             materializedUserItemIDs: queued.optimisticUserItemID.map { [$0] } ?? []
         )
+        AgentSessionTurnTimingRuntime.withdrawUndeliveredMaterializedAnchors(for: session, userItemIDs: instruction.materializedUserItemIDs)
         if session.runState.isActive {
             session.pendingInstructions.insert(instruction, at: 0)
             queued.managed?.sink.resolve(.delivered(.queuedFollowUp))

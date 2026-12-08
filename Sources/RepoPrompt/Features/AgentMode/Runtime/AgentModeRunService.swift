@@ -1232,6 +1232,7 @@ final class AgentModeRunService {
             skipsSlashExpansion: current.contains(where: \.skipsSlashExpansion),
             materializedUserItemIDs: current.compactMap(\.optimisticUserItemID)
         )
+        AgentSessionTurnTimingRuntime.withdrawUndeliveredMaterializedAnchors(for: session, userItemIDs: followUp.materializedUserItemIDs)
         current.forEach { $0.managed?.sink.resolve(.delivered(.queuedFollowUp)) }
         if session.runState == .completed, session.acpController != nil {
             session.mcpFollowUpRunPending = true

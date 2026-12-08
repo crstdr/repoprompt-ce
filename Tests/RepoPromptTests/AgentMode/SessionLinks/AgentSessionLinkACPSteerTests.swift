@@ -199,8 +199,8 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         XCTAssertTrue(fixture.provider.promptedMessages.isEmpty)
     }
 
-    private func makeMixedPromotedACPFollowUps() async throws -> (Fixture, AgentRunPendingInstruction, AgentRunPendingInstruction) {
-        let fixture = try await makeFixture()
+    private func makeMixedPromotedACPFollowUps(closeStdinOnNew: Bool = false) async throws -> (Fixture, AgentRunPendingInstruction, AgentRunPendingInstruction) {
+        let fixture = try await makeFixture(closeStdinOnNew: closeStdinOnNew)
         let vm = fixture.viewModel
         let session = fixture.session
         let runID = try XCTUnwrap(session.runID)
@@ -236,12 +236,12 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         let later = try XCTUnwrap(session.items.first { $0.kind == .user })
         let reclaimedSequence = try XCTUnwrap(promoted.deferredProviderInput?.originalUserSequenceIndex)
         XCTAssertLessThan(reclaimedSequence, later.sequenceIndex)
-        XCTAssertEqual(session.pendingTurnRuntimeAnchors.map(\.userItemID), [later.id])
+        XCTAssertTrue(session.pendingTurnRuntimeAnchors.isEmpty)
         let firstDelivery = try await vm.waitForNextUserInstruction(tabID: session.tabID)
         XCTAssertTrue(firstDelivery.text?.contains("Promoted A") == true)
         let request = try XCTUnwrap(session.items.first { $0.kind == .user })
         XCTAssertEqual(request.sequenceIndex, reclaimedSequence)
-        XCTAssertEqual(session.pendingTurnRuntimeAnchors.map(\.userItemID), [request.id, later.id])
+        XCTAssertEqual(session.pendingTurnRuntimeAnchors.map(\.userItemID), [request.id])
         let promotedReply = AgentChatItem(kind: .assistant, text: "Promoted reply", sequenceIndex: session.nextSequenceIndex)
         session.appendItem(promotedReply)
         let secondDelivery = try await vm.waitForNextUserInstruction(tabID: session.tabID)
@@ -277,7 +277,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         XCTAssertEqual(session.pendingInstructions.last?.id, ordinary.id)
         let cDelivery = try await vm.waitForNextUserInstruction(tabID: session.tabID)
         XCTAssertTrue(cDelivery.text?.contains("Ordinary C") == true)
-        XCTAssertEqual(Set(session.pendingTurnRuntimeAnchors.map(\.userItemID)), [b.id, c.id])
+        XCTAssertEqual(session.pendingTurnRuntimeAnchors.map(\.userItemID), [c.id])
         XCTAssertEqual(session.agentMessageRuntimeFootersByItemID[aReply.id], aFooter)
         let cReply = AgentChatItem(kind: .assistant, text: "C reply", sequenceIndex: session.nextSequenceIndex)
         session.appendItem(cReply)
@@ -309,19 +309,170 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         XCTAssertNil(session.agentMessageRuntimeFootersByItemID[priorReply.id])
     }
 
+    func testDequeuedMaterializedInstructionOwnsNoTimingAnchorDuringPreparation() async throws {
+        let (fixture, _, _) = try await makeMixedPromotedACPFollowUps()
+        let vm = fixture.viewModel
+        let session = fixture.session
+        _ = try await vm.waitForNextUserInstruction(tabID: session.tabID)
+        let a = try XCTUnwrap(session.items.first { $0.kind == .user })
+        let entered = AgentSessionLinkStopSignal<Void>()
+        let release = AgentSessionLinkStopSignal<Void>()
+        addTeardownBlock { release.finish(()) }
+        vm.test_afterProviderInputAugmentation = {
+            entered.finish(())
+            await release.value()
+        }
+        defer { vm.test_afterProviderInputAugmentation = nil
+            release.finish(())
+        }
+        let delivery = Task { try await vm.waitForNextUserInstruction(tabID: session.tabID) }
+        await entered.value()
+        XCTAssertTrue(session.pendingInstructions.isEmpty)
+        XCTAssertEqual(session.pendingTurnRuntimeAnchors.map(\.userItemID), [a.id])
+        let reply = AgentChatItem(kind: .assistant, text: "A response during preparation", sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(reply)
+        _ = vm.runtimeSessionStore.turnTiming.completeNextAgentTurnRuntimeFooterIfNeeded(for: session, endedAt: Date())
+        XCTAssertEqual(session.agentMessageRuntimeFootersByItemID[reply.id]?.anchorDate, a.timestamp)
+        XCTAssertTrue(session.pendingTurnRuntimeAnchors.isEmpty)
+        release.finish(())
+        _ = try await delivery.value
+        session.runState = .completed
+        XCTAssertTrue(session.pendingTurnRuntimeAnchors.isEmpty)
+        XCTAssertEqual(session.agentMessageRuntimeFootersByItemID[reply.id]?.anchorDate, a.timestamp)
+    }
+
+    func testRefusedMaterializedStartLeavesNoAbandonedTimingAnchor() async throws {
+        let (fixture, _, _) = try await makeMixedPromotedACPFollowUps()
+        let vm = fixture.viewModel
+        let session = fixture.session
+        _ = try await vm.waitForNextUserInstruction(tabID: session.tabID)
+        vm.test_beforeScheduledACPFollowUpStart = { session.stopState.invalidateScheduledStarts() }
+        defer { vm.test_beforeScheduledACPFollowUpStart = nil }
+        session.isMCPInstructionDispatchInProgress = false
+        await vm.runService.test_publishNaturalCompletion(session, supportsFollowUp: true)
+        await vm.runtimeSessionStore.continuation.drainPendingStarts(for: session)
+        XCTAssertTrue(vm.draftRuntime.text(for: session.tabID).contains("Ordinary B"))
+        XCTAssertTrue(session.pendingTurnRuntimeAnchors.isEmpty)
+        let next = AgentChatItem(kind: .user, text: "Later request", sequenceIndex: session.nextSequenceIndex)
+        _ = vm.runtimeSessionStore.turnTiming.recordAgentTurnUserAnchor(for: session, userItem: next)
+        session.appendItem(next)
+        session.runState = .running
+        let reply = AgentChatItem(kind: .assistant, text: "Later reply", sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(reply)
+        session.runState = .completed
+        XCTAssertTrue(session.pendingTurnRuntimeAnchors.isEmpty)
+        XCTAssertEqual(session.agentMessageRuntimeFootersByItemID[reply.id]?.anchorDate, next.timestamp)
+    }
+
+    func testReclaimedRequestAfterNewerDeliveryUsesPhysicalTimingOrder() async throws {
+        let (fixture, _, _) = try await makeMixedPromotedACPFollowUps()
+        let vm = fixture.viewModel
+        let session = fixture.session
+        XCTAssertEqual(vm.submitUserTurn(text: "Ordinary C", tabID: session.tabID), .submitted)
+        let c = try XCTUnwrap(session.items.last { $0.kind == .user })
+        try vm.test_resumeStaleACPFlush(
+            session: session, runID: XCTUnwrap(session.runID), runAttemptID: XCTUnwrap(session.activeRunAttemptID),
+            stopFence: AgentRunStartStopFence(session: session)
+        )
+        let cDelivery = try await vm.waitForNextUserInstruction(tabID: session.tabID)
+        XCTAssertTrue(cDelivery.text?.contains("Ordinary C") == true)
+        XCTAssertEqual(session.pendingTurnRuntimeAnchors.map(\.userItemID), [c.id])
+        let cReply = AgentChatItem(kind: .assistant, text: "C reply", sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(cReply)
+        let aDelivery = try await vm.waitForNextUserInstruction(tabID: session.tabID)
+        XCTAssertTrue(aDelivery.text?.contains("Promoted A") == true)
+        let a = try XCTUnwrap(session.items.first { $0.kind == .user })
+        XCTAssertLessThan(a.sequenceIndex, c.sequenceIndex)
+        XCTAssertEqual(session.pendingTurnRuntimeAnchors.map(\.userItemID), [a.id])
+        XCTAssertEqual(session.agentMessageRuntimeFootersByItemID[cReply.id]?.anchorDate, c.timestamp)
+        let aReply = AgentChatItem(kind: .assistant, text: "A reply", sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(aReply)
+        _ = try await vm.waitForNextUserInstruction(tabID: session.tabID)
+        session.runState = .completed
+        XCTAssertTrue(session.pendingTurnRuntimeAnchors.isEmpty)
+        XCTAssertEqual(session.agentMessageRuntimeFootersByItemID[cReply.id]?.anchorDate, c.timestamp)
+        XCTAssertEqual(session.agentMessageRuntimeFootersByItemID[aReply.id]?.anchorDate, a.timestamp)
+    }
+
+    func testUnwrittenTypedFollowUpCannotOverwritePriorFooterAtTerminal() async throws {
+        let (fixture, _, _) = try await makeMixedPromotedACPFollowUps(closeStdinOnNew: true)
+        let vm = fixture.viewModel
+        let session = fixture.session
+        _ = try await vm.waitForNextUserInstruction(tabID: session.tabID)
+        let a = try XCTUnwrap(session.items.first { $0.kind == .user })
+        let reply = AgentChatItem(kind: .assistant, text: "A reply", sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(reply)
+        session.isMCPInstructionDispatchInProgress = false
+        await vm.runService.test_publishNaturalCompletion(session, supportsFollowUp: true)
+        try await AsyncTestWait.waitUntil("unwritten ACP follow-up failed", timeout: 10) {
+            session.runState == .failed && session.scheduledACPFollowUp == nil
+        }
+        XCTAssertTrue(session.pendingTurnRuntimeAnchors.isEmpty)
+        XCTAssertEqual(session.agentMessageRuntimeFootersByItemID[reply.id]?.anchorDate, a.timestamp)
+    }
+
+    func testMaterializedBatchCreatesOnePhysicalTimingAnchor() async throws {
+        let fixture = try await makeFixture()
+        let vm = fixture.viewModel
+        let session = fixture.session
+        session.isMCPInstructionDispatchInProgress = true
+        XCTAssertEqual(vm.submitUserTurn(text: "First batch row", tabID: session.tabID), .submitted)
+        XCTAssertEqual(vm.submitUserTurn(text: "Last batch row", tabID: session.tabID), .submitted)
+        let last = try XCTUnwrap(session.items.last { $0.kind == .user })
+        try vm.test_resumeStaleACPFlush(
+            session: session, runID: XCTUnwrap(session.runID), runAttemptID: XCTUnwrap(session.activeRunAttemptID),
+            stopFence: AgentRunStartStopFence(session: session)
+        )
+        XCTAssertEqual(session.pendingInstructions.first?.materializedUserItemIDs.count, 2)
+        XCTAssertTrue(session.pendingTurnRuntimeAnchors.isEmpty)
+        _ = try await vm.waitForNextUserInstruction(tabID: session.tabID)
+        XCTAssertEqual(session.pendingTurnRuntimeAnchors.map(\.userItemID), [last.id])
+        let reply = AgentChatItem(kind: .assistant, text: "Batch reply", sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(reply)
+        session.runState = .completed
+        XCTAssertTrue(session.pendingTurnRuntimeAnchors.isEmpty)
+        XCTAssertEqual(session.agentMessageRuntimeFootersByItemID[reply.id]?.anchorDate, last.timestamp)
+    }
+
+    func testKnownQueueRouteKeepsActiveTurnTimingUntilCompletion() async throws {
+        let (fixture, _, _) = try await makeMixedPromotedACPFollowUps()
+        let vm = fixture.viewModel
+        let session = fixture.session
+        _ = try await vm.waitForNextUserInstruction(tabID: session.tabID)
+        let a = try XCTUnwrap(session.items.first { $0.kind == .user })
+        let earlierReply = AgentChatItem(kind: .assistant, text: "Partial A reply", sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(earlierReply)
+        let timer = session.activeAgentRunStartedAt
+        session.acpController = nil
+        XCTAssertEqual(vm.submitUserTurn(text: "Queued C", tabID: session.tabID), .submitted)
+        XCTAssertEqual(session.pendingInstructions.count, 2)
+        XCTAssertEqual(session.pendingTurnRuntimeAnchors.map(\.userItemID), [a.id])
+        XCTAssertNil(session.agentMessageRuntimeFootersByItemID[earlierReply.id])
+        XCTAssertEqual(session.activeAgentRunStartedAt, timer)
+        let finalReply = AgentChatItem(kind: .assistant, text: "Final A reply", sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(finalReply)
+        session.runState = .completed
+        XCTAssertEqual(session.agentMessageRuntimeFootersByItemID[finalReply.id]?.anchorDate, a.timestamp)
+        XCTAssertTrue(session.pendingTurnRuntimeAnchors.isEmpty)
+    }
+
     func testUnwrittenMaterializedFollowUpDoesNotAdvanceTiming() async throws {
         let (fixture, _, ordinary) = try await makeMixedPromotedACPFollowUps()
         let session = fixture.session
         let before = session.pendingTurnRuntimeAnchors
+        let previousTimer = session.activeAgentRunStartedAt
         let earlier = AgentChatItem(kind: .assistant, text: "Prior output", sequenceIndex: session.nextSequenceIndex)
         session.appendItem(earlier)
         let observation = try XCTUnwrap(fixture.viewModel.runtimeSessionStore.turnTiming.materializedFollowUpDispatchObservation(
             for: session, instruction: ordinary
         ))
+        let deliveryStarted = Date()
         observation.beginAttempt()
         XCTAssertEqual(session.pendingTurnRuntimeAnchors.first?.responseSequenceFloor, earlier.sequenceIndex)
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(session.activeAgentRunStartedAt), deliveryStarted)
         observation.confirmNotAttempted()
         XCTAssertEqual(session.pendingTurnRuntimeAnchors, before)
+        XCTAssertEqual(session.activeAgentRunStartedAt, previousTimer)
         XCTAssertNil(session.agentMessageRuntimeFootersByItemID[earlier.id])
     }
 

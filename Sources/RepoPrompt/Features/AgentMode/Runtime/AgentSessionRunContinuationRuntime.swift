@@ -272,6 +272,7 @@ final class AgentSessionRunContinuationRuntime {
         let outcome = AgentRunStartOutcomeRecorder()
         let admitted = !owner.isRetiring && fence.permitsStart(of: session) && launch != nil
         if admitted {
+            outcome.dispatchObservation = owner.turnTiming.materializedFollowUpDispatchObservation(for: session, instruction: instruction)
             await launch?.start(session, instruction.retainingStopFence(fence), outcome)
         }
         session.releaseContinuationOwnedQueuedTurn(id: instruction.id)
