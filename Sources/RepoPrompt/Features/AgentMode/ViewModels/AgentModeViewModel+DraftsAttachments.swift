@@ -430,6 +430,7 @@ extension AgentModeViewModel {
         guard session.pendingFileAttachments.count != beforeCount else {
             return
         }
+        _ = session.dischargePersistedComposerQueueRecoveryIfComposerEmpty(draftText: draftRuntime.text(for: tabID))
         session.isDirty = true
         updateBindingsFromSession(session)
         persistenceRuntime.scheduleSave(for: tabID)
@@ -482,6 +483,7 @@ extension AgentModeViewModel {
         guard session.pendingTaggedFileAttachments.count != beforeCount else {
             return
         }
+        _ = session.dischargePersistedComposerQueueRecoveryIfComposerEmpty(draftText: draftRuntime.text(for: tabID))
         session.isDirty = true
         updateBindingsFromSession(session)
         persistenceRuntime.scheduleSave(for: tabID)
@@ -498,6 +500,7 @@ extension AgentModeViewModel {
             return !tokens.contains(normalizedPath) && !tokens.contains(normalizedDisplayName)
         }
         guard session.pendingTaggedFileAttachments.count != beforeCount else { return }
+        _ = session.dischargePersistedComposerQueueRecoveryIfComposerEmpty(draftText: text)
         session.isDirty = true
         updateBindingsFromSession(session)
         persistenceRuntime.scheduleSave(for: tabID)

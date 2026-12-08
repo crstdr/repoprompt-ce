@@ -295,10 +295,58 @@ enum AgentSessionHydrationRuntime {
         {
             linkExecution.providerSwitchConfirmationHydrated(session, acceptedID: acceptedID)
         }
+        restoreAdoptedComposerQueueRecoveryIfNeeded(for: session, scope: scope)
         if attempt.ownsBinding, session.selectedAgent.usesClaudeTooling {
             _ = claude.currentClaudeEffortLevel(for: session)
         }
         return true
+    }
+
+    /// Restores restart-recovered queued composer messages into editable draft state after hydration.
+    /// Keeps `session.persistedQueuedComposerRecovery` intact until the user sends or clears the draft
+    /// so a second restart never drops unconsumed messages.
+    static func restoreAdoptedComposerQueueRecoveryIfNeeded(
+        for session: AgentTabSession,
+        scope: AgentSessionRuntimeStore.Scope
+    ) {
+        guard !session.pendingHydratedComposerQueueRecovery.isEmpty else { return }
+        let entries = session.pendingHydratedComposerQueueRecovery
+        session.pendingHydratedComposerQueueRecovery.removeAll()
+        let restoredTags = scope.queuedComposer.mergeRestoredTaggedFiles(
+            entries.flatMap(\.taggedFileAttachments),
+            into: session,
+            prepend: true
+        )
+        let recovery = AgentSessionQueuedComposerRuntime.projectRecoveredDraft(
+            entries.map { entry in
+                .init(rawDraftText: entry.rawDraftText, workflow: entry.workflowID.flatMap { scope.queuedComposer.resolveWorkflow(id: $0) })
+            },
+            selectedWorkflow: session.selectedWorkflow,
+            workflowMutationGeneration: session.userWorkflowSelectionMutationGeneration
+        )
+        let restoredWorkflow = recovery.workflow
+        if let restoredWorkflow { session.selectedWorkflow = restoredWorkflow }
+        let combinedDraft = recovery.text
+        if !combinedDraft.isEmpty {
+            scope.drafts.restore(
+                tabID: session.tabID,
+                text: combinedDraft,
+                message: AgentTabSession.restartedQueueRecoveryMessage,
+                strategy: .prependAlways
+            )
+        } else if !restoredTags.isEmpty || restoredWorkflow != nil {
+            scope.drafts.restore(
+                tabID: session.tabID,
+                text: scope.drafts.text(for: session.tabID),
+                message: AgentTabSession.restartedQueueRecoveryMessage,
+                strategy: .replaceAlways
+            )
+        }
+        if !restoredTags.isEmpty || restoredWorkflow != nil {
+            session.isDirty = true
+            scope.presentation.bindingChanged(session)
+            scope.presentation.requestUIRefresh(for: session, urgent: true)
+        }
     }
 
     static func restoreLinkState(from persisted: AgentSession, to session: AgentTabSession) {
@@ -428,6 +476,11 @@ enum AgentSessionHydrationRuntime {
         )
         session.selfCompactState = persisted.selfCompactState ?? .init()
         session.selfCompactPersistenceWarning = persisted.selfCompactPersistenceWarning
+        if let persistedQueue = persisted.pendingComposerQueueRecovery, !persistedQueue.isEmpty {
+            _ = session.adoptPersistedComposerQueueRecovery(persistedQueue)
+        } else {
+            session.recordPersistedComposerQueueRecoveryOnDisk([])
+        }
         session.contextWindowCapacity = persisted.contextWindowCapacity
         session.claudeWakeCompactionSpentConversation = persisted.claudeWakeCompactionSpentConversation
         session.claudeAutoCompactWindowTokens = nil

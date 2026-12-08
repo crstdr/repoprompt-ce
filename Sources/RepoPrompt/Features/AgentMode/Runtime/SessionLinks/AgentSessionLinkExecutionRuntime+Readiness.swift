@@ -105,7 +105,7 @@ extension AgentSessionLinkExecutionRuntime {
             isChangingExecutionLocation: session.isChangingExecutionLocation,
             hasCancellableComposerStart: session.composerStartCancellation?.canWithdraw(on: session) == true,
             composerStartHasLaunched: session.composerStartCancellation?.didLaunch == true,
-            pendingInstructionCount: session.pendingInstructions.count,
+            pendingInstructionCount: session.pendingFollowUpCount,
             pendingACPSteeringCount: session.pendingACPSteeringInstructions.count,
             pendingClaudeSteeringCount: session.pendingClaudeSteeringInstructions.count,
             pendingOversightAutoWake: session.oversight.pendingAutoWake != nil,

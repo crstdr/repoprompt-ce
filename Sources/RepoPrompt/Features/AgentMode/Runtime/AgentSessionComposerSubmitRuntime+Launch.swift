@@ -47,6 +47,8 @@ extension AgentSessionComposerSubmitRuntime {
         let autoEffortSelection: AutoEffortTurnSelection?
         let options: AgentDirectRunStartOptions
         let providerSwitchPreparation: AgentProviderSwitchSendPreparation?
+        var promotedQueueID: UUID?
+        var promotedDispatchObservation: AgentRunDispatchObservation?
     }
 
     /// Refusal recovery consumes only the original publication evidence, not fresh admission.
@@ -58,6 +60,9 @@ extension AgentSessionComposerSubmitRuntime {
         let owner = claim.scope
         let session = claim.sourceSession
         let receipt = turn.publication
+        if let observation = turn.promotedDispatchObservation {
+            return owner.queuedComposer.restoreUnattemptedPromotion(observation, session: session, message: message)
+        }
         guard owner.submissions === self, claim.attempt.id == receipt.attemptID,
               owner.membership(of: session)?.identity == receipt.membership.identity,
               turn.userItemID == receipt.item.id,
@@ -123,7 +128,7 @@ extension AgentSessionComposerSubmitRuntime {
         let ticket = agent == .codexExec ? session.codexDispatchSerialGate.issueTicket() : nil
         let fallback = ticket.map { ticket in
             AgentTabSession.CodexFallbackSubmissionContext(
-                queueID: UUID(), providerText: turn.message, attachments: turn.attachments,
+                queueID: turn.promotedQueueID ?? UUID(), providerText: turn.message, attachments: turn.attachments,
                 taggedFileAttachments: turn.taggedFiles, draftText: turn.draftText,
                 optimisticUserItemID: turn.userItemID, origin: .manual, dispatchTicket: ticket,
                 stopFence: stop, isLocalUserInput: true
@@ -132,10 +137,25 @@ extension AgentSessionComposerSubmitRuntime {
         claim.cancellation.retainProducer()
         return .queued(Task { [self, host] in
             defer { claim.cancellation.releaseProducer() }
-            let startupOutcome: AgentRunStartOutcomeRecorder? = if agent == .antigravity, turn.providerSwitchPreparation != nil {
-                AgentRunStartOutcomeRecorder()
+            let startupOutcome: AgentRunStartOutcomeRecorder? = if turn.promotedDispatchObservation != nil
+                || (agent == .antigravity && turn.providerSwitchPreparation != nil)
+            {
+                {
+                    let recorder = AgentRunStartOutcomeRecorder()
+                    recorder.dispatchObservation = turn.promotedDispatchObservation
+                    return recorder
+                }()
             } else { nil }
+            var queuedIntoCodexFallback = false
             defer {
+                if !queuedIntoCodexFallback, startupOutcome?.outcome.didStart != true,
+                   let observation = turn.promotedDispatchObservation
+                {
+                    observation.finish()
+                    owner.queuedComposer.restoreUnattemptedPromotion(
+                        observation, session: session, message: "Queued message was not dispatched to the provider."
+                    )
+                }
                 if startupOutcome?.outcome.didStart != true {
                     session.settleLocalComposerOrigin(turn.options.localComposerCandidate, disposition: .retained)
                 }
@@ -174,10 +194,25 @@ extension AgentSessionComposerSubmitRuntime {
             } else {
                 .preDispatchRejected(message: "The originating session changed before provider dispatch.")
             }
-            // Pending-start Stop owns recovery before the provider acquires the input.
+            if case .queuedFallback? = result {
+                queuedIntoCodexFallback = true
+                return result
+            }
+            if let observation = turn.promotedDispatchObservation {
+                if startupOutcome?.outcome.didStart != true { observation.finish() }
+                if await observation.outcome() == .notAttempted {
+                    let message = "Queued message was not dispatched to the provider."
+                    if owner.queuedComposer.restoreUnattemptedPromotion(observation, session: session, message: message) {
+                        rejectedPresentation?(message)
+                    }
+                }
+                return result
+            }
+            // Pending-start Stop owns ordinary draft recovery before the provider acquires the input.
             guard !claim.cancellation.isWithdrawn else { return result }
             // Ordinary non-Codex startup keeps its retained-row settlement. A file-bearing
-            // input explicitly refused before dispatch still owes the composer its input.
+            // input or promoted queued turn explicitly refused before dispatch still owes the
+            // composer its input.
             let filesRefused: Bool = if case .preDispatchRejected? = result { !turn.attachments.isEmpty } else { false }
             if agent == .codexExec || filesRefused {
                 let message: String? = switch result {
@@ -187,6 +222,7 @@ extension AgentSessionComposerSubmitRuntime {
                 }
                 if let message, owner.membership(of: session)?.identity == membership.identity {
                     if rollbackCanonicalPublication(turn, claim: claim, message: message) {
+                        session.settleLocalComposerOrigin(turn.options.localComposerCandidate, disposition: .rolledBack)
                         rejectedPresentation?(message)
                     } else if filesRefused, owner.membership(of: session)?.identity == membership.identity {
                         // Streaming may invalidate row rollback without taking ownership of unsent files.

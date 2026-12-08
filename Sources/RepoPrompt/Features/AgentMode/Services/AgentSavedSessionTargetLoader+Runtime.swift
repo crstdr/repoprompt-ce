@@ -188,6 +188,7 @@ extension AgentSavedSessionTargetLoader {
             return .failure(.init(reason: .lookup(.changed), effects: .hydratedClaimRetained))
         }
         scope.attachments.repairRetainedAttachmentPathsAfterHydration(session, sessionID: sessionID)
+        AgentSessionHydrationRuntime.restoreAdoptedComposerQueueRecoveryIfNeeded(for: session, scope: scope)
         if let codex {
             AgentSessionHydrationRuntime.restoreComputerUse(
                 from: payload.persistedSession, preflight: preflight, attempt: hydration, workspace: workspace, codex: codex

@@ -57,7 +57,11 @@ extension AgentSessionLinkExecutionRuntime {
             crossSessionAttribution: turn.attribution, externalInputMetadata: turn.externalInputMetadata,
             dispatchedProviderText: wrapped
         )
-        let rollback = owner.turnTiming.recordAgentTurnUserAnchor(for: session, userItem: row)
+        let rollback = if route == .acpQueued {
+            AgentTurnUserAnchorRollbackState(userItemID: row.id, previousActiveAgentRunStartedAt: session.activeAgentRunStartedAt)
+        } else {
+            owner.turnTiming.recordAgentTurnUserAnchor(for: session, userItem: row)
+        }
         session.appendItem(row)
         turn.sink.noteAppended(itemID: row.id)
         let router = environment.settings.modelRouterConfiguration().enabled
@@ -155,6 +159,9 @@ extension AgentSessionLinkExecutionRuntime {
 
     static func interruptedACPProviderText(for session: TabSession, before row: AgentChatItem) -> String? {
         guard let prior = session.items.last(where: { $0.kind == .user && $0.sequenceIndex < row.sequenceIndex }) else { return nil }
+        // A pending promoted row never reached the provider; its own steering producer retains it.
+        guard !session.pendingPreDispatchMaterializedUserItemIDs.values.contains(prior.id) else { return nil }
+        // Legacy attributed rows lack a provable envelope and must be omitted rather than impersonated.
         if let dispatched = prior.dispatchedProviderText { return dispatched }
         guard !prior.hasNonLocalProvenance else { return nil }
         let text = AgentSessionProviderInputRuntime.renderProviderMessage(text: prior.text, attachments: prior.attachments, agent: session.selectedAgent)

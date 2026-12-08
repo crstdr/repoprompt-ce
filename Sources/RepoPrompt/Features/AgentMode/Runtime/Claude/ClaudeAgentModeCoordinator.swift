@@ -1487,6 +1487,7 @@ final class ClaudeAgentModeCoordinator {
         reinstallRunRoutingPolicy: (@MainActor () async -> Bool)? = nil,
         inputAttemptChanged: (@MainActor (Bool) -> Void)? = nil,
         providerLaunchInput: AgentProviderLaunchInput? = nil,
+        dispatchObservation: AgentRunDispatchObservation? = nil,
         routingLease: MCPBootstrapLease? = nil,
         inputResourcesAreCurrent callerResourcesAreCurrent: @escaping @MainActor () -> Bool = { true },
         validateInputResources: (@MainActor () async -> Bool)? = nil,
@@ -2164,6 +2165,18 @@ final class ClaudeAgentModeCoordinator {
                     hostCapabilities.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, promptDispatchID)
                     return .superseded
                 }
+                let resolvedDispatchObservation = dispatchObservation ?? providerLaunchInput?.dispatchObservation
+                if let resolvedDispatchObservation {
+                    let retired = await resolvedDispatchObservation.preparePhysicalWrite()
+                    guard retired, !Task.isCancelled, inputResourcesAreCurrent(),
+                          intentIsCurrent(intent, for: session),
+                          sessionOwnsClaudeController(controller, for: session)
+                    else {
+                        resolvedDispatchObservation.confirmNotAttempted()
+                        hostCapabilities.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, promptDispatchID)
+                        return .superseded
+                    }
+                }
                 guard hostCapabilities.acquireAgentSessionLinkPhysicalDispatch(
                     session,
                     promptDispatchID
@@ -2208,14 +2221,14 @@ final class ClaudeAgentModeCoordinator {
                 let turnID: UUID
                 do {
                     defer { withdrawnVouchRevision = invalidateWakeUsageAfterSend(controller, previousVouch: previousVouch) }
-                    providerLaunchInput?.dispatchObservation?.beginAttempt()
+                    resolvedDispatchObservation?.beginAttempt()
                     turnID = try await controller.sendUserMessage(
                         providerBoundText,
                         configuration: configurationProof,
                         delivery: isCooperativeSteering ? .cooperativeNext : .standard
                     )
                 }
-                providerLaunchInput?.dispatchObservation?.confirmDispatch()
+                resolvedDispatchObservation?.confirmDispatch()
                 session.oracleBackgroundAwareness.accept(oracle)
                 recordOrdinaryDispatchAttempt()
                 if let parked {
@@ -2262,7 +2275,7 @@ final class ClaudeAgentModeCoordinator {
                 NativeAgentRuntimeControllerError.cooperativeSteeringUnsupported
             {
                 inputAttemptChanged?(false)
-                providerLaunchInput?.dispatchObservation?.confirmNotAttempted()
+                (dispatchObservation ?? providerLaunchInput?.dispatchObservation)?.confirmNotAttempted()
                 // The controller guarantees zero writes for these typed refusals. Undo only this
                 // note's attempt marker, never a replacement's state or a transport failure.
                 if let attemptedParkedNoteID {

@@ -2219,4 +2219,180 @@ final class AgentToolResultPayloadRetentionTests: XCTestCase {
             ))
         }
     }
+
+    @MainActor
+    func testACPPreWriteRetirementRunsBeforePhysicalDispatchAcquisitionAndPreservesQuietHandoffAndWarmControllerRefusal() async throws {
+        for retireSucceeds in [false, true] {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let script = try AgentSessionLinkACPServerScript.write(to: directory)
+            let promptLog = directory.appendingPathComponent("prompts.jsonl")
+            let provider = AgentSessionLinkCapturingACPProvider(
+                providerID: .antigravity,
+                commandPath: script.path,
+                environment: ["ACP_PROMPT_LOG": promptLog.path]
+            )
+            let request = ACPRunRequest(
+                agentKind: .antigravity,
+                modelString: nil,
+                workspacePath: directory.path,
+                resumeSessionID: nil,
+                attachments: [],
+                taskLabelKind: nil
+            )
+            let controller = try ACPAgentSessionController(
+                provider: provider,
+                runRequest: request,
+                allowsProviderProcessLaunchForTesting: true
+            )
+            addTeardownBlock { await controller.shutdown() }
+            let harness = AgentSessionLinkRunnerHarness(
+                headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() }
+            )
+            let session = try harness.makeBoundSession(agent: .antigravity)
+            // Seed a reusable warm ACP controller so refusal exercises `.cancelledBeforeSend` preservation.
+            session.acpController = controller
+            session.providerSessionID = "warm-acp-session"
+
+            var orderedEvents: [String] = []
+            var physicalAcquiredCount = 0
+            var physicalNotAttemptedCount = 0
+            var physicalFailureCount = 0
+
+            let baseHooks = try XCTUnwrap(harness.hooks)
+            let baseInput = baseHooks.providerInput
+            let wrappedInput = AgentModeRunService.ProviderInputAssemblyHooks(
+                buildHeadlessAgentMessage: baseInput.buildHeadlessAgentMessage,
+                augmentUserMessageForProviderSend: baseInput.augmentUserMessageForProviderSend,
+                recordTaggedFileFailures: baseInput.recordTaggedFileFailures,
+                stageResumeRecoveryHandoffIfNeeded: baseInput.stageResumeRecoveryHandoffIfNeeded,
+                prependPendingHandoffIfNeeded: baseInput.prependPendingHandoffIfNeeded,
+                recordPendingHandoffSendOutcome: baseInput.recordPendingHandoffSendOutcome,
+                claimAgentSessionLinkPrompt: baseInput.claimAgentSessionLinkPrompt,
+                acquireAgentSessionLinkPhysicalDispatch: { targetSession, dispatchID in
+                    orderedEvents.append("acquirePhysicalDispatch")
+                    physicalAcquiredCount += 1
+                    return baseInput.acquireAgentSessionLinkPhysicalDispatch(targetSession, dispatchID)
+                },
+                recordAgentSessionLinkPhysicalDispatchNotAttempted: { targetSession, dispatchID in
+                    orderedEvents.append("recordNotAttempted")
+                    physicalNotAttemptedCount += 1
+                    baseInput.recordAgentSessionLinkPhysicalDispatchNotAttempted(targetSession, dispatchID)
+                },
+                recordAgentSessionLinkPhysicalDispatchFailure: { targetSession, dispatchID in
+                    orderedEvents.append("recordFailure")
+                    physicalFailureCount += 1
+                    baseInput.recordAgentSessionLinkPhysicalDispatchFailure(targetSession, dispatchID)
+                },
+                acceptAgentSessionLinkPrompt: baseInput.acceptAgentSessionLinkPrompt,
+                recoverUnwrittenProviderSwitch: baseInput.recoverUnwrittenProviderSwitch,
+                proveAgentSessionLinkProviderInput: baseInput.proveAgentSessionLinkProviderInput,
+                handoffAgentSessionLinkProviderInput: { targetSession, dispatchID, claim, proof in
+                    orderedEvents.append("handoffProviderInput")
+                    return baseInput.handoffAgentSessionLinkProviderInput(targetSession, dispatchID, claim, proof)
+                }
+            )
+            let wrappedHooks = AgentModeRunService.Hooks(
+                usage: baseHooks.usage,
+                attachments: baseHooks.attachments,
+                presentation: baseHooks.presentation,
+                bindingObservation: baseHooks.bindingObservation,
+                queuedWorkRecovery: baseHooks.queuedWorkRecovery,
+                persistence: baseHooks.persistence,
+                transcript: baseHooks.transcript,
+                providerInput: wrappedInput,
+                interactions: baseHooks.interactions,
+                terminalSettlement: baseHooks.terminalSettlement,
+                continuation: baseHooks.continuation,
+                prepareForCancellation: baseHooks.prepareForCancellation,
+                oracleCancellationDrain: baseHooks.oracleCancellationDrain
+            )
+            let barrier = AgentRunTerminalCommitBarrier()
+            let runner = ACPIntegratedAgentModeRunner(
+                hooks: wrappedHooks,
+                terminalCommitBarrier: barrier,
+                toolTrackingHooks: .noOp
+            )
+            var consumers = 0
+            runner.testPromptConsumerCreated = {
+                orderedEvents.append("promptConsumerCreated")
+                consumers += 1
+            }
+
+            let observation = AgentRunDispatchObservation(
+                beforePhysicalWrite: {
+                    orderedEvents.append("preparePhysicalWrite")
+                    return retireSucceeds
+                },
+                onBeginAttempt: {
+                    orderedEvents.append("beginAttempt")
+                },
+                onConfirmNotAttempted: {
+                    orderedEvents.append("confirmNotAttempted")
+                }
+            )
+            let startOutcome = AgentRunStartOutcomeRecorder()
+            startOutcome.dispatchObservation = observation
+
+            let origin = try harness.startCommand(for: session)
+            var capturedTask: Task<Void, Never>?
+            var capturedOwnership: AgentRunOwnership?
+            harness.beforeProviderInputProof = {
+                capturedTask = session.agentTask
+                capturedOwnership = session.activeRunOwnership
+            }
+
+            let prepared = await runner.prepareRun(
+                tabID: session.tabID,
+                session: session,
+                origin: origin,
+                workspace: harness.workspace,
+                initialUserMessage: "ACP queued turn",
+                initialMessageForRun: "ACP queued turn",
+                attachments: [],
+                runRequest: request,
+                startOutcome: startOutcome,
+                makeLease: { harness.makeLease(runID: $0, tabID: session.tabID) }
+            )
+            let resources = AgentRunProviderComposition(
+                headless: { _, _ in AgentSessionLinkCapturingHeadlessProvider() },
+                acp: { _, _ in provider },
+                controller: { _, _ in controller }
+            )
+            await resources.fulfill(prepared)
+            try await AsyncTestWait.waitUntil("ACP proof boundary", timeout: 5) { capturedTask != nil }
+            await capturedTask?.value
+            let finishedOwner = try XCTUnwrap(capturedOwnership)
+            await barrier.awaitTerminalTeardown(for: finishedOwner, lifecycle: session.runLifecycle)
+
+            let physicalOutcome = await observation.outcome()
+            if retireSucceeds {
+                XCTAssertEqual(physicalOutcome, .dispatched)
+                XCTAssertEqual(physicalAcquiredCount, 1)
+                XCTAssertEqual(physicalFailureCount, 0)
+                XCTAssertEqual(consumers, 1)
+                let prepareIdx = try XCTUnwrap(orderedEvents.firstIndex(of: "preparePhysicalWrite"))
+                let acquireIdx = try XCTUnwrap(orderedEvents.firstIndex(of: "acquirePhysicalDispatch"))
+                let handoffIdx = try XCTUnwrap(orderedEvents.firstIndex(of: "handoffProviderInput"))
+                let beginIdx = try XCTUnwrap(orderedEvents.firstIndex(of: "beginAttempt"))
+                XCTAssertLessThan(prepareIdx, acquireIdx, "preparePhysicalWrite must run BEFORE acquireAgentSessionLinkPhysicalDispatch")
+                XCTAssertLessThan(acquireIdx, handoffIdx, "acquirePhysicalDispatch must run BEFORE provider input handoff")
+                XCTAssertLessThan(handoffIdx, beginIdx, "provider input handoff must run BEFORE controller.prompt beginAttempt")
+                let prompts = try String(contentsOf: promptLog, encoding: .utf8).split(separator: "\n")
+                XCTAssertEqual(prompts.count, 1)
+            } else {
+                XCTAssertEqual(physicalOutcome, .notAttempted)
+                XCTAssertEqual(physicalAcquiredCount, 0, "Failed pre-write retirement must abort BEFORE acquireAgentSessionLinkPhysicalDispatch")
+                XCTAssertEqual(physicalFailureCount, 0, "Failed pre-write retirement must NEVER record physical dispatch failure")
+                XCTAssertEqual(physicalNotAttemptedCount, 1, "Failed pre-write retirement must record NotAttempted")
+                XCTAssertEqual(consumers, 0)
+                let preservedWarmController = session.acpController === controller
+                XCTAssertTrue(preservedWarmController, "Warm reusable ACP controller must be preserved on pre-send refusal")
+                XCTAssertFalse(FileManager.default.fileExists(atPath: promptLog.path))
+            }
+            await controller.shutdown()
+            session.saveDebounceTask?.cancel()
+        }
+    }
 }

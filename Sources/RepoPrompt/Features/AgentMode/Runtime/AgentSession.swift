@@ -337,6 +337,8 @@ struct AgentSession: Codable, Identifiable {
 
     /// Optional recovery data. A decoded attempt is never authority to resume provider work.
     var selfCompactState: AgentSelfCompactState?
+    /// Additive restart-safe recovery for unexecuted queued composer turns. Never auto-executed.
+    var pendingComposerQueueRecovery: [AgentPersistedQueuedComposerTurn]?
     /// Runtime-only: the decoded record was invalid and its original file needs preservation.
     var selfCompactPersistenceWarning = false
     /// Runtime-only: decode-time reconciliation should be persisted after the source is safe to rewrite.
@@ -396,6 +398,7 @@ struct AgentSession: Codable, Identifiable {
         pendingHandoffDefersProviderLockUntilSend: Bool = false,
         pendingHandoffExecutionLocationFailure: String? = nil,
         selfCompactState: AgentSelfCompactState? = nil,
+        pendingComposerQueueRecovery: [AgentPersistedQueuedComposerTurn]? = nil,
         isMCPOriginated: Bool = false,
         worktreeBindings: [AgentSessionWorktreeBinding] = [],
         worktreeMergeOperations: [AgentSessionWorktreeMergeOperation] = []
@@ -454,6 +457,7 @@ struct AgentSession: Codable, Identifiable {
         self.pendingHandoffDefersProviderLockUntilSend = pendingHandoffDefersProviderLockUntilSend
         self.pendingHandoffExecutionLocationFailure = pendingHandoffExecutionLocationFailure
         self.selfCompactState = selfCompactState
+        self.pendingComposerQueueRecovery = pendingComposerQueueRecovery
         self.isMCPOriginated = isMCPOriginated
         self.worktreeBindings = worktreeBindings
         self.worktreeMergeOperations = worktreeMergeOperations
@@ -515,6 +519,7 @@ struct AgentSession: Codable, Identifiable {
         case pendingHandoffDefersProviderLockUntilSend
         case pendingHandoffExecutionLocationFailure
         case selfCompactState
+        case pendingComposerQueueRecovery
         case isMCPOriginated
         case worktreeBindings
         case worktreeMergeOperations
@@ -621,6 +626,16 @@ struct AgentSession: Codable, Identifiable {
             }
         } else {
             selfCompactState = nil
+        }
+        if container.contains(.pendingComposerQueueRecovery),
+           try !(container.decodeNil(forKey: .pendingComposerQueueRecovery))
+        {
+            pendingComposerQueueRecovery = try? container.decode(
+                [AgentPersistedQueuedComposerTurn].self,
+                forKey: .pendingComposerQueueRecovery
+            )
+        } else {
+            pendingComposerQueueRecovery = nil
         }
         isMCPOriginated = try container.decodeIfPresent(Bool.self, forKey: .isMCPOriginated) ?? false
         worktreeBindings = try container.decodeIfPresent([AgentSessionWorktreeBinding].self, forKey: .worktreeBindings) ?? []

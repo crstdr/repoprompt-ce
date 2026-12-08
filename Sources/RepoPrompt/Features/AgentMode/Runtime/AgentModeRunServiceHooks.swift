@@ -82,6 +82,13 @@ extension AgentModeRunService {
             _ userItemID: UUID,
             _ message: String
         ) -> Void = { _, _, _ in }
+
+        var restoreQueuedInstructionsFIFO: (@MainActor (
+            _ session: AgentTabSession,
+            _ instructions: [AgentRunPendingInstruction],
+            _ expectedBinding: AgentSessionQueuedComposerRuntime.BindingFence,
+            _ message: String
+        ) -> Void)?
     }
 
     /// Host persistence scheduling for session/tab state.
@@ -269,6 +276,7 @@ extension AgentModeRunService {
             AgentTabSession, DomainAgentRunCancellationIntent, AgentModeRunService.CancellationOrigin
         ) -> (@MainActor () async -> Void)? = { _, _, _ in nil }
         var oracleCancellationDrain: (AgentTabSession) -> Task<Void, Never>? = { _ in nil }
+        var materializedDispatchObservation: @MainActor (AgentTabSession, [UUID]) -> AgentRunDispatchObservation? = { _, _ in nil }
     }
 }
 
@@ -331,6 +339,7 @@ extension AgentModeRunService.Hooks {
     ) -> AgentRunTerminalSessionBinding {
         let tabID = session.tabID
         let successorFence = AgentRunStartStopFence(session: session)
+        let restorationBinding = AgentSessionQueuedComposerRuntime.BindingFence(session: session)
         #if DEBUG
             let observationFlush = session.test_flushQuietToolObservations
             let observationCheck = session.test_quietToolObservationsAreComplete
@@ -437,7 +446,134 @@ extension AgentModeRunService.Hooks {
             },
             removeFirstQueuedFollowUp: {
                 guard !session.pendingInstructions.isEmpty else { return nil }
-                return session.pendingInstructions.removeFirst()
+                let removed = session.pendingInstructions.removeFirst()
+                if session.reservedPendingInstruction?.instructionID == removed.id {
+                    session.reservedPendingInstruction = nil
+                }
+                return removed
+            },
+            reserveFirstQueuedFollowUp: {
+                guard queuedWorkRecovery.isCurrentSessionBinding(session, successorFence),
+                      let head = session.pendingInstructions.first,
+                      !session.isQueuedComposerWriteAttempted(id: head.id),
+                      head.stopFence?.permitsStart(of: session) ?? true
+                else { return nil }
+                let transferID = UUID()
+                session.reservedPendingInstruction = .init(transferID: transferID, instructionID: head.id)
+                bindingObservation.updateBindings(session)
+                return .init(transferID: transferID, instructionID: head.id)
+            },
+            takeReservedQueuedFollowUp: { reservation in
+                let matchedActiveReservation = session.reservedPendingInstruction == .init(
+                    transferID: reservation.transferID,
+                    instructionID: reservation.instructionID
+                )
+                if matchedActiveReservation {
+                    session.reservedPendingInstruction = nil
+                    guard let index = session.pendingInstructions.firstIndex(where: { $0.id == reservation.instructionID }) else {
+                        bindingObservation.updateBindings(session)
+                        return nil
+                    }
+                    let removed = session.pendingInstructions.remove(at: index)
+                    if case let .deferredLocalComposer(turn) = removed.payload {
+                        session.registerContinuationOwnedQueuedTurn(id: removed.id, turn: turn)
+                    }
+                    session.isDirty = true
+                    bindingObservation.updateBindings(session)
+                    return removed
+                }
+                // Preserve existing MCP managed follow-up retry delivery: if retry exhaustion
+                // released the reservation on a materialized instruction, a later duplicate-commit
+                // acceptance can still deliver that untouched materialized instruction once —
+                // never stealing an instruction currently reserved by a competing active transfer.
+                guard session.reservedPendingInstruction?.instructionID != reservation.instructionID,
+                      let index = session.pendingInstructions.firstIndex(where: {
+                          $0.id == reservation.instructionID && !$0.isDeferredLocalComposer
+                      })
+                else {
+                    return nil
+                }
+                let removed = session.pendingInstructions.remove(at: index)
+                session.isDirty = true
+                bindingObservation.updateBindings(session)
+                return removed
+            },
+            releaseReservedQueuedFollowUp: { reservation, reason in
+                guard session.reservedPendingInstruction == .init(
+                    transferID: reservation.transferID,
+                    instructionID: reservation.instructionID
+                ) else { return }
+                session.reservedPendingInstruction = nil
+                guard queuedWorkRecovery.isCurrentSessionBinding(session, successorFence) else { return }
+                let withdrawn: [AgentRunPendingInstruction]
+                let message: String
+                switch reason {
+                case .stalePublication:
+                    if let index = session.pendingInstructions.firstIndex(where: { $0.id == reservation.instructionID }) {
+                        let removed = session.pendingInstructions.remove(at: index)
+                        withdrawn = removed.isDeferredLocalComposer && !session.isQueuedComposerWriteAttempted(id: removed.id)
+                            ? [removed] : []
+                    } else {
+                        withdrawn = []
+                    }
+                    message = "Restored unsent queued message to draft."
+                case .permanentRejection, .retryBudgetExhausted:
+                    // Abandon and restore only deferred local-composer items; preserve materialized
+                    // MCP managed follow-ups untouched in `pendingInstructions`.
+                    withdrawn = session.pendingInstructions.filter {
+                        $0.isDeferredLocalComposer && !session.isQueuedComposerWriteAttempted(id: $0.id)
+                    }
+                    session.pendingInstructions.removeAll { $0.isDeferredLocalComposer }
+                    message = "Restored queued messages to draft after turn settlement could not complete."
+                }
+                if !withdrawn.isEmpty {
+                    if let restoreBatch = queuedWorkRecovery.restoreQueuedInstructionsFIFO {
+                        restoreBatch(session, withdrawn, restorationBinding, message)
+                    } else {
+                        let drafts = withdrawn.compactMap(\.localDraftText)
+                            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                            .filter { !$0.isEmpty }
+                        if !drafts.isEmpty {
+                            queuedWorkRecovery.restoreDraftText(
+                                session,
+                                drafts.joined(separator: "\n"),
+                                message,
+                                .prependAlways
+                            )
+                        }
+                    }
+                } else {
+                    session.isDirty = true
+                    bindingObservation.updateBindings(session)
+                    persistence.scheduleSave(session)
+                }
+            },
+            abandonQueuedFollowUpsOnFailure: {
+                guard queuedWorkRecovery.isCurrentSessionBinding(session, successorFence) else { return }
+                session.reservedPendingInstruction = nil
+                // Only deferred local-composer entries are abandoned to draft on terminal failure;
+                // materialized MCP managed follow-ups remain intact.
+                let withdrawn = session.pendingInstructions.filter {
+                    $0.isDeferredLocalComposer && !session.isQueuedComposerWriteAttempted(id: $0.id)
+                }
+                guard !withdrawn.isEmpty else { return }
+                session.pendingInstructions.removeAll { $0.isDeferredLocalComposer }
+                let message = "Restored queued messages to draft after the turn failed."
+                if let restoreBatch = queuedWorkRecovery.restoreQueuedInstructionsFIFO {
+                    restoreBatch(session, withdrawn, restorationBinding, message)
+                } else {
+                    let drafts = withdrawn.compactMap(\.localDraftText)
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }
+                    if !drafts.isEmpty {
+                        queuedWorkRecovery.restoreDraftText(
+                            session,
+                            drafts.joined(separator: "\n"),
+                            message,
+                            .prependAlways
+                        )
+                    }
+                }
             },
             appendError: { errorText in
                 session.appendItem(

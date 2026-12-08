@@ -2504,7 +2504,12 @@ private extension AgentModeViewModel {
             autoEditEnabled: autoEditEnabled,
             stagedSlashCommand: stagedSlashCommandProps(tabID: tabID),
             draftRestorationEvent: draftRestorationEvent.map(AgentDraftRestorationProps.init),
-            fileTagLookupContextIdentity: agentWorkspaceLookupContextIdentity(tabID: tabID, session: session)
+            fileTagLookupContextIdentity: agentWorkspaceLookupContextIdentity(tabID: tabID, session: session),
+            canQueueWhileRunning: session.map(canQueueComposerMessage(for:)) ?? false,
+            hasSelectedWorkflow: selectedWorkflow != nil,
+            queuedMessages: session.map {
+                $0.userQueuedComposerMessages(canPromoteUnreserved: canPromoteQueuedComposerMessage(for: $0))
+            } ?? []
         )
     }
 }

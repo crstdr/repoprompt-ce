@@ -172,6 +172,7 @@ final class ClaudeIntegratedAgentModeRunner {
                 preparedEvents.listener.terminalPublished(for: preparedEvents.subscription)
             }
             startOutcome?.recordStartFailure(message: nil)
+            (providerLaunchInput?.dispatchObservation ?? startOutcome?.dispatchObservation)?.confirmNotAttempted()
             return
         }
         let dedicatedNoteID = selfCompactDispatchID.flatMap { $0.stage == .note ? $0 : nil }
@@ -179,6 +180,7 @@ final class ClaudeIntegratedAgentModeRunner {
         var reservedEvents = preparedEvents
         defer {
             if !handedToRunTask {
+                (providerLaunchInput?.dispatchObservation ?? startOutcome?.dispatchObservation)?.confirmNotAttempted()
                 if receipt.disposition(for: session) != .claimLost {
                     session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
                 }
@@ -235,6 +237,9 @@ final class ClaudeIntegratedAgentModeRunner {
         }
         let qualifiesQuietProvider = session.selectedAgent == .claudeCode
         let ownership = session.beginRunAttempt(source: "claudeNative")
+        if localComposerCandidate != nil || initialUserItemID != nil {
+            session.noteAcceptedTaskInput()
+        }
         session.installRunAttemptTerminalResources(ownership: ownership) { [weak session] terminalState in
             {
                 switch terminalState {
@@ -287,7 +292,7 @@ final class ClaudeIntegratedAgentModeRunner {
             ? initialUserItemID
             : nil
         session.agentTask = Task { [weak self, weak session, weak startOutcome, hooks] in
-            let dispatchObservation = providerLaunchInput?.dispatchObservation
+            let dispatchObservation = providerLaunchInput?.dispatchObservation ?? startOutcome?.dispatchObservation
             defer { dispatchObservation?.finish() }
             guard let session else { return }
             defer {
@@ -404,6 +409,7 @@ final class ClaudeIntegratedAgentModeRunner {
                         // policy re-armed; the lease that installed it still owns it here.
                         reinstallRunRoutingPolicy: { await lease.reinstallPolicyForReplacementProcess() },
                         providerLaunchInput: providerLaunchInput,
+                        dispatchObservation: dispatchObservation,
                         routingLease: lease,
                         overflowEvidence: (receipt, { overflowInput = $0 })
                     )

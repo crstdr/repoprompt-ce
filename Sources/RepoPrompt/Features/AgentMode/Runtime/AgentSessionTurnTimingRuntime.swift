@@ -25,17 +25,19 @@ final class AgentSessionTurnTimingRuntime {
 
     func recordAgentTurnUserAnchor(
         for session: TabSession,
-        userItem: AgentChatItem
+        userItem: AgentChatItem,
+        deliveredAt: Date? = nil
     ) -> AgentTurnUserAnchorRollbackState {
         var rollback = AgentTurnUserAnchorRollbackState(
             userItemID: userItem.id,
             previousActiveAgentRunStartedAt: session.activeAgentRunStartedAt
         )
-        if session.runState == .running {
-            if let completedFooter = completeNextAgentTurnRuntimeFooterIfNeeded(
+        let boundary = max(userItem.sequenceIndex, session.nextSequenceIndex)
+        if session.runState == .running || session.runState == .waitingForUser || deliveredAt != nil {
+            while let completedFooter = completeNextAgentTurnRuntimeFooterIfNeeded(
                 for: session,
-                endedAt: userItem.timestamp,
-                maxSequenceIndexExclusive: userItem.sequenceIndex
+                endedAt: deliveredAt ?? userItem.timestamp,
+                maxSequenceIndexExclusive: boundary
             ) {
                 rollback.completedFooters.append(completedFooter)
             }
@@ -43,7 +45,7 @@ final class AgentSessionTurnTimingRuntime {
 
         if shouldRestartActiveAgentRunElapsedTimer(for: session) {
             let startedAtBeforeRestart = session.activeAgentRunStartedAt
-            restartActiveAgentRunElapsedTimer(for: session, startedAt: userItem.timestamp)
+            restartActiveAgentRunElapsedTimer(for: session, startedAt: deliveredAt ?? userItem.timestamp)
             if session.activeAgentRunStartedAt != startedAtBeforeRestart {
                 rollback.restartedElapsedTimerAt = session.activeAgentRunStartedAt
             }
@@ -52,19 +54,9 @@ final class AgentSessionTurnTimingRuntime {
         let anchor = TabSession.AgentTurnRuntimeAnchor(
             userItemID: userItem.id,
             userSequenceIndex: userItem.sequenceIndex,
-            startedAt: userItem.timestamp
+            startedAt: userItem.timestamp,
+            responseSequenceFloor: userItem.sequenceIndex < session.nextSequenceIndex ? session.nextSequenceIndex - 1 : nil
         )
-        if session.runState == .waitingForUser,
-           !session.pendingTurnRuntimeAnchors.isEmpty
-        {
-            if let completedFooter = completeNextAgentTurnRuntimeFooterIfNeeded(
-                for: session,
-                endedAt: userItem.timestamp,
-                maxSequenceIndexExclusive: userItem.sequenceIndex
-            ) {
-                rollback.completedFooters.append(completedFooter)
-            }
-        }
         session.pendingTurnRuntimeAnchors.append(anchor)
         return rollback
     }
@@ -137,17 +129,60 @@ final class AgentSessionTurnTimingRuntime {
         presentation.requestUIRefresh(for: session, urgent: true)
     }
 
+    /// A coalesced provider instruction is one physical turn, represented by its last request row.
+    @discardableResult
+    func advanceMaterializedInstructionDelivery(
+        for session: TabSession, userItemIDs: [UUID], deliveredAt: Date
+    ) -> AgentTurnUserAnchorRollbackState? {
+        guard let id = userItemIDs.last,
+              let item = session.items.first(where: { $0.id == id && $0.kind == .user })
+        else { return nil }
+        return recordAgentTurnUserAnchor(for: session, userItem: item, deliveredAt: deliveredAt)
+    }
+
+    /// Materialized steering and follow-ups share the physical provider dispatch boundary.
+    /// A proven zero-write rolls back its delivery timing receipt.
+    func materializedDispatchObservation(
+        for session: TabSession, userItemIDs: [UUID]
+    ) -> AgentRunDispatchObservation? {
+        guard !userItemIDs.isEmpty else { return nil }
+        let binding = session.persistentSessionBindingIdentity
+        var attemptOwner: AgentRunOwnership?
+        var rollback: AgentTurnUserAnchorRollbackState?
+        return AgentRunDispatchObservation(
+            onBeginAttempt: { [weak self, weak session] in
+                guard let self, let session, session.persistentSessionBindingIdentity == binding, rollback == nil else { return }
+                attemptOwner = session.activeRunOwnership
+                rollback = advanceMaterializedInstructionDelivery(
+                    for: session, userItemIDs: userItemIDs, deliveredAt: Date()
+                )
+            },
+            onConfirmNotAttempted: { [weak self, weak session] in
+                guard let self, let session, let rollback,
+                      session.persistentSessionBindingIdentity == binding,
+                      session.activeRunOwnership == attemptOwner
+                else { return }
+                rollbackAgentTurnUserAnchor(rollback, session: session)
+            }
+        )
+    }
+
     func completeNextAgentTurnRuntimeFooterIfNeeded(
         for session: TabSession,
         endedAt: Date,
         maxSequenceIndexExclusive explicitMaxSequenceIndexExclusive: Int? = nil
     ) -> AgentTurnUserAnchorRollbackState.CompletedFooter? {
-        guard !session.pendingTurnRuntimeAnchors.isEmpty else { return nil }
+        guard let first = session.pendingTurnRuntimeAnchors.first,
+              explicitMaxSequenceIndexExclusive.map({ (first.responseSequenceFloor ?? first.userSequenceIndex) < $0 }) ?? true
+        else { return nil }
         let anchor = session.pendingTurnRuntimeAnchors.removeFirst()
-        let nextAnchorUpperBound = session.pendingTurnRuntimeAnchors.first?.userSequenceIndex
-        let upperBound = explicitMaxSequenceIndexExclusive ?? nextAnchorUpperBound
+        let responseFloor = anchor.responseSequenceFloor ?? anchor.userSequenceIndex
+        let nextAnchorUpperBound = session.pendingTurnRuntimeAnchors.first.map {
+            $0.responseSequenceFloor.map { $0 + 1 } ?? $0.userSequenceIndex
+        }
+        let upperBound = [explicitMaxSequenceIndexExclusive, nextAnchorUpperBound].compactMap(\.self).min()
         guard let target = session.items.last(where: { item in
-            guard item.sequenceIndex > anchor.userSequenceIndex else { return false }
+            guard item.sequenceIndex > responseFloor else { return false }
             if let upperBound, item.sequenceIndex >= upperBound {
                 return false
             }
