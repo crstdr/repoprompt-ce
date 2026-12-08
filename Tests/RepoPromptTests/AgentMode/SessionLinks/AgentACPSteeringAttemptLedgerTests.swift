@@ -61,12 +61,11 @@ final class AgentACPSteeringAttemptLedgerTests: XCTestCase {
         let entry = makeInstruction(text: "Steer B")
         let receipt = ACPAgentSessionController.PromptWriteReceipt()
 
-        XCTAssertNotNil(ledger.reserveBatch(batchID: batchID, entries: [entry], userInputTokens: [5], writeReceipt: receipt))
+        XCTAssertNotNil(ledger.reserveBatch(batchID: batchID, entries: [entry], writeReceipt: receipt))
         XCTAssertTrue(ledger.canWrite(batchID: batchID))
 
         let taken = ledger.close(ownership: ownership, reason: "terminal.completed")
-        XCTAssertEqual(taken?.entries.map(\.id), [entry.id])
-        XCTAssertEqual(taken?.tokens, [5])
+        XCTAssertEqual(taken?.map(\.id), [entry.id])
         XCTAssertFalse(ledger.canWrite(batchID: batchID))
         XCTAssertTrue(ledger.isClosed)
         XCTAssertTrue(ledger.wasClaimedForRecovery(batchID: batchID))
@@ -81,7 +80,7 @@ final class AgentACPSteeringAttemptLedgerTests: XCTestCase {
         )
         let batchID = UUID()
         let receipt = ACPAgentSessionController.PromptWriteReceipt()
-        XCTAssertNotNil(ledger.reserveBatch(batchID: batchID, entries: [makeInstruction(text: "Uncertain B")], userInputTokens: [4], writeReceipt: receipt))
+        XCTAssertNotNil(ledger.reserveBatch(batchID: batchID, entries: [makeInstruction(text: "Uncertain B")], writeReceipt: receipt))
 
         ledger.recordUncertainWrite(batchID: batchID)
         XCTAssertEqual(ledger.predecessorProvenance, .unknown)
@@ -117,7 +116,7 @@ final class AgentACPSteeringAttemptLedgerTests: XCTestCase {
         let managedCtx = AgentTabSession.ACPSteeringManagedContext(
             sink: sink, attributedItemID: sourceB, endpoint: endpoint, attribution: nil
         )
-        XCTAssertNotNil(ledger.reserveBatch(batchID: batchID, entries: [makeInstruction(userItemID: sourceB, text: "managed B", managed: managedCtx)], userInputTokens: [3], writeReceipt: receipt))
+        XCTAssertNotNil(ledger.reserveBatch(batchID: batchID, entries: [makeInstruction(userItemID: sourceB, text: "managed B", managed: managedCtx)], writeReceipt: receipt))
         ledger.recordConfirmedWrite(batchID: batchID, messages: [
             .init(sourceID: sourceB, providerText: "managed B", managed: managedCtx)
         ])
@@ -137,10 +136,10 @@ final class AgentACPSteeringAttemptLedgerTests: XCTestCase {
         let ledgerA = AgentACPSteeringAttemptLedger(ownership: ownershipA, initiallyReady: true)
         let receiptA = ACPAgentSessionController.PromptWriteReceipt()
         let entryA = makeInstruction(text: "Revoked before write")
-        XCTAssertNotNil(ledgerA.reserveBatch(batchID: UUID(), entries: [entryA], userInputTokens: [4], writeReceipt: receiptA))
+        XCTAssertNotNil(ledgerA.reserveBatch(batchID: UUID(), entries: [entryA], writeReceipt: receiptA))
 
         let takenA = ledgerA.close(ownership: ownershipA, reason: "stop")
-        XCTAssertEqual(takenA?.entries.map(\.id), [entryA.id])
+        XCTAssertEqual(takenA?.map(\.id), [entryA.id])
         XCTAssertTrue(receiptA.isRevokedBeforeWrite)
         XCTAssertFalse(receiptA.tryClaimWriteAdmission(), "Revoked receipt must fail closed before write")
 
@@ -149,7 +148,7 @@ final class AgentACPSteeringAttemptLedgerTests: XCTestCase {
         let ledgerB = AgentACPSteeringAttemptLedger(ownership: ownershipB, initiallyReady: true)
         let receiptB = ACPAgentSessionController.PromptWriteReceipt()
         let entryB = makeInstruction(text: "Admitted before Stop")
-        XCTAssertNotNil(ledgerB.reserveBatch(batchID: UUID(), entries: [entryB], userInputTokens: [4], writeReceipt: receiptB))
+        XCTAssertNotNil(ledgerB.reserveBatch(batchID: UUID(), entries: [entryB], writeReceipt: receiptB))
 
         XCTAssertTrue(receiptB.tryClaimWriteAdmission())
         XCTAssertFalse(receiptB.isRevokedBeforeWrite)

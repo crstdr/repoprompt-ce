@@ -896,7 +896,7 @@ final class ACPIntegratedAgentModeRunner {
                 switch disposition {
                 case let .interrupted(token):
                     replacementToken = token
-                    ledger?.recordActualCancel(batchID: batchID, token: token)
+                    ledger?.recordActualCancel(batchID: batchID)
                     log("active steering interrupt settled attempt=\(runAttemptID) token=\(token.replacementBatchID)", runID: runID)
                 case .predecessorCompleted:
                     // Predecessor settled naturally; route this batch to warm typed follow-up

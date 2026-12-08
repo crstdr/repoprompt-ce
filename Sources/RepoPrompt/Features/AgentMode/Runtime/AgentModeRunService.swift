@@ -855,7 +855,6 @@ final class AgentModeRunService {
                 guard ledger.reserveBatch(
                     batchID: batchID,
                     entries: steeringBatch,
-                    userInputTokens: dequeuedUserInputTokens,
                     writeReceipt: writeReceipt
                 ) != nil else {
                     requeueACPSteeringAsFollowUp(
@@ -979,13 +978,11 @@ final class AgentModeRunService {
                     }
                     // Recover any pending C independently of uncertain B if the run is no longer active.
                     if !session.runState.isActive {
-                        let pendingForAttempt = session.pendingACPSteeringInstructions.filter {
-                            $0.targetRunID == runID && $0.targetRunAttemptID == runAttemptID
-                        }
+                        let pendingForAttempt = removePendingACPSteeringInstructions(
+                            from: session,
+                            where: { $0.targetRunID == runID && $0.targetRunAttemptID == runAttemptID }
+                        )
                         if !pendingForAttempt.isEmpty {
-                            session.pendingACPSteeringInstructions.removeAll {
-                                $0.targetRunID == runID && $0.targetRunAttemptID == runAttemptID
-                            }
                             if session.runState == .completed, session.acpController != nil {
                                 requeueACPSteeringAsFollowUp(
                                     pendingForAttempt, tabID: tabID, session: session,
@@ -1087,19 +1084,17 @@ final class AgentModeRunService {
             from: session,
             where: { $0.targetRunAttemptID == attemptID }
         )
-        let allUnwritten = (unwrittenInFlight?.entries ?? []) + pendingForAttempt
+        let allUnwritten = (unwrittenInFlight ?? []) + pendingForAttempt
         let stopFence = AgentRunStartStopFence(session: session)
         let supportsCompletedFollowUp = terminalState == .completed && controller != nil
 
         if supportsCompletedFollowUp {
             if !allUnwritten.isEmpty {
-                let carryInterrupted = ledger?.consumeUnreplacedActualCancel() == true ? ledger : nil
                 enqueueACPSteeringIntoPendingInstructions(
                     allUnwritten,
                     tabID: session.tabID,
                     session: session,
-                    stopFence: stopFence,
-                    interruptedLedger: carryInterrupted
+                    stopFence: stopFence
                 )
             }
         } else {
@@ -1148,6 +1143,14 @@ final class AgentModeRunService {
     private func failBeforeProviderStartup(session: AgentTabSession, message: String) async {
         let ownership = session.activeRunOwnership ?? session.beginRunAttempt(source: "runService.startupFailure", beginsProviderRun: false)
         hooks.providerInput.recordPendingHandoffSendOutcome(session, false)
+        if session.selectedAgent.acpProviderID != nil {
+            settleACPSteeringForTerminal(
+                session: session,
+                ownership: ownership,
+                controller: nil,
+                terminalState: .failed
+            )
+        }
         await terminalCommitBarrier.commit(.init(
             binding: hooks.bindTerminalSession(session),
             ownership: ownership,
@@ -1215,15 +1218,14 @@ final class AgentModeRunService {
         session: AgentTabSession,
         matching shouldRequeue: (AgentTabSession.ACPSteeringInstruction) -> Bool,
         reason: String,
-        stopFence: AgentRunStartStopFence,
-        interruptedLedger: AgentACPSteeringAttemptLedger? = nil
+        stopFence: AgentRunStartStopFence
     ) {
         guard stopFence.permitsStart(of: session) else { return }
         let instructions = removePendingACPSteeringInstructions(from: session, where: shouldRequeue)
         guard !instructions.isEmpty else { return }
         requeueACPSteeringAsFollowUp(
             instructions, tabID: tabID, session: session, reason: reason,
-            stopFence: stopFence, interruptedLedger: interruptedLedger
+            stopFence: stopFence
         )
     }
 
@@ -1414,14 +1416,12 @@ final class AgentModeRunService {
         _ instructions: [AgentTabSession.ACPSteeringInstruction],
         tabID: UUID,
         session: AgentTabSession,
-        stopFence: AgentRunStartStopFence,
-        interruptedLedger: AgentACPSteeringAttemptLedger? = nil
+        stopFence: AgentRunStartStopFence
     ) {
         requeueACPSteeringAsFollowUp(
             instructions, tabID: tabID, session: session,
             reason: "ACP completed terminal cut rollover",
             stopFence: stopFence,
-            interruptedLedger: interruptedLedger,
             allowImmediateFollowUpLaunch: false
         )
     }
@@ -1432,7 +1432,6 @@ final class AgentModeRunService {
         session: AgentTabSession,
         reason: String,
         stopFence: AgentRunStartStopFence,
-        interruptedLedger: AgentACPSteeringAttemptLedger? = nil,
         allowImmediateFollowUpLaunch: Bool = true
     ) {
         guard stopFence.permitsStart(of: session) else {
@@ -1472,43 +1471,19 @@ final class AgentModeRunService {
                 }
             }
             let startsTypedFollowUp = allowImmediateFollowUpLaunch && session.runState == .completed && session.acpController != nil
-            if startsTypedFollowUp {
-                for (index, group) in groups.enumerated() {
-                    requeueACPSteeringAsFollowUp(
-                        group, tabID: tabID, session: session, reason: reason,
-                        stopFence: stopFence,
-                        interruptedLedger: index == 0 ? interruptedLedger : nil,
-                        allowImmediateFollowUpLaunch: true
-                    )
-                }
-            } else {
-                // Insert in reverse order at index 0 so FIFO order is preserved, attaching
-                // interrupted provenance at most once to the earliest group (index 0).
-                for index in stride(from: groups.count - 1, through: 0, by: -1) {
-                    requeueACPSteeringAsFollowUp(
-                        groups[index], tabID: tabID, session: session, reason: reason,
-                        stopFence: stopFence,
-                        interruptedLedger: index == 0 ? interruptedLedger : nil,
-                        allowImmediateFollowUpLaunch: false
-                    )
-                }
+            for group in groups {
+                requeueACPSteeringAsFollowUp(
+                    group, tabID: tabID, session: session, reason: reason,
+                    stopFence: stopFence,
+                    allowImmediateFollowUpLaunch: startsTypedFollowUp
+                )
             }
             return
         }
-        let sourceIDs = Set(current.map { $0.optimisticUserItemID ?? $0.id })
-        let interruptedIntents: [AgentACPSteeringAttemptLedger.ReplayableUserIntent] = interruptedLedger?.interruptedMessages(
-            excluding: sourceIDs,
-            isManagedCurrent: { [weak self, weak session] managed, admission in
-                guard let self, let session else { return false }
-                return managedACPSteeringIsCurrent(managed, session: session)
-                    && admission?.isCurrent() != false
-            }
-        ) ?? []
-        let hasInterruptedMaterial = !interruptedIntents.isEmpty
         let providerText = coalescedACPProviderText(
             for: current,
-            interrupted: interruptedIntents,
-            cancelFirst: hasInterruptedMaterial && session.selectedAgent != .antigravity
+            interrupted: [],
+            cancelFirst: false
         )
         guard !providerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             current.forEach { $0.managed?.sink.resolve(.notAccepted(message: "The ACP steer contained no provider text.")) }
@@ -1518,6 +1493,10 @@ final class AgentModeRunService {
         let localDrafts = current.filter { $0.managed == nil }
             .map(\.draftText)
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        // Insert steering rollovers ahead of later deferred local composer turns, while appending
+        // after any earlier steering rollovers so repeated rollovers preserve strict FIFO order.
+        let rolloverInsertionIndex = session.pendingInstructions.firstIndex(where: \.isDeferredLocalComposer)
+            ?? session.pendingInstructions.endIndex
         if let observation = current.first?.dispatchObservation, observation.ownsPromotedTurn {
             let originalUserSequenceIndex = current.first?.optimisticUserItemID.flatMap { id in
                 session.items.first(where: { $0.id == id })?.sequenceIndex
@@ -1531,7 +1510,9 @@ final class AgentModeRunService {
                         originalUserSequenceIndex: originalUserSequenceIndex
                     )
                 )
-                session.pendingInstructions.insert(followUp, at: 0)
+                let idx = session.pendingInstructions.firstIndex(where: \.isDeferredLocalComposer)
+                    ?? session.pendingInstructions.endIndex
+                session.pendingInstructions.insert(followUp, at: idx)
                 successor = followUp
             }) else { return }
             if allowImmediateFollowUpLaunch, let successor, session.runState == .completed, session.acpController != nil {
@@ -1556,8 +1537,8 @@ final class AgentModeRunService {
                         runtimeInputAdmission: instruction.runtimeInputAdmission
                     )
                 },
-                interruptedProviderTexts: interruptedIntents.map(\.providerText),
-                cancelFirst: hasInterruptedMaterial && session.selectedAgent != .antigravity
+                interruptedProviderTexts: [],
+                cancelFirst: false
             )
             : nil
         let followUp = AgentRunPendingInstruction(
@@ -1575,7 +1556,7 @@ final class AgentModeRunService {
             hooks.continuation.startTypedACPFollowUpRun(session, followUp)
             return
         }
-        session.pendingInstructions.insert(followUp, at: 0)
+        session.pendingInstructions.insert(followUp, at: rolloverInsertionIndex)
         session.isDirty = true
         hooks.bindingObservation.updateBindings(session)
         hooks.persistence.scheduleSave(session)
@@ -2146,7 +2127,7 @@ final class AgentModeRunService {
         session.acpSteeringFlushTask = nil
         session.acpSteeringFlushID = nil
         let unwrittenInFlightACP = session.acpSteeringAttemptLedger.flatMap { ledger in
-            ledger.close(ownership: ledger.ownership, reason: "stop")?.entries
+            ledger.close(ownership: ledger.ownership, reason: "stop")
         } ?? []
         session.acpSteeringAttemptLedger = nil
         session.reservedPendingInstruction = nil
@@ -2330,7 +2311,7 @@ final class AgentModeRunService {
         session.acpSteeringFlushTask = nil
         session.acpSteeringFlushID = nil
         let unwrittenInFlightACPCancel = session.acpSteeringAttemptLedger.flatMap { ledger in
-            ledger.close(ownership: ledger.ownership, reason: "cancelRun.\(intent)")?.entries
+            ledger.close(ownership: ledger.ownership, reason: "cancelRun.\(intent)")
         } ?? []
         session.acpSteeringAttemptLedger = nil
         if !unwrittenInFlightACPCancel.isEmpty {

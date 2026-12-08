@@ -205,6 +205,49 @@ final class AgentSessionRunContinuationRuntime {
                     for next in eligible {
                         scheduleTypedACPFollowUp(session: session, instruction: next.instruction, capturedStopFence: next.stopFence, launch: launch)
                     }
+                    // When a revoked head had no sibling in `settled.queuedInstructions`, advance
+                    // through canonical `session.pendingInstructions` so healthy FIFO successors
+                    // are never stranded without an active run or continuation producer.
+                    if headSkippedAsRevoked,
+                       session.scheduledACPFollowUp == nil,
+                       !session.runState.isActive,
+                       owner.sessions[session.tabID] === session,
+                       !owner.isRetiring,
+                       !owner.hasReleasedWriterClaims
+                    {
+                        var cancelledCanonical: [AgentRunPendingInstruction] = []
+                        while !session.pendingInstructions.isEmpty, session.scheduledACPFollowUp == nil {
+                            let next = session.pendingInstructions.removeFirst()
+                            if session.reservedPendingInstruction?.instructionID == next.id {
+                                session.reservedPendingInstruction = nil
+                            }
+                            guard !session.isQueuedComposerWriteAttempted(id: next.id) else { continue }
+                            let nextFence = next.stopFence ?? AgentRunStartStopFence(session: session)
+                            if nextFence.permitsStart(of: session) {
+                                scheduleTypedACPFollowUp(
+                                    session: session,
+                                    instruction: next,
+                                    capturedStopFence: nextFence,
+                                    launch: launch
+                                )
+                            } else {
+                                if let managedContext = next.acpManagedContext {
+                                    withdrawACPManagedFollowUpRows(managedContext, session: session, owner: owner)
+                                }
+                                if nextFence.binding == session.persistentSessionBindingIdentity {
+                                    cancelledCanonical.append(next)
+                                }
+                            }
+                        }
+                        if !cancelledCanonical.isEmpty {
+                            owner.queuedComposer.restoreQueuedInstructionsFIFO(
+                                cancelledCanonical,
+                                to: session,
+                                expectedBinding: restorationBinding,
+                                message: "Restored local ACP follow-up after cancelled start"
+                            )
+                        }
+                    }
                 }
             } else if owner.sessions[session.tabID] === session {
                 var entriesToRestore: [AgentSessionQueuedComposerRuntime.RestorableEntry] = []

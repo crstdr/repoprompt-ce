@@ -48,9 +48,7 @@ final class AgentACPSteeringAttemptLedger {
     struct InFlightBatch {
         let batchID: UUID
         let entries: [AgentTabSession.ACPSteeringInstruction]
-        let userInputTokens: [Int]
         let writeReceipt: ACPAgentSessionController.PromptWriteReceipt
-        var replacementToken: ACPAgentSessionController.SteeringReplacementToken?
         var wasActuallyCancelled: Bool = false
     }
 
@@ -63,10 +61,6 @@ final class AgentACPSteeringAttemptLedger {
     private(set) var inFlight: InFlightBatch?
     private var claimedBatchIDs: Set<UUID> = []
     private(set) var predecessorProvenance: PredecessorProvenance
-    /// Set when an active predecessor was actually cancelled via `session/cancel` and its
-    /// replacement has not yet been written, so the first healthy fallback may carry A's
-    /// confirmed provenance at most once.
-    private(set) var hasUnreplacedActualCancel: Bool = false
 
     /// One-shot callback fired when `.starting` transitions to `.ready` (both consumer installed
     /// and initial prompt A written to wire).
@@ -103,16 +97,6 @@ final class AgentACPSteeringAttemptLedger {
         return false
     }
 
-    func matches(
-        ownership: AgentRunOwnership,
-        runID: UUID,
-        controller: ACPAgentSessionController
-    ) -> Bool {
-        self.ownership == ownership
-            && self.runID == runID
-            && self.controller === controller
-    }
-
     func bind(runID: UUID, controller: ACPAgentSessionController) {
         guard !isClosed else { return }
         self.runID = runID
@@ -129,7 +113,6 @@ final class AgentACPSteeringAttemptLedger {
         guard !isClosed else { return }
         initialPromptWritten = true
         predecessorProvenance = provenance.isEmpty ? .none : .confirmed(provenance)
-        hasUnreplacedActualCancel = false
         if phase == .starting {
             promoteToReadyIfPossible()
         }
@@ -147,14 +130,12 @@ final class AgentACPSteeringAttemptLedger {
     func reserveBatch(
         batchID: UUID,
         entries: [AgentTabSession.ACPSteeringInstruction],
-        userInputTokens: [Int],
         writeReceipt: ACPAgentSessionController.PromptWriteReceipt
     ) -> InFlightBatch? {
         guard phase == .ready, inFlight == nil, !entries.isEmpty else { return nil }
         let batch = InFlightBatch(
             batchID: batchID,
             entries: entries,
-            userInputTokens: userInputTokens,
             writeReceipt: writeReceipt
         )
         inFlight = batch
@@ -165,21 +146,15 @@ final class AgentACPSteeringAttemptLedger {
         phase == .ready && inFlight?.batchID == batchID
     }
 
-    func recordActualCancel(
-        batchID: UUID,
-        token: ACPAgentSessionController.SteeringReplacementToken
-    ) {
+    func recordActualCancel(batchID: UUID) {
         guard var batch = inFlight, batch.batchID == batchID else { return }
-        batch.replacementToken = token
         batch.wasActuallyCancelled = true
         inFlight = batch
-        hasUnreplacedActualCancel = true
     }
 
     func recordConfirmedWrite(batchID: UUID, messages: [ReplayableUserIntent]) {
         guard inFlight?.batchID == batchID else { return }
         predecessorProvenance = messages.isEmpty ? .none : .confirmed(messages)
-        hasUnreplacedActualCancel = false
     }
 
     func recordUncertainWrite(batchID: UUID) {
@@ -187,7 +162,6 @@ final class AgentACPSteeringAttemptLedger {
             inFlight = nil
         }
         predecessorProvenance = .unknown
-        hasUnreplacedActualCancel = false
     }
 
     func releaseInFlight(batchID: UUID) {
@@ -201,7 +175,7 @@ final class AgentACPSteeringAttemptLedger {
 
     func takeUnwrittenForTerminal(
         ownership: AgentRunOwnership
-    ) -> (entries: [AgentTabSession.ACPSteeringInstruction], tokens: [Int])? {
+    ) -> [AgentTabSession.ACPSteeringInstruction]? {
         guard self.ownership == ownership, let batch = inFlight else { return nil }
         guard batch.writeReceipt.tryRevokeBeforeWrite() else {
             // Controller already claimed physical write admission (or wrote); this batch
@@ -210,7 +184,7 @@ final class AgentACPSteeringAttemptLedger {
         }
         inFlight = nil
         claimedBatchIDs.insert(batch.batchID)
-        return (batch.entries, batch.userInputTokens)
+        return batch.entries
     }
 
     /// Closes the ledger on synchronous session disposal / ephemeral teardown and revokes any
@@ -243,17 +217,11 @@ final class AgentACPSteeringAttemptLedger {
         }
     }
 
-    func consumeUnreplacedActualCancel() -> Bool {
-        let wasCancelled = hasUnreplacedActualCancel
-        hasUnreplacedActualCancel = false
-        return wasCancelled
-    }
-
     @discardableResult
     func close(
         ownership: AgentRunOwnership,
         reason: String
-    ) -> (entries: [AgentTabSession.ACPSteeringInstruction], tokens: [Int])? {
+    ) -> [AgentTabSession.ACPSteeringInstruction]? {
         guard self.ownership == ownership else { return nil }
         onReady = nil
         let unwritten = takeUnwrittenForTerminal(ownership: ownership)

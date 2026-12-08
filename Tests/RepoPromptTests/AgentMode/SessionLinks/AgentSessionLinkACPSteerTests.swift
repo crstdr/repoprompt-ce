@@ -2718,6 +2718,18 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
 
         vm.submitUserTurn(text: "OpenCode Prompt A", tabID: tabID)
         _ = try await fixture.scheduler.waitForPrompt(1)
+        let attempt1 = try XCTUnwrap(session.activeRunAttemptID)
+
+        // Hold active steering before MCP idle wait so Prompt A deterministically completes naturally
+        // and Managed C rolls over into a successor typed ACP run attempt (not active steering).
+        let steeringHeld = expectation(description: "active steering held before idle wait")
+        var releaseSteering: CheckedContinuation<Void, Never>?
+        vm.test_beforeACPToolIdleWait = {
+            vm.test_beforeACPToolIdleWait = nil
+            steeringHeld.fulfill()
+            await withCheckedContinuation { releaseSteering = $0 }
+        }
+        defer { vm.test_beforeACPToolIdleWait = nil }
 
         var managedLive = true
         let managedTask = Task {
@@ -2734,14 +2746,21 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
                 commitAuthorization: { .committed }
             )
         }
-        try await AsyncTestWait.waitUntil("Managed C queued", timeout: 3.0) {
-            !session.pendingACPSteeringInstructions.isEmpty || fixture.scheduler.hasPrompt(2)
-        }
-        // Complete prompt 1 naturally so Managed C rolls over into a typed ACP follow-up turn (prompt 2).
+        await fulfillment(of: [steeringHeld], timeout: 4.0)
+        XCTAssertFalse(fixture.scheduler.hasPrompt(2), "Managed C must not active-steer Prompt A")
+
+        // Complete prompt 1 naturally so Managed C rolls over into a successor typed ACP attempt.
         fixture.scheduler.complete(1, stopReason: "end_turn")
+        releaseSteering?.resume()
         let prompt2 = try await fixture.scheduler.waitForPrompt(2)
         XCTAssertTrue(prompt2.text.contains("Rolled-over Managed C"))
-        _ = await managedTask.value
+        let attempt2 = try XCTUnwrap(session.activeRunAttemptID)
+        XCTAssertNotEqual(attempt2, attempt1, "A4: Managed C must launch in a successor run attempt via typed rollover")
+        let outcomeC = await managedTask.value
+        guard case let .delivered(deliveryC) = outcomeC else {
+            return XCTFail("Expected Managed C delivered, got \(outcomeC)")
+        }
+        XCTAssertEqual(deliveryC.deliveryState, .queuedFollowUp)
 
         // Revoke the managed link BEFORE interrupting prompt 2 with local steer D.
         // B1: Prompt 2's ledger must have preserved Managed C's managed provenance so revoking its
@@ -2918,6 +2937,172 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         XCTAssertTrue(
             recorder.dirtyValuesOnScheduleSave.allSatisfy { $0 == "true" },
             "B8: session.isDirty must be true BEFORE every scheduleSave during scheduled Stop withdrawal; got \(recorder.dirtyValuesOnScheduleSave)"
+        )
+    }
+
+    // MARK: - Round-3 Review Remediation Tests (A1, A2, B1)
+
+    func testFullyRevokedManagedScheduledHeadAdvancesToCanonicalPendingInstruction() async throws {
+        let fixture = try await makeRealFixture(providerID: .antigravity)
+        let vm = fixture.viewModel
+        let session = fixture.session
+        let tabID = session.tabID
+
+        vm.submitUserTurn(text: "Antigravity Prompt A", tabID: tabID)
+        _ = try await fixture.scheduler.waitForPrompt(1)
+
+        vm.submitUserTurn(text: "Antigravity Steer B", tabID: tabID)
+        _ = try await fixture.scheduler.waitForPrompt(2)
+
+        var headLive = true
+        let headTask = Task {
+            await vm.linkExecutionRuntime.agentSessionLinkPerformSteer(
+                to: fixture.candidate,
+                request: self.request("Revoked Scheduled Head"),
+                liveness: {
+                    AgentSessionLinkSendLiveness(
+                        observerEndpointIsLive: headLive,
+                        targetEndpointIsLive: true,
+                        targetWindowIsClosing: false
+                    )
+                },
+                commitAuthorization: { .committed }
+            )
+        }
+        try await AsyncTestWait.waitUntil("Head queued", timeout: 3.0) {
+            session.pendingACPSteeringInstructions.count == 1
+        }
+
+        let followUpEntered = expectation(description: "scheduled follow-up entered")
+        var releaseFollowUp: CheckedContinuation<Void, Never>?
+        vm.runtimeSessionStore.continuation.test_beforeScheduledACPFollowUpStart = {
+            vm.runtimeSessionStore.continuation.test_beforeScheduledACPFollowUpStart = nil
+            followUpEntered.fulfill()
+            await withCheckedContinuation { releaseFollowUp = $0 }
+        }
+        defer { vm.runtimeSessionStore.continuation.test_beforeScheduledACPFollowUpStart = nil }
+
+        fixture.scheduler.complete(1, stopReason: "end_turn")
+        fixture.scheduler.complete(2, stopReason: "end_turn")
+        await fulfillment(of: [followUpEntered], timeout: 4.0)
+
+        // Place a healthy successor in canonical `session.pendingInstructions` (NOT `scheduled.queuedInstructions`),
+        // then revoke the scheduled head so zero segments survive.
+        let canonicalSuccessor = AgentRunPendingInstruction(
+            providerText: "Canonical Pending Successor",
+            localDraftText: "Canonical Pending Successor",
+            stopFence: AgentRunStartStopFence(session: session)
+        )
+        session.pendingInstructions.append(canonicalSuccessor)
+        headLive = false
+        releaseFollowUp?.resume()
+
+        // A1: Revoked scheduled head must advance cleanly to the canonical `session.pendingInstructions` successor.
+        let promptSuccessor = try await fixture.scheduler.waitForPrompt(3)
+        XCTAssertTrue(promptSuccessor.text.contains("Canonical Pending Successor"), "Canonical pending successor must not be stranded")
+        XCTAssertFalse(promptSuccessor.text.contains("Revoked Scheduled Head"))
+        XCTAssertTrue(session.pendingInstructions.isEmpty)
+
+        fixture.scheduler.complete(3, stopReason: "end_turn")
+        try await AsyncTestWait.waitUntil("Canonical successor completes", timeout: 4.0) {
+            session.runState == .completed
+        }
+        _ = await headTask.value
+    }
+
+    func testFailBeforeProviderStartupSettlesQueuedACPSteeringAndClosesLedger() async throws {
+        let fixture = try await makeFixture()
+        let session = fixture.session
+        let tabID = session.tabID
+        let ownership = try XCTUnwrap(session.activeRunOwnership)
+        let ledger = try XCTUnwrap(session.acpSteeringAttemptLedger)
+        let controller = try XCTUnwrap(session.acpController)
+
+        // Force workspace resolution to throw inside `submitActiveACPPromptIfSupported` -> `failBeforeProviderStartup`.
+        session.worktreeBindings = [
+            AgentSessionWorktreeBinding(
+                id: UUID().uuidString,
+                repositoryID: "repo",
+                repoKey: "repo",
+                logicalRootPath: fixture.directory.path,
+                worktreeID: "missing",
+                worktreeRootPath: "/var/empty/repoprompt-missing-worktree-\(UUID().uuidString)",
+                source: "test"
+            )
+        ]
+        let queuedLocal = AgentTabSession.ACPSteeringInstruction(
+            id: UUID(), targetRunID: session.runID, targetRunAttemptID: ownership.attemptID,
+            providerText: "Local steer stranded on startup failure",
+            attachments: [], taggedFileAttachments: [],
+            draftText: "Local steer stranded on startup failure",
+            optimisticUserItemID: nil, createdAt: Date()
+        )
+        session.pendingACPSteeringInstructions = [queuedLocal]
+
+        let sent = await fixture.viewModel.runService.submitActiveACPPromptIfSupported(
+            session: session,
+            messageForRun: "Trigger workspace error",
+            attachments: [],
+            targetRunID: session.runID,
+            targetRunAttemptID: ownership.attemptID,
+            targetController: controller
+        )
+        XCTAssertFalse(sent)
+        XCTAssertEqual(session.runState, .failed)
+        XCTAssertTrue(ledger.isClosed, "A2: failBeforeProviderStartup must close ACP steering attempt ledger")
+        XCTAssertNil(session.acpSteeringAttemptLedger)
+        XCTAssertTrue(session.pendingACPSteeringInstructions.isEmpty, "A2: failBeforeProviderStartup must settle queued ACP steering")
+        XCTAssertTrue(
+            fixture.viewModel.draftRuntime.text(for: tabID).contains("Local steer stranded on startup failure"),
+            "A2: failBeforeProviderStartup must restore local queued steering draft"
+        )
+    }
+
+    func testRepeatedACPSteeringRolloversPreserveFIFOOrderInPendingInstructions() async throws {
+        let fixture = try await makeFixture()
+        let session = fixture.session
+        let stopFence = AgentRunStartStopFence(session: session)
+        let deferredLocal = AgentRunPendingInstruction(
+            id: UUID(),
+            payload: .deferredLocalComposer(.init(
+                rawDraftText: "Deferred Local Turn",
+                displayText: "Deferred Local Turn",
+                composedBaseText: "Deferred Local Turn",
+                taggedFileAttachments: [],
+                selectedWorkflow: nil,
+                bubbleWorkflow: nil,
+                workflowMutationGeneration: 0,
+                repromptedText: nil,
+                repromptAudit: nil,
+                skipsSlashExpansion: false
+            )),
+            stopFence: stopFence
+        )
+        session.pendingInstructions = [deferredLocal]
+
+        let firstSteer = AgentTabSession.ACPSteeringInstruction(
+            id: UUID(), targetRunID: session.runID, targetRunAttemptID: session.activeRunAttemptID,
+            providerText: "Rollover 1", attachments: [], taggedFileAttachments: [],
+            draftText: "Rollover 1", optimisticUserItemID: nil, createdAt: Date()
+        )
+        let secondSteer = AgentTabSession.ACPSteeringInstruction(
+            id: UUID(), targetRunID: session.runID, targetRunAttemptID: session.activeRunAttemptID,
+            providerText: "Rollover 2", attachments: [], taggedFileAttachments: [],
+            draftText: "Rollover 2", optimisticUserItemID: nil, createdAt: Date()
+        )
+        session.pendingACPSteeringInstructions = [firstSteer, secondSteer]
+
+        fixture.viewModel.runService.settleRejectedACPSteeringSubmission(
+            id: firstSteer.id, session: session, stopFence: stopFence
+        )
+        fixture.viewModel.runService.settleRejectedACPSteeringSubmission(
+            id: secondSteer.id, session: session, stopFence: stopFence
+        )
+
+        XCTAssertEqual(
+            session.pendingInstructions.map(\.providerText),
+            ["Rollover 1", "Rollover 2", "Deferred Local Turn"],
+            "B1: Repeated ACP steering rollovers must preserve strict FIFO order ahead of deferred local turns"
         )
     }
 }

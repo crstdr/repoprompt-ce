@@ -34,10 +34,13 @@ final class FDWriteSupportTests: XCTestCase {
         let writeFD = fds[1]
         defer { close(writeFD) }
         XCTAssertTrue(FDWriteSupport.configureNoSigPipe(fd: writeFD))
+        // Make writeFD nonblocking so the initial chunk never blocks regardless of kernel pipe
+        // buffer sizing: it writes whatever fits synchronously (> 0), fires onFirstPositiveWrite
+        // once (which closes readFD), and the next chunk immediately fails with EPIPE.
+        let flags = fcntl(writeFD, F_GETFL)
+        XCTAssertNotEqual(flags, -1)
+        XCTAssertEqual(fcntl(writeFD, F_SETFL, flags | O_NONBLOCK), 0)
 
-        // First 64 KiB chunk fits in the kernel pipe buffer and returns > 0 synchronously,
-        // firing onFirstPositiveWrite once. Closing readFD synchronously inside that callback
-        // guarantees the subsequent chunk fails deterministically with EPIPE.
         let payload = Data(repeating: 0x41, count: 256 * 1024)
         var callbackCount = 0
         var readClosed = false
