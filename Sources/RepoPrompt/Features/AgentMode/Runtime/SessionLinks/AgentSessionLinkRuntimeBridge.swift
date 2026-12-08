@@ -45,6 +45,12 @@ extension AgentSessionLinkEndpointHost {
         nil
     }
 
+    func agentSessionLinkIsExcludedFromOverseerMessages(
+        for _: DomainAgentSessionLinkEndpointIdentity
+    ) -> Bool {
+        false
+    }
+
     var preparedSessionRuntimes: (any PreparedAgentSessionRuntimeRegistry)? {
         nil
     }
@@ -1472,6 +1478,7 @@ final class AgentSessionLinkRuntimeBridge {
     /// Reconciliation clock for status-edge timestamps. Injected so a test can assert that the
     /// stamped time is the status edge rather than render time.
     private let now: @Sendable () -> Date
+    private let monotonicNow: @Sendable () -> ContinuousClock.Instant
     private var changeFeedTask: Task<Void, Never>?
     private var inboundAdvertisementCountByTargetSession: [UUID: Int] = [:]
     private var refreshTask: Task<Void, Never>?
@@ -1624,6 +1631,7 @@ final class AgentSessionLinkRuntimeBridge {
             await ServerNetworkManager.shared.notifyToolListChangedForAgentSession(sessionID)
         },
         now: @escaping @Sendable () -> Date = { Date() },
+        monotonicNow: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
         restorePerfRecorder: any WorkspaceRestorePerfRecording = NoopWorkspaceRestorePerfRecorder(),
         delegationScopes: DelegationScopeRuntime? = nil
     ) {
@@ -1635,6 +1643,7 @@ final class AgentSessionLinkRuntimeBridge {
         self.host = host
         self.toolAdvertisementInvalidator = toolAdvertisementInvalidator
         self.now = now
+        self.monotonicNow = monotonicNow
         continuityChangeCancellable = NotificationCenter.default.publisher(for: .agentOverseerContinuityDidChange)
             .sink { [weak self] _ in
                 Task { @MainActor [weak self] in await self?.refreshContinuityDiagnostics() }
@@ -1901,6 +1910,11 @@ final class AgentSessionLinkRuntimeBridge {
                 observer: claim.observerSessionID, target: $0.targetEndpoint.sessionID
             )
         } + passive.deliveredAttentionLinks.map {
+            AgentSessionLinkActivityRecorder.Link(
+                id: $0.reference.linkID, generation: $0.reference.generation,
+                observer: claim.observerSessionID, target: $0.targetSessionID
+            )
+        } + passive.deliveredOverseerMessageLinks.map {
             AgentSessionLinkActivityRecorder.Link(
                 id: $0.reference.linkID, generation: $0.reference.generation,
                 observer: claim.observerSessionID, target: $0.targetSessionID
@@ -6610,16 +6624,35 @@ final class AgentSessionLinkRuntimeBridge {
         case shuttingDown
     }
 
-    /// Enqueues one target-originated attention occurrence under an exact inverse grant.
-    ///
-    /// The authority proof is capability-free because this is not an observer operation. Stale exact
-    /// endpoints are pruned before selector cardinality, the selected observer's delivery eligibility
-    /// is checked without changing the target's role requirements, and final proof validation is the
-    /// last suspension point before the already-baselined reducer mutates.
-    func requestAttention(
+    enum OverseerMessageDisposition: Equatable {
+        case accepted
+        case messagePending
+        case messageQueueFull
+        case rateLimited
+        case ambiguous(candidates: [AttentionObserverCandidate]?, omittedCandidateCount: Int)
+        case denied
+        case shuttingDown
+    }
+
+    private enum InversePassiveAuthorizationResult {
+        case authorized(
+            authorization: DomainAgentSessionLinkAuthority.RequestAttentionAuthorization,
+            targetCandidate: AgentSessionLinkEndpointCandidate,
+            observerCandidate: AgentSessionLinkEndpointCandidate
+        )
+        case ambiguous(candidates: [AttentionObserverCandidate]?, omittedCandidateCount: Int)
+        case denied
+        case shuttingDown
+    }
+
+    /// Shared inverse authorization and projection-refresh sequence for `request_attention` and
+    /// `message_overseer`. Returns only after final authority validation and synchronous MainActor
+    /// topology/deletion/eligibility recheck; callers perform their own reducer mutation without
+    /// any intervening suspension.
+    private func authorizeInverseLinkForPassiveEnqueue(
         targetEndpoint: DomainAgentSessionLinkEndpointIdentity,
         observerSessionID: UUID?
-    ) async -> AttentionRequestDisposition {
+    ) async -> InversePassiveAuthorizationResult {
         guard !isFrozenForTermination else { return .shuttingDown }
         guard let initialCandidates = await attentionCandidatesAfterPruning(
             targetEndpoint: targetEndpoint
@@ -6637,7 +6670,7 @@ final class AgentSessionLinkRuntimeBridge {
         case let .success(value):
             authorization = value
         case let .failure(error):
-            return attentionDisposition(
+            return inverseAuthorizationFailure(
                 for: error,
                 selectorWasOmitted: observerSessionID == nil,
                 liveEndpoints: initialLiveEndpoints
@@ -6646,7 +6679,7 @@ final class AgentSessionLinkRuntimeBridge {
 
         // An active inverse grant can precede this bridge's observer-local baseline publication.
         // Reconcile through the ordinary authoritative owner, never synthesize a one-lane reducer
-        // from the attention call. Every endpoint, eligibility, revision and generation fence below
+        // from the inverse call. Every endpoint, eligibility, revision and generation fence below
         // still runs after this additional suspension before anything is enqueued.
         await requestProjectionRefresh(.sessions([authorization.observer.sessionID]))
         guard !isFrozenForTermination else { return .shuttingDown }
@@ -6697,7 +6730,7 @@ final class AgentSessionLinkRuntimeBridge {
             authorization,
             liveEndpoints: currentLiveEndpoints
         ) {
-            return attentionDisposition(
+            return inverseAuthorizationFailure(
                 for: error,
                 selectorWasOmitted: observerSessionID == nil,
                 liveEndpoints: currentLiveEndpoints
@@ -6726,6 +6759,60 @@ final class AgentSessionLinkRuntimeBridge {
         else {
             return .denied
         }
+
+        return .authorized(
+            authorization: authorization,
+            targetCandidate: finalTarget,
+            observerCandidate: finalObserver
+        )
+    }
+
+    private func inverseAuthorizationFailure(
+        for error: DomainAgentSessionLinkAuthority.RequestAttentionAuthorizationError,
+        selectorWasOmitted: Bool,
+        liveEndpoints: Set<DomainAgentSessionLinkEndpointIdentity>
+    ) -> InversePassiveAuthorizationResult {
+        switch attentionDisposition(
+            for: error,
+            selectorWasOmitted: selectorWasOmitted,
+            liveEndpoints: liveEndpoints
+        ) {
+        case let .ambiguous(candidates, omittedCandidateCount):
+            .ambiguous(candidates: candidates, omittedCandidateCount: omittedCandidateCount)
+        case .shuttingDown:
+            .shuttingDown
+        default:
+            .denied
+        }
+    }
+
+    /// Enqueues one target-originated attention occurrence under an exact inverse grant.
+    ///
+    /// The authority proof is capability-free because this is not an observer operation. Stale exact
+    /// endpoints are pruned before selector cardinality, the selected observer's delivery eligibility
+    /// is checked without changing the target's role requirements, and final proof validation is the
+    /// last suspension point before the already-baselined reducer mutates.
+    func requestAttention(
+        targetEndpoint: DomainAgentSessionLinkEndpointIdentity,
+        observerSessionID: UUID?
+    ) async -> AttentionRequestDisposition {
+        let authorization: DomainAgentSessionLinkAuthority.RequestAttentionAuthorization
+        let finalTarget: AgentSessionLinkEndpointCandidate
+        switch await authorizeInverseLinkForPassiveEnqueue(
+            targetEndpoint: targetEndpoint,
+            observerSessionID: observerSessionID
+        ) {
+        case let .authorized(auth, target, _):
+            authorization = auth
+            finalTarget = target
+        case let .ambiguous(candidates, omittedCandidateCount):
+            return .ambiguous(candidates: candidates, omittedCandidateCount: omittedCandidateCount)
+        case .denied:
+            return .denied
+        case .shuttingDown:
+            return .shuttingDown
+        }
+        guard let host else { return .denied }
 
         // No `await` below this line: the proof, reducer revision, exact link generation, mutation,
         // storage, and publication form one MainActor pass.
@@ -6759,6 +6846,103 @@ final class AgentSessionLinkRuntimeBridge {
             return .atCapacity
         case .unavailable:
             return .denied
+        }
+    }
+
+    /// Enqueues one target-originated substantive message under an exact inverse grant.
+    ///
+    /// Enforces the hard Computer Use wall, 1 pending message per exact link, 10s monotonic
+    /// producer spacing, and observer-wide count/byte bounds atomically without any intervening
+    /// suspension after final authority validation.
+    func messageOverseer(
+        targetEndpoint: DomainAgentSessionLinkEndpointIdentity,
+        observerSessionID: UUID?,
+        message: String
+    ) async -> OverseerMessageDisposition {
+        let authorization: DomainAgentSessionLinkAuthority.RequestAttentionAuthorization
+        switch await authorizeInverseLinkForPassiveEnqueue(
+            targetEndpoint: targetEndpoint,
+            observerSessionID: observerSessionID
+        ) {
+        case let .authorized(auth, _, _):
+            authorization = auth
+        case let .ambiguous(candidates, omittedCandidateCount):
+            return .ambiguous(candidates: candidates, omittedCandidateCount: omittedCandidateCount)
+        case .denied:
+            return .denied
+        case .shuttingDown:
+            return .shuttingDown
+        }
+        guard let host,
+              !host.agentSessionLinkIsExcludedFromOverseerMessages(for: authorization.observer)
+        else {
+            return .denied
+        }
+
+        // No `await` below this line: Computer Use wall, proof, reducer revision, exact link
+        // generation, capacity/rate bounds, storage, and publication form one MainActor pass.
+        guard var notices = passiveNoticesByObserver[authorization.observer] else {
+            return .denied
+        }
+        let previousQueueRevision = notices.snapshot.queueRevision
+        let queuedAt = now()
+        let result = notices.enqueueOverseerMessage(
+            reference: authorization.reference,
+            sourceEndpoint: authorization.target,
+            linkSetRevision: authorization.observerLinkSetRevision,
+            body: message,
+            queuedAt: queuedAt,
+            nowMonotonic: monotonicNow()
+        )
+        switch result {
+        case .accepted:
+            passiveNoticesByObserver[authorization.observer] = notices
+            if notices.snapshot.queueRevision != previousQueueRevision {
+                publishPassiveNotices(notices.snapshot, to: authorization.observer)
+            }
+            return .accepted
+        case .messagePending:
+            return .messagePending
+        case .queueFull:
+            return .messageQueueFull
+        case .rateLimited:
+            return .rateLimited
+        case .unavailable:
+            return .denied
+        }
+    }
+
+    /// Verifies that an exact overseer message link grant is still live in authority.
+    func proveOverseerMessageLinkActive(
+        observer: DomainAgentSessionLinkEndpointIdentity,
+        reference: DomainAgentSessionLinkReference,
+        source: DomainAgentSessionLinkEndpointIdentity
+    ) async -> Bool {
+        guard !isFrozenForTermination,
+              let grant = await authority.activeGrant(for: reference)
+        else {
+            return false
+        }
+        return grant.observer == observer && grant.target == source
+    }
+
+    /// Synchronous read-only check against the observer's current published passive queue and
+    /// Computer Use exclusion for an exact overseer message occurrence.
+    func isOverseerMessageCurrentlyPermitted(
+        observer: DomainAgentSessionLinkEndpointIdentity,
+        reference: DomainAgentSessionLinkReference,
+        source: DomainAgentSessionLinkEndpointIdentity
+    ) -> Bool {
+        guard !isFrozenForTermination,
+              let host,
+              !host.agentSessionLinkIsExcludedFromOverseerMessages(for: observer),
+              let notices = passiveNoticesByObserver[observer],
+              notices.isEnabled, notices.isDeliverable
+        else {
+            return false
+        }
+        return notices.snapshot.autoWakeLanes.contains {
+            $0.reference == reference && $0.targetEndpoint == source
         }
     }
 

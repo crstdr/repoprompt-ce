@@ -107,13 +107,22 @@ extension AgentSessionLinkExecutionRuntime {
         var budgetInstructions = instructions
         if let supplementalInput, let current = budgetInstructions.last,
            supplementalInput.utf8.count > current.utf8.count { budgetInstructions[budgetInstructions.count - 1] = supplementalInput }
+        let pendingMessageBytes = pendingOverseerMessageRenderedBytes(for: session)
         let budget = AgentProviderHandover.Budget(
             catalogWindow: catalogWindow,
             instructions: budgetInstructions, composedInput: "\n\n" + initial, isPreview: false,
             codexCarrierScalars: agent == .codexExec
-                ? AgentProviderHandover.codexCarrierAllowance(composedInput: initial, parkedNote: session.selfCompactState.parkedNote?.frame) : nil,
+                ? AgentProviderHandover.codexCarrierAllowance(
+                    composedInput: initial,
+                    parkedNote: session.selfCompactState.parkedNote?.frame,
+                    pendingOverseerMessageScalars: pendingMessageBytes
+                ) : nil,
             antigravityCarrierBytes: agent == .antigravity
-                ? AgentProviderHandover.antigravityCarrierAllowance(composedInput: initial, instructions: budgetInstructions) : nil
+                ? AgentProviderHandover.antigravityCarrierAllowance(
+                    composedInput: initial,
+                    instructions: budgetInstructions,
+                    pendingOverseerMessageBytes: pendingMessageBytes
+                ) : nil
         )
         guard let mode = AgentProviderHandover.Mode(rawValue: descriptor.mode), budget.fits(payload: payload, mode: mode)
         else { return .failure(.providerHandoverDoesNotFit) }

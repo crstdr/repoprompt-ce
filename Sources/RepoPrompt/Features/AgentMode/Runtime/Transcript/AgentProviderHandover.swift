@@ -10,25 +10,39 @@ enum AgentProviderHandover {
     /// Codex counts Unicode scalars in all text input items, not UTF-8 bytes.
     static let codexMaximumInputScalars = 1_048_576
 
-    static func codexCarrierAllowance(composedInput: String, parkedNote: String?) -> Int {
+    static func codexCarrierAllowance(
+        composedInput: String,
+        parkedNote: String?,
+        pendingOverseerMessageScalars: Int = 0
+    ) -> Int {
         let note = parkedNote.map { $0.unicodeScalars.count + "\n\n".unicodeScalars.count } ?? 0
+        let boundedMessage = min(max(0, pendingOverseerMessageScalars), AgentSessionLinkPrompts.maximumOverseerMessageRenderedBytes)
+        let messageCost = boundedMessage > 0 ? boundedMessage + "\n\n".unicodeScalars.count : 0
         let link = AgentSessionLinkPrompts.maximumRenderedBytes
             + AgentSessionLinkPrompts.maximumLocalInputDeltaBytes
             + AgentSessionLinkMessageEnvelope.escaped(AgentSessionLinkPrompts.localInputGuidance).utf8.count + 1
+            + messageCost
         let late = link + "\n\n".count + OracleBackgroundAwareness.maximumTextScalars + "\n\n".count
         return codexMaximumInputScalars - composedInput.unicodeScalars.count - "\n\n".count - note - late
     }
 
     static let antigravityMaximumPromptBytes = AntigravityACPAgentProvider.maximumPromptTextBytes
 
-    static func antigravityCarrierAllowance(composedInput: String, instructions: [String]) -> Int {
+    static func antigravityCarrierAllowance(
+        composedInput: String,
+        instructions: [String],
+        pendingOverseerMessageBytes: Int = 0
+    ) -> Int {
         // The final instruction slot is the current oversight supplement. Reserve its maximum
         // instead because the ACP runner builds the actual supplement just before dispatch.
         let prefixBytes = instructions.dropLast().reduce(0) { $0 + $1.utf8.count + "\n\n".utf8.count }
+        let separatorBytes = "\n\n".utf8.count
+        let boundedMessage = min(max(0, pendingOverseerMessageBytes), AgentSessionLinkPrompts.maximumOverseerMessageRenderedBytes)
+        let messageBytes = boundedMessage > 0 ? boundedMessage + separatorBytes : 0
         let linkBytes = AgentSessionLinkPrompts.maximumRenderedBytes
             + AgentSessionLinkPrompts.maximumLocalInputDeltaBytes
             + AgentSessionLinkMessageEnvelope.escaped(AgentSessionLinkPrompts.localInputGuidance).utf8.count + 1
-        let separatorBytes = "\n\n".utf8.count
+            + messageBytes
         // The Oracle status uses only ASCII, so its scalar ceiling is also its byte ceiling.
         let lateBytes = linkBytes + separatorBytes + OracleBackgroundAwareness.maximumTextScalars + separatorBytes
         return antigravityMaximumPromptBytes - composedInput.utf8.count - separatorBytes - prefixBytes - lateBytes

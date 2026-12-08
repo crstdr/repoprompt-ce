@@ -1683,6 +1683,16 @@ final class AgentTabSession: ObservableObject {
         pendingCodexComputerUseActivation != nil
     }
 
+    /// Hard Computer Use wall for overseen->overseer messages. Treats pending activation,
+    /// arming request, active controller feature state, and Computer Use helper sessions as excluded.
+    var isExcludedFromOverseerMessages: Bool {
+        isCodexComputerUseArmed
+            || codexComputerUseArmingRequestID != nil
+            || codexControllerFeatureState?.computerUseEnabled == true
+            || purpose == AgentSession.computerUsePurpose
+            || computerUseHelperAttempt != nil
+    }
+
     var claudeController: (any NativeAgentRuntimeControlling)? {
         didSet {
             if oldValue.map({ ObjectIdentifier($0 as AnyObject) }) != claudeController.map({ ObjectIdentifier($0 as AnyObject) }) {

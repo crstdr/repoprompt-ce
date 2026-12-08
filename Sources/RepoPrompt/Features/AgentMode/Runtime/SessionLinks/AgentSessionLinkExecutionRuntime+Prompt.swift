@@ -800,6 +800,9 @@ extension AgentSessionLinkExecutionRuntime {
         } else {
             nil
         }
+        let requiredOverseerMessageOccurrence = session.oversight.pendingAutoWake.flatMap { attempt in
+            attempt.wakeID == effectiveID.autoWakeID ? attempt.requiredOverseerMessageOccurrence : nil
+        }
         return agentSessionLinkPromptClaimStore.claimOutcome(
             dispatchID: effectiveID,
             epoch: context.epoch,
@@ -808,6 +811,8 @@ extension AgentSessionLinkExecutionRuntime {
             locationLabelsByReference: locationLabelsByReference,
             allowsClaimlessAutoWake: periodicAttempt != nil,
             routineQuietMode: routineQuietMode,
+            requiredOverseerMessageOccurrence: requiredOverseerMessageOccurrence,
+            allowsOverseerMessages: !session.isExcludedFromOverseerMessages,
             decorateLocalInputs: { baseline in
                 #if DEBUG
                     if let decorate = self.test_agentSessionLinkLocalInputDecoration { return decorate(baseline) }
@@ -975,6 +980,21 @@ extension AgentSessionLinkExecutionRuntime {
                 if let managedProof = self.test_agentSessionLinkManagedMetadataProof { return await managedProof(observer, requirements) }
             #endif
             return await AgentSessionLinkRuntimeBridge.shared.proveManagedMetadata(observer: observer, requirements: requirements)
+        }, overseerMessageProof: { message in
+            guard self.sessions[session.tabID] === session,
+                  !session.isExcludedFromOverseerMessages
+            else { return false }
+            #if DEBUG
+                if let overseerProof = self.test_agentSessionLinkOverseerMessageProof {
+                    return await overseerProof(message) && !session.isExcludedFromOverseerMessages
+                }
+            #endif
+            let active = await AgentSessionLinkRuntimeBridge.shared.proveOverseerMessageLinkActive(
+                observer: message.observerEndpoint,
+                reference: message.reference,
+                source: message.sourceEndpoint
+            )
+            return active && self.sessions[session.tabID] === session && !session.isExcludedFromOverseerMessages
         }) { decoration in
             guard let observer = claim?.observerEndpoint,
                   self.sessions[session.tabID] === session else { return false }
@@ -1072,6 +1092,8 @@ extension AgentSessionLinkExecutionRuntime {
     ) async -> AgentSessionLinkProviderInputRelease.PeriodicQuietProof? {
         guard let producer = attempt.periodicProducerDispatchID,
               claim?.passive?.receipt.deliveredAttentionOccurrences.isEmpty != false,
+              claim?.overseerMessage == nil,
+              claim?.passive?.receipt.deliveredOverseerMessageOccurrences.isEmpty != false,
               let provider = session.quietLedger.provider(owner: owner), let mode = provider.quietMode
         else { return nil }
         let projection = mode == .selfNoopTool ? agentSessionLinkRunCatalogProjectionByEndpoint[attempt.observerEndpoint] : nil
@@ -1128,8 +1150,13 @@ extension AgentSessionLinkExecutionRuntime {
         }
         let finalized = preparedClaim ?? claim
         let provenMode = preparedClaim?.routineQuietMode
+        let allowsOverseerMessages = sessions[session.tabID] === session && !session.isExcludedFromOverseerMessages
         let released = AgentSessionLinkProviderInputRelease.handoff(
             original: finalized, proof: proof,
+            allowsOverseerMessages: allowsOverseerMessages,
+            isOverseerMessageStillAuthorized: { message in
+                self.overseerMessageLinkStillAuthorized(message, for: session)
+            },
             current: { self.agentSessionLinkPromptClaimOutcome(for: session, dispatchID: dispatchID, routineQuietMode: provenMode) },
             isPending: { self.agentSessionLinkPromptClaimStore.isPending($0) },
             consume: { decoration in
@@ -1149,6 +1176,8 @@ extension AgentSessionLinkExecutionRuntime {
         {
             if let periodicProof = proof.periodicQuiet, !released.mustAbortDispatch,
                released.claim?.passive?.receipt.deliveredAttentionOccurrences.isEmpty != false,
+               released.claim?.overseerMessage == nil,
+               released.claim?.passive?.receipt.deliveredOverseerMessageOccurrences.isEmpty != false,
                periodicQuietProofIsCurrent(periodicProof, for: session, attempt: attempt)
             {
                 session.quietLedger.recordPhysicalDispatch(
@@ -1186,8 +1215,55 @@ extension AgentSessionLinkExecutionRuntime {
         let isCurrent = claim.map {
             agentSessionLinkCanReuseAcceptedPromptClaim($0, for: session, dispatchID: $0.dispatchID)
         } ?? false
+        let allowsOverseerMessages = sessions[session.tabID] === session && !session.isExcludedFromOverseerMessages
         return AgentSessionLinkProviderInputRelease.handoffAcceptedReplay(
-            claim, proof: proof, isCurrent: isCurrent, requiresLaneBatch: requiresLaneBatch
+            claim, proof: proof, isCurrent: isCurrent, requiresLaneBatch: requiresLaneBatch,
+            allowsOverseerMessages: allowsOverseerMessages,
+            isOverseerMessageStillAuthorized: { message in
+                self.overseerMessageLinkStillAuthorized(message, for: session)
+            }
+        )
+    }
+
+    private func overseerMessageLinkStillAuthorized(
+        _ message: AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent,
+        for session: TabSession
+    ) -> Bool {
+        guard commands.isAvailable(),
+              sessions[session.tabID] === session,
+              !session.isExcludedFromOverseerMessages,
+              let context = agentSessionLinkPromptContext(for: session),
+              context.epoch.allowsSupplement,
+              context.epoch.endpoint == message.observerEndpoint
+        else {
+            return false
+        }
+        return context.inventory.items.contains {
+            $0.targetSessionID == message.sourceEndpoint.sessionID && $0.reference == message.reference
+        }
+    }
+
+    /// Actual bounded rendered size of the next eligible pending overseer message for `session`,
+    /// or `0` when none is pending or Computer Use excludes messages.
+    func pendingOverseerMessageRenderedBytes(
+        for session: TabSession,
+        requiredOccurrence: AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity? = nil
+    ) -> Int {
+        guard !session.isExcludedFromOverseerMessages,
+              let context = agentSessionLinkPromptContext(for: session),
+              let passive = context.passiveNotices,
+              passive.isEnabled, passive.isDeliverable
+        else { return 0 }
+        let selected: AgentSessionLinkPassiveStatusNotices.PendingOverseerMessage? =
+            if let requiredOccurrence {
+                passive.overseerMessages.first { $0.occurrence == requiredOccurrence }
+            } else {
+                passive.overseerMessages.first
+            }
+        guard let selected else { return 0 }
+        return min(
+            AgentSessionLinkPrompts.overseerMessageBlock(selected).utf8.count,
+            AgentSessionLinkPrompts.maximumOverseerMessageRenderedBytes
         )
     }
 

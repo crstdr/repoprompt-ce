@@ -1643,7 +1643,8 @@ final class ACPIntegratedAgentModeRunner {
             let outbound = released?.message(agentMessage) ?? agentMessage
             let carriesSwitchHandover = session.pendingHandoff.providerSwitchDelivery == .sending
                 && session.pendingHandoff.isStagedForSend && session.pendingHandoff.providerSwitchAcceptedID == nil
-            let maximumTextBytes = runRequest.agentKind == .antigravity && carriesSwitchHandover
+            let maximumTextBytes = runRequest.agentKind == .antigravity
+                && (carriesSwitchHandover || released?.claim?.overseerMessage != nil)
                 ? AgentProviderHandover.antigravityMaximumPromptBytes : nil
             phase = .providerDispatch
             dispatchObservation?.beginAttempt()

@@ -576,6 +576,9 @@ struct AgentSessionLinkPromptRenderRequest {
     /// Initial idle-follow-up routine qualification, never a copy-emission switch on its own.
     let routineQuietMode: AgentQuietCheckInMode?
     let providerContext: AgentSessionLinkPromptProviderContext
+    /// Exact overseer message occurrence required by a message-admitted wake, or `nil` to select
+    /// the oldest eligible pending message deterministically.
+    let requiredOverseerMessageOccurrence: AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity?
 
     init(
         membershipKind: AgentSessionLinkPromptSupplementKind?,
@@ -584,7 +587,8 @@ struct AgentSessionLinkPromptRenderRequest {
         toolReference: String = MCPWindowToolName.agentSessionLink,
         laneGuidanceMode: AgentSessionLinkPrompts.LaneGuidanceMode = .full,
         routineQuietMode: AgentQuietCheckInMode? = nil,
-        providerContext: AgentSessionLinkPromptProviderContext = .unselected
+        providerContext: AgentSessionLinkPromptProviderContext = .unselected,
+        requiredOverseerMessageOccurrence: AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity? = nil
     ) {
         self.membershipKind = membershipKind
         self.inventory = inventory
@@ -593,6 +597,7 @@ struct AgentSessionLinkPromptRenderRequest {
         self.laneGuidanceMode = laneGuidanceMode
         self.routineQuietMode = routineQuietMode
         self.providerContext = providerContext
+        self.requiredOverseerMessageOccurrence = requiredOverseerMessageOccurrence
     }
 }
 
@@ -611,6 +616,8 @@ struct AgentSessionLinkPromptRenderResult {
         let entries: [AgentSessionLinkPassiveStatusNotices.PendingEntry]
         /// Attention requests actually rendered into `fragment`, including immutable occurrences.
         let attentionRequests: [AgentSessionLinkPassiveStatusNotices.PendingAttentionRequest]
+        /// At most one overseen-session message actually rendered into `fragment`.
+        let overseerMessage: AgentSessionLinkPassiveStatusNotices.PendingOverseerMessage?
         /// The absolute producer-side overflow watermark the rendered envelope accounted for. Never
         /// the displayed omitted delta, which cannot be acknowledged without under-counting.
         let overflowProducedThrough: UInt64
@@ -621,31 +628,43 @@ struct AgentSessionLinkPromptRenderResult {
         /// acknowledged, while this says whether *this* envelope showed a nonzero omitted count.
         /// Only the renderer knows that, and only the local display sentence consumes it.
         let includesUnattributedOverflow: Bool
+        /// Whether the `<repoprompt_session_oversight_status_changes>` envelope (and its lane
+        /// guidance) was actually rendered. False for a message-only render.
+        let renderedStatusEnvelope: Bool
 
         init(
             entries: [AgentSessionLinkPassiveStatusNotices.PendingEntry],
             attentionRequests: [AgentSessionLinkPassiveStatusNotices.PendingAttentionRequest] = [],
+            overseerMessage: AgentSessionLinkPassiveStatusNotices.PendingOverseerMessage? = nil,
             overflowProducedThrough: UInt64,
-            includesUnattributedOverflow: Bool
+            includesUnattributedOverflow: Bool,
+            renderedStatusEnvelope: Bool = true
         ) {
             self.entries = entries
             self.attentionRequests = attentionRequests
+            self.overseerMessage = overseerMessage
             self.overflowProducedThrough = overflowProducedThrough
             self.includesUnattributedOverflow = includesUnattributedOverflow
+            self.renderedStatusEnvelope = renderedStatusEnvelope
         }
     }
 
     let fragment: String
+    /// Typed fragment without the independent overseer message block (or `nil` if no overseer
+    /// message was rendered or if the fragment had only the overseer message).
+    let fragmentWithoutOverseerMessage: String?
     /// The passive component of `fragment`, or `nil` when the render carried none at all.
     let passiveBatch: RenderedPassiveBatch?
     let routineQuietMode: AgentQuietCheckInMode?
 
     init(
         fragment: String,
+        fragmentWithoutOverseerMessage: String? = nil,
         passiveBatch: RenderedPassiveBatch? = nil,
         routineQuietMode: AgentQuietCheckInMode? = nil
     ) {
         self.fragment = fragment
+        self.fragmentWithoutOverseerMessage = fragmentWithoutOverseerMessage
         self.passiveBatch = passiveBatch
         self.routineQuietMode = routineQuietMode
     }
@@ -706,6 +725,19 @@ struct AgentSessionLinkOutboundPromptClaim: Hashable {
         /// lookup would say the turn had delivered.
         let displayAttribution: AgentLaneUpdateDisplayAttribution?
         var deliveredAttentionLinks: [DeliveredAttentionLink] = []
+        var deliveredOverseerMessageLinks: [DeliveredAttentionLink] = []
+        var renderedStatusEnvelope: Bool = true
+    }
+
+    struct OverseerMessageComponent: Hashable {
+        let occurrence: AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity
+        let sourceEndpoint: DomainAgentSessionLinkEndpointIdentity
+        let observerEndpoint: DomainAgentSessionLinkEndpointIdentity
+        let renderedBytes: Int
+
+        var reference: DomainAgentSessionLinkReference {
+            occurrence.reference
+        }
     }
 
     struct DeliveredAttentionLink: Hashable {
@@ -739,6 +771,12 @@ struct AgentSessionLinkOutboundPromptClaim: Hashable {
     /// Inventory wording actually rendered; nil for closing notices and passive-only claims.
     let inventoryGuidanceRevision: UInt64?
     let fragment: String
+    /// Typed fragment without the independent overseer message block, retained so release/replay
+    /// fences can strip an ineligible overseer message without string parsing or losing ordinary
+    /// membership/status/attention content.
+    let fragmentWithoutOverseerMessage: String?
+    /// Exact overseer message rendered in `fragment`, if any.
+    let overseerMessage: OverseerMessageComponent?
     var localInput: AgentSessionLinkLocalInputDecoration?
     /// Exact rendered subset only; deferred rows impose no disclosure requirement.
     var managedMetadataRequirements: [DomainAgentSessionManagedObservationRequirement] = []
@@ -747,6 +785,59 @@ struct AgentSessionLinkOutboundPromptClaim: Hashable {
     var baselineOnly: Self {
         var copy = self
         copy.localInput = nil
+        return copy
+    }
+
+    /// Removes the rendered overseer message and its receipt while preserving any remaining
+    /// membership or passive status/attention content. Returns `nil` when nothing remains.
+    var strippingOverseerMessage: Self? {
+        guard overseerMessage != nil else { return self }
+        let strippedPassive: PassiveStatusComponent? = passive.flatMap { current in
+            let remainingReceipt = AgentSessionLinkPassiveStatusNotices.Receipt(
+                queueEpoch: current.receipt.queueEpoch,
+                queueRevision: current.receipt.queueRevision,
+                deliveredStatuses: current.receipt.deliveredStatuses,
+                deliveredAttentionOccurrences: current.receipt.deliveredAttentionOccurrences,
+                deliveredOverseerMessageOccurrences: [],
+                overflowProducedThrough: current.receipt.overflowProducedThrough
+            )
+            let hasRemaining = !remainingReceipt.deliveredStatuses.isEmpty
+                || !remainingReceipt.deliveredAttentionOccurrences.isEmpty
+                || current.includesUnattributedOverflow
+            guard hasRemaining else { return nil }
+            return PassiveStatusComponent(
+                observerEndpoint: current.observerEndpoint,
+                receipt: remainingReceipt,
+                includesUnattributedOverflow: current.includesUnattributedOverflow,
+                guidanceRevision: current.guidanceRevision,
+                displayAttribution: current.displayAttribution,
+                deliveredAttentionLinks: current.deliveredAttentionLinks,
+                deliveredOverseerMessageLinks: [],
+                renderedStatusEnvelope: current.renderedStatusEnvelope
+            )
+        }
+        guard membership != nil || strippedPassive != nil,
+              let strippedFragment = fragmentWithoutOverseerMessage,
+              !strippedFragment.isEmpty
+        else {
+            return nil
+        }
+        var copy = Self(
+            observerSessionID: observerSessionID,
+            dispatchID: dispatchID,
+            epochToken: epochToken,
+            membership: membership,
+            passiveQueue: passiveQueue,
+            passive: strippedPassive,
+            laneGuidanceMode: laneGuidanceMode,
+            inventoryGuidanceRevision: inventoryGuidanceRevision,
+            fragment: strippedFragment,
+            fragmentWithoutOverseerMessage: nil,
+            overseerMessage: nil,
+            observerEndpoint: observerEndpoint,
+            routineQuietMode: routineQuietMode
+        )
+        copy.managedMetadataRequirements = managedMetadataRequirements
         return copy
     }
 
@@ -766,6 +857,8 @@ struct AgentSessionLinkOutboundPromptClaim: Hashable {
         laneGuidanceMode: AgentSessionLinkPrompts.LaneGuidanceMode? = nil,
         inventoryGuidanceRevision: UInt64? = nil,
         fragment: String,
+        fragmentWithoutOverseerMessage: String? = nil,
+        overseerMessage: OverseerMessageComponent? = nil,
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity? = nil,
         routineQuietMode: AgentQuietCheckInMode? = nil
     ) {
@@ -778,6 +871,8 @@ struct AgentSessionLinkOutboundPromptClaim: Hashable {
         self.laneGuidanceMode = laneGuidanceMode
         self.inventoryGuidanceRevision = inventoryGuidanceRevision
         self.fragment = fragment
+        self.fragmentWithoutOverseerMessage = fragmentWithoutOverseerMessage
+        self.overseerMessage = overseerMessage
         self.observerEndpoint = observerEndpoint
         self.routineQuietMode = routineQuietMode
     }
@@ -1095,6 +1190,8 @@ final class AgentSessionLinkOutboundPromptClaimStore {
         let laneGuidanceMode: AgentSessionLinkPrompts.LaneGuidanceMode?
         let inventoryGuidanceRevision: UInt64?
         let routineQuietMode: AgentQuietCheckInMode?
+        let requiredOverseerMessageOccurrence: AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity?
+        let allowsOverseerMessages: Bool
 
         init(
             membershipKind: AgentSessionLinkPromptSupplementKind?,
@@ -1102,7 +1199,9 @@ final class AgentSessionLinkOutboundPromptClaimStore {
             passiveNotices: AgentSessionLinkPassiveStatusNotices.Snapshot?,
             laneGuidanceMode: AgentSessionLinkPrompts.LaneGuidanceMode?,
             inventoryGuidanceRevision: UInt64?,
-            routineQuietMode: AgentQuietCheckInMode?
+            routineQuietMode: AgentQuietCheckInMode?,
+            requiredOverseerMessageOccurrence: AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity? = nil,
+            allowsOverseerMessages: Bool = true
         ) {
             membershipRevision = membershipKind == nil ? nil : inventory.linkSetRevision
             self.membershipKind = membershipKind
@@ -1115,15 +1214,23 @@ final class AgentSessionLinkOutboundPromptClaimStore {
             self.laneGuidanceMode = laneGuidanceMode
             self.inventoryGuidanceRevision = inventoryGuidanceRevision
             self.routineQuietMode = routineQuietMode
+            self.requiredOverseerMessageOccurrence = requiredOverseerMessageOccurrence
+            self.allowsOverseerMessages = allowsOverseerMessages
         }
 
-        init(_ claim: AgentSessionLinkOutboundPromptClaim) {
+        init(
+            _ claim: AgentSessionLinkOutboundPromptClaim,
+            requiredOverseerMessageOccurrence: AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity? = nil,
+            allowsOverseerMessages: Bool = true
+        ) {
             membershipRevision = claim.membership?.linkSetRevision
             membershipKind = claim.membership?.kind
             passiveQueue = claim.passiveQueue
             laneGuidanceMode = claim.laneGuidanceMode
             inventoryGuidanceRevision = claim.inventoryGuidanceRevision
             routineQuietMode = claim.routineQuietMode
+            self.requiredOverseerMessageOccurrence = requiredOverseerMessageOccurrence
+            self.allowsOverseerMessages = allowsOverseerMessages
         }
     }
 
@@ -1169,6 +1276,8 @@ final class AgentSessionLinkOutboundPromptClaimStore {
         locationLabelsByReference: [DomainAgentSessionLinkReference: String] = [:],
         allowsClaimlessAutoWake: Bool = false,
         routineQuietMode: AgentQuietCheckInMode? = nil,
+        requiredOverseerMessageOccurrence: AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity? = nil,
+        allowsOverseerMessages: Bool = true,
         decorateLocalInputs: (AgentSessionLinkPromptRenderResult) -> AgentSessionLinkLocalInputDecoration? = { _ in nil },
         inventoryGuidanceRevision: UInt64 = AgentSessionLinkPrompts.currentInventoryGuidanceRevision,
         render: (AgentSessionLinkPromptRenderRequest) -> AgentSessionLinkPromptRenderResult
@@ -1210,7 +1319,8 @@ final class AgentSessionLinkOutboundPromptClaimStore {
         let passiveBatch = Self.deliverablePassiveBatch(
             passiveNotices,
             epoch: epoch,
-            inventory: inventory
+            inventory: inventory,
+            allowsOverseerMessages: allowsOverseerMessages
         )
         guard membershipKind != nil || passiveBatch != nil else {
             // Nothing owed: drop any claim still parked against this dispatch so a superseded
@@ -1238,10 +1348,20 @@ final class AgentSessionLinkOutboundPromptClaimStore {
             passiveNotices: passiveBatch,
             laneGuidanceMode: laneGuidanceMode,
             inventoryGuidanceRevision: membershipKind == .inventory ? inventoryGuidanceRevision : nil,
-            routineQuietMode: routineQuietMode
+            routineQuietMode: routineQuietMode,
+            requiredOverseerMessageOccurrence: requiredOverseerMessageOccurrence,
+            allowsOverseerMessages: allowsOverseerMessages
         )
 
-        if let existing = state.pending[dispatchID], ClaimFingerprint(existing) == fingerprint {
+        if let existing = state.pending[dispatchID],
+           ClaimFingerprint(
+               existing,
+               requiredOverseerMessageOccurrence: requiredOverseerMessageOccurrence,
+               allowsOverseerMessages: allowsOverseerMessages
+           ) == fingerprint,
+           allowsOverseerMessages || existing.overseerMessage == nil,
+           requiredOverseerMessageOccurrence == nil || existing.overseerMessage?.occurrence == requiredOverseerMessageOccurrence
+        {
             state.recordPossibleDelivery(of: existing)
             return .claimed(existing)
         }
@@ -1260,17 +1380,24 @@ final class AgentSessionLinkOutboundPromptClaimStore {
                 toolReference: epoch.toolReference,
                 laneGuidanceMode: laneGuidanceMode ?? .full,
                 routineQuietMode: routineQuietMode,
-                providerContext: epoch.providerContext
+                providerContext: epoch.providerContext,
+                requiredOverseerMessageOccurrence: requiredOverseerMessageOccurrence
             ))
             state.renderedFingerprint = fingerprint
             state.renderedResult = rendered
         }
         guard !requiresLaneBatch || rendered.passiveBatch != nil else {
             if routineQuietMode != nil, let reserved = state.pending[dispatchID],
-               ClaimFingerprint(reserved) == ClaimFingerprint(
+               ClaimFingerprint(
+                   reserved,
+                   requiredOverseerMessageOccurrence: requiredOverseerMessageOccurrence,
+                   allowsOverseerMessages: allowsOverseerMessages
+               ) == ClaimFingerprint(
                    membershipKind: membershipKind, inventory: inventory, passiveNotices: passiveBatch,
                    laneGuidanceMode: laneGuidanceMode, inventoryGuidanceRevision: fingerprint.inventoryGuidanceRevision,
-                   routineQuietMode: nil
+                   routineQuietMode: nil,
+                   requiredOverseerMessageOccurrence: requiredOverseerMessageOccurrence,
+                   allowsOverseerMessages: allowsOverseerMessages
                )
             {
                 // An optional hint cannot destroy the same valid ordinary reservation.
@@ -1284,14 +1411,26 @@ final class AgentSessionLinkOutboundPromptClaimStore {
             return .requiredLaneBatchUnavailable
         }
 
-        let effectiveRoutineQuietCheckIn = rendered.passiveBatch?.attentionRequests.isEmpty == true && rendered.routineQuietMode == routineQuietMode ? routineQuietMode : nil
+        let effectiveRoutineQuietCheckIn = rendered.passiveBatch?.attentionRequests.isEmpty == true
+            && rendered.passiveBatch?.overseerMessage == nil
+            && rendered.routineQuietMode == routineQuietMode ? routineQuietMode : nil
         let reuseFingerprint = ClaimFingerprint(
             membershipKind: membershipKind, inventory: inventory, passiveNotices: passiveBatch,
             laneGuidanceMode: laneGuidanceMode,
             inventoryGuidanceRevision: fingerprint.inventoryGuidanceRevision,
-            routineQuietMode: effectiveRoutineQuietCheckIn
+            routineQuietMode: effectiveRoutineQuietCheckIn,
+            requiredOverseerMessageOccurrence: requiredOverseerMessageOccurrence,
+            allowsOverseerMessages: allowsOverseerMessages
         )
-        if let existing = state.pending[dispatchID], ClaimFingerprint(existing) == reuseFingerprint {
+        if let existing = state.pending[dispatchID],
+           ClaimFingerprint(
+               existing,
+               requiredOverseerMessageOccurrence: requiredOverseerMessageOccurrence,
+               allowsOverseerMessages: allowsOverseerMessages
+           ) == reuseFingerprint,
+           allowsOverseerMessages || existing.overseerMessage == nil,
+           requiredOverseerMessageOccurrence == nil || existing.overseerMessage?.occurrence == requiredOverseerMessageOccurrence
+        {
             state.recordPossibleDelivery(of: existing)
             return .claimed(existing)
         }
@@ -1299,7 +1438,17 @@ final class AgentSessionLinkOutboundPromptClaimStore {
         // The renderer is the authority on visible membership: the receipt names exactly its chosen
         // subset, so deferred offered rows stay queued while accepted visible rows can make progress.
         var passiveComponent: AgentSessionLinkOutboundPromptClaim.PassiveStatusComponent?
+        var overseerMessageComponent: AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent?
         if let passiveBatch, let renderedPassive = rendered.passiveBatch {
+            let deliveredMessages = renderedPassive.overseerMessage.map { [$0] } ?? []
+            if let message = renderedPassive.overseerMessage {
+                overseerMessageComponent = AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent(
+                    occurrence: message.occurrence,
+                    sourceEndpoint: message.sourceEndpoint,
+                    observerEndpoint: message.observerEndpoint,
+                    renderedBytes: AgentSessionLinkPrompts.overseerMessageBlock(message).utf8.count
+                )
+            }
             passiveComponent = AgentSessionLinkOutboundPromptClaim.PassiveStatusComponent(
                 observerEndpoint: epoch.endpoint,
                 receipt: AgentSessionLinkPassiveStatusNotices.Receipt(
@@ -1309,6 +1458,7 @@ final class AgentSessionLinkOutboundPromptClaimStore {
                         AgentSessionLinkPassiveStatusNotices.DeliveredStatus.init
                     ),
                     deliveredAttentionOccurrences: renderedPassive.attentionRequests.map(\.occurrence),
+                    deliveredOverseerMessageOccurrences: deliveredMessages.map(\.occurrence),
                     overflowProducedThrough: renderedPassive.overflowProducedThrough
                 ),
                 includesUnattributedOverflow: renderedPassive.includesUnattributedOverflow,
@@ -1323,7 +1473,11 @@ final class AgentSessionLinkOutboundPromptClaimStore {
                 ),
                 deliveredAttentionLinks: renderedPassive.attentionRequests.map {
                     .init(reference: $0.reference, targetSessionID: $0.targetSessionID)
-                }
+                },
+                deliveredOverseerMessageLinks: deliveredMessages.map {
+                    .init(reference: $0.reference, targetSessionID: $0.sourceSessionID)
+                },
+                renderedStatusEnvelope: renderedPassive.renderedStatusEnvelope
             )
         }
 
@@ -1343,6 +1497,8 @@ final class AgentSessionLinkOutboundPromptClaimStore {
             laneGuidanceMode: laneGuidanceMode,
             inventoryGuidanceRevision: fingerprint.inventoryGuidanceRevision,
             fragment: rendered.fragment,
+            fragmentWithoutOverseerMessage: rendered.fragmentWithoutOverseerMessage,
+            overseerMessage: overseerMessageComponent,
             observerEndpoint: epoch.endpoint,
             routineQuietMode: effectiveRoutineQuietCheckIn
         )
@@ -1463,35 +1619,61 @@ final class AgentSessionLinkOutboundPromptClaimStore {
     private static func deliverablePassiveBatch(
         _ snapshot: AgentSessionLinkPassiveStatusNotices.Snapshot?,
         epoch: AgentSessionLinkPromptEpoch,
-        inventory: AgentSessionLinkPromptInventory
+        inventory: AgentSessionLinkPromptInventory,
+        allowsOverseerMessages: Bool = true
     ) -> AgentSessionLinkPassiveStatusNotices.Snapshot? {
         guard let snapshot,
               epoch.allowsSupplement,
               snapshot.observerEndpoint == epoch.endpoint,
               snapshot.isEnabled,
               snapshot.isDeliverable,
-              snapshot.hasDeliverableContent,
               !inventory.isEmpty,
               snapshot.linkSetRevision == inventory.linkSetRevision
         else { return nil }
+        let filteredMessages = allowsOverseerMessages ? snapshot.overseerMessages : []
+        let effectiveSnapshot = filteredMessages.count == snapshot.overseerMessages.count
+            ? snapshot
+            : AgentSessionLinkPassiveStatusNotices.Snapshot(
+                observerEndpoint: snapshot.observerEndpoint,
+                queueEpoch: snapshot.queueEpoch,
+                queueRevision: snapshot.queueRevision,
+                linkSetRevision: snapshot.linkSetRevision,
+                isEnabled: snapshot.isEnabled,
+                isDeliverable: snapshot.isDeliverable,
+                entries: snapshot.entries,
+                attentionRequests: snapshot.attentionRequests,
+                overseerMessages: filteredMessages,
+                unacknowledgedOverflowCount: snapshot.unacknowledgedOverflowCount,
+                overflowProduced: snapshot.overflowProduced,
+                autoWakeLanes: snapshot.autoWakeLanes
+            )
+        guard effectiveSnapshot.hasDeliverableContent else { return nil }
         /// A stale managed-bearing snapshot cannot ride a downgraded grant even before proof.
         func permitsMetadata(_ metadata: AgentSessionLinkPassiveStatusNotices.ManagedMetadata?, reference: DomainAgentSessionLinkReference, sessionID: UUID) -> Bool {
             metadata == nil || inventory.items.contains {
                 $0.reference == reference && $0.targetSessionID == sessionID && $0.capabilityNames.contains("manage")
             }
         }
-        guard snapshot.entries.allSatisfy({ permitsMetadata($0.managedMetadata, reference: $0.reference, sessionID: $0.targetSessionID) }),
-              snapshot.attentionRequests.allSatisfy({ permitsMetadata($0.managedMetadata, reference: $0.reference, sessionID: $0.targetSessionID) }) else { return nil }
+        guard effectiveSnapshot.entries.allSatisfy({ permitsMetadata($0.managedMetadata, reference: $0.reference, sessionID: $0.targetSessionID) }),
+              effectiveSnapshot.attentionRequests.allSatisfy({ permitsMetadata($0.managedMetadata, reference: $0.reference, sessionID: $0.targetSessionID) }) else { return nil }
         let granted = Set(inventory.items.map(\.targetSessionID))
-        guard snapshot.entries.allSatisfy({ granted.contains($0.targetSessionID) }) else { return nil }
-        guard snapshot.attentionRequests.allSatisfy({ request in
-            request.occurrence.queueEpoch == snapshot.queueEpoch
+        guard effectiveSnapshot.entries.allSatisfy({ granted.contains($0.targetSessionID) }) else { return nil }
+        guard effectiveSnapshot.attentionRequests.allSatisfy({ request in
+            request.occurrence.queueEpoch == effectiveSnapshot.queueEpoch
                 && inventory.items.contains(where: {
                     $0.targetSessionID == request.targetSessionID
                         && $0.reference == request.reference
                 })
         }) else { return nil }
-        return snapshot
+        guard effectiveSnapshot.overseerMessages.allSatisfy({ message in
+            message.occurrence.queueEpoch == effectiveSnapshot.queueEpoch
+                && message.observerEndpoint == epoch.endpoint
+                && inventory.items.contains(where: {
+                    $0.targetSessionID == message.sourceSessionID
+                        && $0.reference == message.reference
+                })
+        }) else { return nil }
+        return effectiveSnapshot
     }
 
     /// Releases the claim parked against a definitively terminal logical dispatch.
@@ -1534,7 +1716,8 @@ final class AgentSessionLinkOutboundPromptClaimStore {
         // actually reached the provider, so a failed or budget-omitted render leaves the full block
         // owed. Two claims rendered before the first acceptance may both carry it — harmless
         // duplication, deliberately preferred over a lease.
-        if let laneRevision = claim.passive?.guidanceRevision {
+        if let passive = claim.passive, passive.renderedStatusEnvelope {
+            let laneRevision = passive.guidanceRevision
             state.lastAcceptedLaneGuidanceRevision = max(
                 state.lastAcceptedLaneGuidanceRevision ?? laneRevision,
                 laneRevision

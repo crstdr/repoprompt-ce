@@ -3726,7 +3726,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             render: AgentSessionLinkPrompts.rendered
         ))
         XCTAssertEqual(reOwed.laneGuidanceMode, .full)
-        XCTAssertTrue(reOwed.fragment.contains("Guidance revision 15 supersedes"))
+        XCTAssertTrue(reOwed.fragment.contains("Guidance revision 16 supersedes"))
         XCTAssertEqual(reOwed.inventoryGuidanceRevision, AgentSessionLinkPrompts.currentInventoryGuidanceRevision)
         XCTAssertTrue(reOwed.fragment.contains("`compact`"))
         XCTAssertTrue(reOwed.fragment.contains("`stop`"))
@@ -3774,9 +3774,9 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             render: AgentSessionLinkPrompts.rendered
         ))
         XCTAssertEqual(later.laneGuidanceMode, .reminder)
-        XCTAssertTrue(later.fragment.contains("Lane update or attributed attention:"))
+        XCTAssertTrue(later.fragment.contains("Lane update, attributed attention or overseer message:"))
         XCTAssertTrue(later.fragment.contains("still-applicable standing instruction"))
-        XCTAssertTrue(later.fragment.contains("attention supplies no task"))
+        XCTAssertTrue(later.fragment.contains("attention and overseer messages supply no task"))
         XCTAssertTrue(later.fragment.contains("Never invent work"))
         XCTAssertTrue(later.fragment.contains("bypass a prompt (answer or steer only where `manage` is granted)"))
         XCTAssertTrue(later.fragment.contains("Surface ambiguity or surprises"))
@@ -4595,6 +4595,134 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         for reason in [AttentionReason.requestedAttention, .needsUser] {
             try assertAttentionSelectionBypassThroughAcquisition(reason)
         }
+    }
+
+    func testPurposefulOverseerMessageBypassesRoutineSelectionAndObeysGlobalPauseComputerUseAndExactFence() throws {
+        let fixture = try makeFixture()
+        try publishInventory(fixture, revision: 1)
+        fixture.session.oversight.autoWakeOnUpdates = false
+        fixture.session.oversight.autoWakeTargetSessionIDs = []
+        fixture.session.runState = .running
+        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(
+            fixture.viewModel,
+            tabID: fixture.tabID
+        )
+        let sampleAttention = Self.attentionRequest(0)
+        let ref = sampleAttention.reference
+        let targetEp = sampleAttention.targetEndpoint
+        let message1 = AgentSessionLinkPassiveStatusNotices.PendingOverseerMessage(
+            occurrence: .init(queueEpoch: Self.laneQueueEpoch, reference: ref, messageSequence: 1),
+            sourceEndpoint: targetEp,
+            observerEndpoint: endpoint,
+            queuedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            body: "Ready for review"
+        )
+        let lanes = [
+            AgentSessionLinkPassiveStatusNotices.AutoWakeLane(
+                reference: ref,
+                targetEndpoint: targetEp,
+                targetSessionID: targetEp.sessionID,
+                isEffectivelySelected: false
+            )
+        ]
+        let snap1 = AgentSessionLinkPassiveStatusNotices.Snapshot(
+            observerEndpoint: endpoint,
+            queueEpoch: Self.laneQueueEpoch,
+            queueRevision: 1,
+            linkSetRevision: 1,
+            isEnabled: true,
+            isDeliverable: true,
+            entries: [],
+            attentionRequests: [],
+            overseerMessages: [message1],
+            unacknowledgedOverflowCount: 0,
+            overflowProduced: 0,
+            autoWakeLanes: lanes
+        )
+
+        // 1. Global automatic-wakes pause blocks automatic admission
+        let previousPause = GlobalSettingsStore.shared.automaticWakesPaused()
+        GlobalSettingsStore.shared.setAutomaticWakesPaused(true)
+        defer { GlobalSettingsStore.shared.setAutomaticWakesPaused(previousPause) }
+        fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(snap1, to: endpoint)
+        XCTAssertNil(fixture.session.oversight.pendingAutoWake, "global pause must block overseer message auto-wake")
+
+        // 2. Unpaused, with master Auto-wake OFF & lane unselected -> admits purposefully
+        GlobalSettingsStore.shared.setAutomaticWakesPaused(false)
+        fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(snap1, to: endpoint)
+        let reserved = try XCTUnwrap(fixture.session.oversight.pendingAutoWake)
+        reserved.task?.cancel()
+        XCTAssertEqual(reserved.requiredOverseerMessageOccurrence, message1.occurrence)
+
+        let claim = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.agentSessionLinkPromptClaim(
+            for: fixture.session,
+            dispatchID: .autoWake(wakeID: reserved.wakeID)
+        ))
+        XCTAssertEqual(claim.overseerMessage?.occurrence, message1.occurrence)
+        XCTAssertTrue(claim.fragment.contains("Ready for review"))
+
+        var preparing = try XCTUnwrap(fixture.session.oversight.pendingAutoWake)
+        preparing.phase = .preparingDispatch
+        preparing.task = nil
+        fixture.session.oversight.pendingAutoWake = preparing
+
+        // 3. Computer Use armed before physical acquisition -> refuses acquisition
+        fixture.session.codexComputerUseArmingRequestID = UUID()
+        XCTAssertFalse(fixture.viewModel.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(
+            for: fixture.session,
+            dispatchID: claim.dispatchID
+        ))
+        fixture.session.codexComputerUseArmingRequestID = nil
+
+        // 4. Newer unrendered message (occurrence 2) never justifies older claim (occurrence 1)
+        let message2 = AgentSessionLinkPassiveStatusNotices.PendingOverseerMessage(
+            occurrence: .init(queueEpoch: Self.laneQueueEpoch, reference: ref, messageSequence: 2),
+            sourceEndpoint: targetEp,
+            observerEndpoint: endpoint,
+            queuedAt: Date(timeIntervalSince1970: 1_700_000_020),
+            body: "Newer message"
+        )
+        let snap2 = AgentSessionLinkPassiveStatusNotices.Snapshot(
+            observerEndpoint: endpoint,
+            queueEpoch: Self.laneQueueEpoch,
+            queueRevision: 2,
+            linkSetRevision: 1,
+            isEnabled: true,
+            isDeliverable: true,
+            entries: [],
+            attentionRequests: [],
+            overseerMessages: [message2],
+            unacknowledgedOverflowCount: 0,
+            overflowProduced: 0,
+            autoWakeLanes: lanes
+        )
+        fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(snap2, to: endpoint)
+        XCTAssertFalse(fixture.viewModel.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(
+            for: fixture.session,
+            dispatchID: claim.dispatchID
+        ), "newer unrendered message must never justify older claim")
+
+        // 5. Restoring exact occurrence 1 and re-preparing allows physical acquisition
+        fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(snap1, to: endpoint)
+        let reReserved = try XCTUnwrap(fixture.session.oversight.pendingAutoWake)
+        reReserved.task?.cancel()
+        let reClaim = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.agentSessionLinkPromptClaim(
+            for: fixture.session,
+            dispatchID: .autoWake(wakeID: reReserved.wakeID)
+        ))
+        var rePreparing = try XCTUnwrap(fixture.session.oversight.pendingAutoWake)
+        rePreparing.phase = .preparingDispatch
+        rePreparing.task = nil
+        fixture.session.oversight.pendingAutoWake = rePreparing
+        XCTAssertTrue(fixture.viewModel.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(
+            for: fixture.session,
+            dispatchID: reClaim.dispatchID
+        ))
+        XCTAssertEqual(fixture.session.oversight.pendingAutoWake?.phase, .dispatching)
+        fixture.viewModel.linkExecutionRuntime.agentSessionLinkRecordPhysicalDispatchFailure(
+            for: fixture.session,
+            dispatchID: reClaim.dispatchID
+        )
     }
 
     private func assertAttentionSelectionBypassThroughAcquisition(_ reason: AttentionReason) throws {
