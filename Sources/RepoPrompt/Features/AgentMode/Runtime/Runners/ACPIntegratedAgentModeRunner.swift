@@ -1885,13 +1885,14 @@ final class ACPIntegratedAgentModeRunner {
                 activeLedger.noteInitialPromptWritten(provenance: initialProvenance)
             }
         }
+        let carriesSwitchHandover = session.pendingHandoff.providerSwitchDelivery == .sending
+            && session.pendingHandoff.isStagedForSend && session.pendingHandoff.providerSwitchAcceptedID == nil
         do {
             let oracle = carry.exactNote ? nil : session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
             defer { session.oracleBackgroundAwareness.release(oracle) }
             let outbound = released?.message(agentMessage) ?? agentMessage
-            let carriesSwitchHandover = session.pendingHandoff.providerSwitchDelivery == .sending
-                && session.pendingHandoff.isStagedForSend && session.pendingHandoff.providerSwitchAcceptedID == nil
-            let maximumTextBytes = runRequest.agentKind == .antigravity && carriesSwitchHandover
+            let maximumTextBytes = runRequest.agentKind == .antigravity
+                && (carriesSwitchHandover || released?.claim?.overseerMessage != nil)
                 ? AgentProviderHandover.antigravityMaximumPromptBytes : nil
             phase = .providerDispatch
             dispatchObservation?.beginAttempt()
@@ -1925,14 +1926,19 @@ final class ACPIntegratedAgentModeRunner {
                 hooks.bindingObservation.updateBindings(session)
             }
             hooks.providerInput.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, oversightDispatch)
-            let recover = startOutcome?.recoverUnwrittenProviderSwitch
-            startOutcome?.recoverUnwrittenProviderSwitch = nil
-            if let recover {
-                await recover(oversightDispatch)
-            } else {
-                await hooks.providerInput.recoverUnwrittenProviderSwitch(session, oversightDispatch)
+            if carriesSwitchHandover {
+                let recover = startOutcome?.recoverUnwrittenProviderSwitch
+                startOutcome?.recoverUnwrittenProviderSwitch = nil
+                if let recover {
+                    await recover(oversightDispatch)
+                } else {
+                    await hooks.providerInput.recoverUnwrittenProviderSwitch(session, oversightDispatch)
+                }
+                return .unwrittenProviderSwitch(errorText: "Too long to send with the handover.")
             }
-            return .unwrittenProviderSwitch(errorText: "Too long to send with the handover.")
+            return .failed(
+                errorText: "Prompt is too long for Antigravity's \(AgentProviderHandover.antigravityMaximumPromptBytes)-byte limit."
+            )
         } catch {
             if !writeReceipt.mayHaveBeenWritten { dispatchObservation?.confirmNotAttempted() }
             else { dispatchObservation?.finish() }

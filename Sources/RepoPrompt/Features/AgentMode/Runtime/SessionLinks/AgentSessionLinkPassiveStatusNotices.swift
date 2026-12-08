@@ -20,6 +20,10 @@ struct AgentSessionLinkPassiveStatusNotices {
     /// Attention is accepted only while a free slot exists. Unlike status detail, it is never
     /// evicted into unattributed overflow after the target was told its request was accepted.
     static let maximumPendingAttentionRequestCount = 16
+    /// Bounded observer-local queue for substantive overseen->overseer messages.
+    static let maximumPendingOverseerMessageCount = 8
+    static let maximumPendingOverseerMessageRawBytes = 128_000
+    static let overseerMessageSpacingDuration: Duration = .seconds(10)
 
     enum Status: String, CaseIterable, Hashable {
         case idle
@@ -382,6 +386,48 @@ struct AgentSessionLinkPassiveStatusNotices {
         case unavailable
     }
 
+    /// Immutable identity of one accepted overseen-session message occurrence.
+    ///
+    /// Carries zero payload text so failure fingerprints, receipts, and diagnostics never hold
+    /// untrusted message bodies.
+    struct OverseerMessageOccurrenceIdentity: Hashable {
+        let queueEpoch: UUID
+        let reference: DomainAgentSessionLinkReference
+        let messageSequence: UInt64
+    }
+
+    /// One immutable pending message from an overseen session to its exact linked observer.
+    ///
+    /// Never coalesced or overwritten; a second message on the same link is refused while this
+    /// slot is occupied. Attribution comes solely from exact inverse authorization + this value.
+    struct PendingOverseerMessage: Hashable {
+        let occurrence: OverseerMessageOccurrenceIdentity
+        let sourceEndpoint: DomainAgentSessionLinkEndpointIdentity
+        let observerEndpoint: DomainAgentSessionLinkEndpointIdentity
+        let queuedAt: Date
+        let body: String
+
+        var reference: DomainAgentSessionLinkReference {
+            occurrence.reference
+        }
+
+        var sourceSessionID: UUID {
+            sourceEndpoint.sessionID
+        }
+
+        var rawByteCount: Int {
+            body.utf8.count
+        }
+    }
+
+    enum OverseerMessageEnqueueResult: Equatable {
+        case accepted
+        case messagePending
+        case queueFull
+        case rateLimited
+        case unavailable
+    }
+
     /// The structural shape a failed auto-wake attempt is suppressed against.
     ///
     /// Deliberately excludes name, preview, timestamp, readiness, metadata sequence, and queue
@@ -431,12 +477,14 @@ struct AgentSessionLinkPassiveStatusNotices {
         let queueEpoch: UUID
         let edges: [Edge]
         let attentionOccurrences: [AttentionOccurrenceIdentity]
+        let overseerMessageOccurrences: [OverseerMessageOccurrenceIdentity]
         let overflowProduced: UInt64
 
         init(
             queueEpoch: UUID,
             edges: [Edge],
             attentionOccurrences: [AttentionOccurrenceIdentity] = [],
+            overseerMessageOccurrences: [OverseerMessageOccurrenceIdentity] = [],
             overflowProduced: UInt64
         ) {
             self.queueEpoch = queueEpoch
@@ -447,6 +495,7 @@ struct AgentSessionLinkPassiveStatusNotices {
                     < ($1.reference.linkID.uuidString, $1.reference.generation)
             }
             self.attentionOccurrences = attentionOccurrences
+            self.overseerMessageOccurrences = overseerMessageOccurrences
             self.overflowProduced = overflowProduced
         }
     }
@@ -460,6 +509,7 @@ struct AgentSessionLinkPassiveStatusNotices {
         let isDeliverable: Bool
         let entries: [PendingEntry]
         let attentionRequests: [PendingAttentionRequest]
+        let overseerMessages: [PendingOverseerMessage]
         /// What the envelope shows the agent: how many dropped changes are still unaccounted for.
         ///
         /// A *delta*, and therefore never an acknowledgement value. It falls back to zero as receipts
@@ -483,6 +533,7 @@ struct AgentSessionLinkPassiveStatusNotices {
             isDeliverable: Bool,
             entries: [PendingEntry],
             attentionRequests: [PendingAttentionRequest] = [],
+            overseerMessages: [PendingOverseerMessage] = [],
             unacknowledgedOverflowCount: UInt64,
             overflowProduced: UInt64,
             autoWakeLanes: [AutoWakeLane] = []
@@ -495,6 +546,7 @@ struct AgentSessionLinkPassiveStatusNotices {
             self.isDeliverable = isDeliverable
             self.entries = entries
             self.attentionRequests = attentionRequests
+            self.overseerMessages = overseerMessages
             self.unacknowledgedOverflowCount = unacknowledgedOverflowCount
             self.overflowProduced = overflowProduced
             self.autoWakeLanes = autoWakeLanes
@@ -521,7 +573,7 @@ struct AgentSessionLinkPassiveStatusNotices {
         /// one honest thing the queue can say once it has dropped entries, and withholding it until
         /// some unrelated entry arrives would leave the count permanently unacknowledged.
         var hasDeliverableContent: Bool {
-            !entries.isEmpty || !attentionRequests.isEmpty || unacknowledgedOverflowCount > 0
+            !entries.isEmpty || !attentionRequests.isEmpty || !overseerMessages.isEmpty || unacknowledgedOverflowCount > 0
         }
 
         /// Structural identity of what this snapshot would ask a provider to be woken for.
@@ -539,6 +591,7 @@ struct AgentSessionLinkPassiveStatusNotices {
                     )
                 },
                 attentionOccurrences: attentionRequests.map(\.occurrence),
+                overseerMessageOccurrences: overseerMessages.map(\.occurrence),
                 overflowProduced: overflowProduced
             )
         }
@@ -550,6 +603,7 @@ struct AgentSessionLinkPassiveStatusNotices {
         let settledThrough: UInt64?
         let toStatus: Status
         let changeSequence: UInt64
+        let isRoutineWakeEligible: Bool
 
         init(entry: PendingEntry) {
             targetEndpoint = entry.targetEndpoint
@@ -557,6 +611,7 @@ struct AgentSessionLinkPassiveStatusNotices {
             reference = entry.reference
             toStatus = entry.toStatus
             changeSequence = entry.changeSequence
+            isRoutineWakeEligible = entry.isRoutineWakeEligible
         }
     }
 
@@ -565,6 +620,7 @@ struct AgentSessionLinkPassiveStatusNotices {
         let queueRevision: UInt64
         let deliveredStatuses: [DeliveredStatus]
         let deliveredAttentionOccurrences: [AttentionOccurrenceIdentity]
+        let deliveredOverseerMessageOccurrences: [OverseerMessageOccurrenceIdentity]
         /// The absolute `overflowProduced` watermark the delivered envelope accounted for.
         ///
         /// Absolute rather than incremental so a duplicate, delayed, or out-of-order receipt can only
@@ -576,12 +632,14 @@ struct AgentSessionLinkPassiveStatusNotices {
             queueRevision: UInt64,
             deliveredStatuses: [DeliveredStatus],
             deliveredAttentionOccurrences: [AttentionOccurrenceIdentity] = [],
+            deliveredOverseerMessageOccurrences: [OverseerMessageOccurrenceIdentity] = [],
             overflowProducedThrough: UInt64
         ) {
             self.queueEpoch = queueEpoch
             self.queueRevision = queueRevision
             self.deliveredStatuses = deliveredStatuses
             self.deliveredAttentionOccurrences = deliveredAttentionOccurrences
+            self.deliveredOverseerMessageOccurrences = deliveredOverseerMessageOccurrences
             self.overflowProducedThrough = overflowProducedThrough
         }
 
@@ -589,6 +647,7 @@ struct AgentSessionLinkPassiveStatusNotices {
             snapshot: Snapshot,
             deliveredEntries: [PendingEntry]? = nil,
             deliveredAttentionRequests: [PendingAttentionRequest]? = nil,
+            deliveredOverseerMessages: [PendingOverseerMessage]? = nil,
             overflowProducedThrough: UInt64? = nil
         ) {
             self.init(
@@ -596,6 +655,8 @@ struct AgentSessionLinkPassiveStatusNotices {
                 queueRevision: snapshot.queueRevision,
                 deliveredStatuses: (deliveredEntries ?? snapshot.entries).map(DeliveredStatus.init),
                 deliveredAttentionOccurrences: (deliveredAttentionRequests ?? snapshot.attentionRequests)
+                    .map(\.occurrence),
+                deliveredOverseerMessageOccurrences: (deliveredOverseerMessages ?? snapshot.overseerMessages)
                     .map(\.occurrence),
                 overflowProducedThrough: overflowProducedThrough ?? snapshot.overflowProduced
             )
@@ -678,10 +739,16 @@ struct AgentSessionLinkPassiveStatusNotices {
 
     private var nextChangeSequence: UInt64 = 0
     private var nextAttentionSequence: UInt64 = 0
+    private var nextOverseerMessageSequence: UInt64 = 0
     private var lastObservedStatus: [DomainAgentSessionLinkReference: Observation] = [:]
     private var pendingByReference: [DomainAgentSessionLinkReference: PendingEntry] = [:]
     private var pendingAttentionByReference:
         [DomainAgentSessionLinkReference: PendingAttentionRequest] = [:]
+    private var pendingOverseerMessagesByReference:
+        [DomainAgentSessionLinkReference: PendingOverseerMessage] = [:]
+    private(set) var pendingOverseerMessageRawBytes: Int = 0
+    private var lastAcceptedOverseerMessageMonotonicByReference:
+        [DomainAgentSessionLinkReference: ContinuousClock.Instant] = [:]
 
     init(
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
@@ -694,6 +761,10 @@ struct AgentSessionLinkPassiveStatusNotices {
     /// Same inclusion as attentionRequests, without sorting or acknowledging any occurrence.
     var pendingAttentionOccurrenceCount: Int {
         pendingAttentionByReference.count
+    }
+
+    var pendingOverseerMessageCount: Int {
+        pendingOverseerMessagesByReference.count
     }
 
     var snapshot: Snapshot {
@@ -715,6 +786,7 @@ struct AgentSessionLinkPassiveStatusNotices {
             isDeliverable: isEnabled && isDeliverable,
             entries: entries,
             attentionRequests: orderedPendingAttentionRequests,
+            overseerMessages: orderedPendingOverseerMessages,
             unacknowledgedOverflowCount: overflowProduced - overflowAcknowledged,
             overflowProduced: overflowProduced,
             autoWakeLanes: autoWakeLanes
@@ -758,6 +830,7 @@ struct AgentSessionLinkPassiveStatusNotices {
         self.linkSetRevision = linkSetRevision
         pendingByReference.removeAll()
         pendingAttentionByReference.removeAll()
+        clearOverseerMessages()
         lastObservedStatus = baselines(from: samples, observedAt: observedAt)
         resetDeliveredPositions(samples)
         advanceQueueRevision()
@@ -771,6 +844,7 @@ struct AgentSessionLinkPassiveStatusNotices {
             || !lastObservedStatus.isEmpty
             || !pendingByReference.isEmpty
             || !pendingAttentionByReference.isEmpty
+            || !pendingOverseerMessagesByReference.isEmpty
             || overflowProduced != overflowAcknowledged
 
         localInputFrontiers.removeAll()
@@ -781,6 +855,7 @@ struct AgentSessionLinkPassiveStatusNotices {
         deliveredRunThrough.removeAll()
         pendingByReference.removeAll()
         pendingAttentionByReference.removeAll()
+        clearOverseerMessages()
         overflowAcknowledged = overflowProduced
 
         if changed {
@@ -818,6 +893,7 @@ struct AgentSessionLinkPassiveStatusNotices {
                 || lastObservedStatus != newBaselines
                 || !pendingByReference.isEmpty
                 || !pendingAttentionByReference.isEmpty
+                || !pendingOverseerMessagesByReference.isEmpty
                 || overflowProduced != overflowAcknowledged
             self.linkSetRevision = linkSetRevision
             localInputFrontiers.removeAll()
@@ -826,6 +902,7 @@ struct AgentSessionLinkPassiveStatusNotices {
             resetDeliveredPositions(samples)
             pendingByReference.removeAll()
             pendingAttentionByReference.removeAll()
+            clearOverseerMessages()
             overflowAcknowledged = overflowProduced
             if changed {
                 advanceQueueRevision()
@@ -843,6 +920,8 @@ struct AgentSessionLinkPassiveStatusNotices {
             .union(Set(lastObservedStatus.keys).subtracting(currentReferences))
             .union(Set(pendingByReference.keys).subtracting(currentReferences))
             .union(Set(pendingAttentionByReference.keys).subtracting(currentReferences))
+            .union(Set(pendingOverseerMessagesByReference.keys).subtracting(currentReferences))
+            .union(Set(lastAcceptedOverseerMessageMonotonicByReference.keys).subtracting(currentReferences))
         if !removedReferences.isEmpty {
             changed = true
             for reference in removedReferences {
@@ -850,6 +929,8 @@ struct AgentSessionLinkPassiveStatusNotices {
                 lastObservedStatus.removeValue(forKey: reference)
                 pendingByReference.removeValue(forKey: reference)
                 pendingAttentionByReference.removeValue(forKey: reference)
+                removePendingOverseerMessage(for: reference)
+                lastAcceptedOverseerMessageMonotonicByReference.removeValue(forKey: reference)
             }
         }
 
@@ -862,6 +943,8 @@ struct AgentSessionLinkPassiveStatusNotices {
                 lastObservedStatus.removeValue(forKey: reference)
                 pendingByReference.removeValue(forKey: reference)
                 pendingAttentionByReference.removeValue(forKey: reference)
+                removePendingOverseerMessage(for: reference)
+                lastAcceptedOverseerMessageMonotonicByReference.removeValue(forKey: reference)
                 changed = true
             }
             if sample.status == .unavailable {
@@ -1053,6 +1136,74 @@ struct AgentSessionLinkPassiveStatusNotices {
         }
     }
 
+    /// Stores one immutable target-originated message under the already-baselined exact observer queue.
+    ///
+    /// Enforces 1 pending message per exact link (never overwrites or coalesces), 10s monotonic
+    /// producer spacing per exact link (refusal does not extend; expiry schedules no wake), and
+    /// observer-wide caps of 8 messages and 128,000 raw UTF-8 bytes.
+    mutating func enqueueOverseerMessage(
+        reference: DomainAgentSessionLinkReference,
+        sourceEndpoint: DomainAgentSessionLinkEndpointIdentity,
+        linkSetRevision: UInt64,
+        body: String,
+        queuedAt: Date = Date(),
+        nowMonotonic: ContinuousClock.Instant = ContinuousClock.now
+    ) -> OverseerMessageEnqueueResult {
+        guard isEnabled,
+              isDeliverable,
+              self.linkSetRevision == linkSetRevision,
+              let observation = lastObservedStatus[reference],
+              observation.targetEndpoint == sourceEndpoint,
+              observation.targetSessionID == sourceEndpoint.sessionID,
+              observation.status != .unavailable
+        else {
+            return .unavailable
+        }
+        guard pendingOverseerMessagesByReference[reference] == nil else {
+            return .messagePending
+        }
+        if let lastAccepted = lastAcceptedOverseerMessageMonotonicByReference[reference],
+           nowMonotonic < lastAccepted.advanced(by: Self.overseerMessageSpacingDuration)
+        {
+            return .rateLimited
+        }
+        let byteCount = body.utf8.count
+        guard pendingOverseerMessagesByReference.count < Self.maximumPendingOverseerMessageCount,
+              pendingOverseerMessageRawBytes + byteCount <= Self.maximumPendingOverseerMessageRawBytes
+        else {
+            return .queueFull
+        }
+        nextOverseerMessageSequence &+= 1
+        let occurrence = OverseerMessageOccurrenceIdentity(
+            queueEpoch: queueEpoch,
+            reference: reference,
+            messageSequence: nextOverseerMessageSequence
+        )
+        pendingOverseerMessagesByReference[reference] = PendingOverseerMessage(
+            occurrence: occurrence,
+            sourceEndpoint: sourceEndpoint,
+            observerEndpoint: observerEndpoint,
+            queuedAt: queuedAt,
+            body: body
+        )
+        pendingOverseerMessageRawBytes += byteCount
+        lastAcceptedOverseerMessageMonotonicByReference[reference] = nowMonotonic
+        advanceQueueRevision()
+        return .accepted
+    }
+
+    private mutating func removePendingOverseerMessage(for reference: DomainAgentSessionLinkReference) {
+        if let removed = pendingOverseerMessagesByReference.removeValue(forKey: reference) {
+            pendingOverseerMessageRawBytes = max(0, pendingOverseerMessageRawBytes - removed.rawByteCount)
+        }
+    }
+
+    private mutating func clearOverseerMessages() {
+        pendingOverseerMessagesByReference.removeAll()
+        pendingOverseerMessageRawBytes = 0
+        lastAcceptedOverseerMessageMonotonicByReference.removeAll()
+    }
+
     private enum AttentionInsertion: Equatable {
         case inserted, alreadyPending, atCapacity
     }
@@ -1136,6 +1287,16 @@ struct AgentSessionLinkPassiveStatusNotices {
             changed = true
         }
 
+        // Overseer messages are occurrence-qualified too: a stale receipt can never clear a
+        // successor occurrence, and an unaccepted dispatch leaves the message pending.
+        for occurrence in receipt.deliveredOverseerMessageOccurrences {
+            guard let current = pendingOverseerMessagesByReference[occurrence.reference],
+                  current.occurrence == occurrence
+            else { continue }
+            removePendingOverseerMessage(for: occurrence.reference)
+            changed = true
+        }
+
         // Each receipt names only rendered rows; a newer partial receipt may omit these statuses.
         for delivered in receipt.deliveredStatuses {
             guard var position = deliveredRunThrough[delivered.reference], position.target == delivered.targetEndpoint else { continue }
@@ -1190,6 +1351,10 @@ struct AgentSessionLinkPassiveStatusNotices {
 
     private var orderedPendingAttentionRequests: [PendingAttentionRequest] {
         pendingAttentionByReference.values.sorted(by: Self.attentionRequestPrecedes)
+    }
+
+    private var orderedPendingOverseerMessages: [PendingOverseerMessage] {
+        pendingOverseerMessagesByReference.values.sorted(by: Self.overseerMessagePrecedes)
     }
 
     private mutating func invalidateLastLink(linkSetRevision: UInt64) {
@@ -1280,6 +1445,22 @@ struct AgentSessionLinkPassiveStatusNotices {
         }
         if lhs.targetSessionID != rhs.targetSessionID {
             return lhs.targetSessionID.uuidString < rhs.targetSessionID.uuidString
+        }
+        if lhs.reference.linkID != rhs.reference.linkID {
+            return lhs.reference.linkID.uuidString < rhs.reference.linkID.uuidString
+        }
+        return lhs.reference.generation < rhs.reference.generation
+    }
+
+    private static func overseerMessagePrecedes(
+        _ lhs: PendingOverseerMessage,
+        _ rhs: PendingOverseerMessage
+    ) -> Bool {
+        if lhs.occurrence.messageSequence != rhs.occurrence.messageSequence {
+            return lhs.occurrence.messageSequence < rhs.occurrence.messageSequence
+        }
+        if lhs.sourceSessionID != rhs.sourceSessionID {
+            return lhs.sourceSessionID.uuidString < rhs.sourceSessionID.uuidString
         }
         if lhs.reference.linkID != rhs.reference.linkID {
             return lhs.reference.linkID.uuidString < rhs.reference.linkID.uuidString

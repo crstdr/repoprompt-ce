@@ -109,6 +109,7 @@ struct AgentProviderSwitchSendPreparation {
     var acceptedInputID: UUID?
     var taggedFileFailures: [AgentSessionProviderInputRuntime.ExplicitFileFailure] = []
     var inputSources: [AgentSessionProviderInputRuntime.WorkspaceSource] = []
+    var pendingOverseerMessageBytes: Int = 0
 
     @MainActor
     func validateInputSources() async -> Bool {
