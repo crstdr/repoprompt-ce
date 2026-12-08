@@ -1168,7 +1168,7 @@ final class AgentRepromptSubmissionTests: XCTestCase {
         fixture.session.runState = .running
         let queued = AgentTabSession.ACPSteeringInstruction(
             id: UUID(), targetRunID: fixture.session.runID, targetRunAttemptID: fixture.session.activeRunAttemptID,
-            providerText: "/review approved brief", interruptedPromptProviderText: nil,
+            providerText: "/review approved brief",
             attachments: [], taggedFileAttachments: [], draftText: "Original words",
             optimisticUserItemID: nil, createdAt: Date(), skipsSlashExpansion: true
         )
@@ -2896,7 +2896,7 @@ final class AgentComposerQueueTests: XCTestCase {
         session.pendingACPSteeringInstructions = [
             .init(
                 id: UUID(), targetRunID: nil, targetRunAttemptID: nil,
-                providerText: "ACP Steer", interruptedPromptProviderText: nil,
+                providerText: "ACP Steer",
                 attachments: [], taggedFileAttachments: [], draftText: "ACP Steer",
                 optimisticUserItemID: nil, createdAt: Date()
             )

@@ -149,7 +149,17 @@ final class AgentSessionTurnTimingRuntime {
         let binding = session.persistentSessionBindingIdentity
         var attemptOwner: AgentRunOwnership?
         var rollback: AgentTurnUserAnchorRollbackState?
+        let rollbackAnchor: @MainActor () -> Void = { [weak self, weak session] in
+            guard let self, let session, let currentRollback = rollback,
+                  session.persistentSessionBindingIdentity == binding,
+                  session.activeRunOwnership == attemptOwner
+            else { return }
+            rollback = nil
+            attemptOwner = nil
+            rollbackAgentTurnUserAnchor(currentRollback, session: session)
+        }
         return AgentRunDispatchObservation(
+            onCancelPreparedPhysicalWrite: rollbackAnchor,
             onBeginAttempt: { [weak self, weak session] in
                 guard let self, let session, session.persistentSessionBindingIdentity == binding, rollback == nil else { return }
                 attemptOwner = session.activeRunOwnership
@@ -157,13 +167,7 @@ final class AgentSessionTurnTimingRuntime {
                     for: session, userItemIDs: userItemIDs, deliveredAt: Date()
                 )
             },
-            onConfirmNotAttempted: { [weak self, weak session] in
-                guard let self, let session, let rollback,
-                      session.persistentSessionBindingIdentity == binding,
-                      session.activeRunOwnership == attemptOwner
-                else { return }
-                rollbackAgentTurnUserAnchor(rollback, session: session)
-            }
+            onConfirmNotAttempted: rollbackAnchor
         )
     }
 

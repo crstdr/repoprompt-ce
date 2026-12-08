@@ -171,8 +171,10 @@ struct AgentSessionLinkPromptDispatchID: Hashable, CustomStringConvertible {
         .init("acp.prompt", runAttemptID.uuidString)
     }
 
-    static func acpActiveSteering(runAttemptID: UUID) -> Self {
-        .init("acp.steer", runAttemptID.uuidString)
+    /// One logical active ACP steering batch. Distinct consecutive batches within the same
+    /// attempt carry distinct UUIDs so claims, markers, and switch proofs never alias across sends.
+    static func acpActiveSteering(batchID: UUID) -> Self {
+        .init("acp.steer", batchID.uuidString)
     }
 
     // MARK: Waiting-instruction continuation

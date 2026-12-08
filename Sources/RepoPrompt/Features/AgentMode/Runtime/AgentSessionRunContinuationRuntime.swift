@@ -149,11 +149,30 @@ final class AgentSessionRunContinuationRuntime {
                 return
             }
             let outcome = AgentRunStartOutcomeRecorder()
+            var headSkippedAsRevoked = false
             if owner.sessions[session.tabID] === session, !owner.isRetiring,
                !owner.hasReleasedWriterClaims, stopFence.permitsStart(of: session)
             {
-                outcome.dispatchObservation = owner.turnTiming.materializedDispatchObservation(for: session, userItemIDs: instruction.materializedUserItemIDs)
-                await launch?.start(session, instruction.retainingStopFence(stopFence), outcome)
+                if let launchInstruction = recomposeACPManagedFollowUpIfNeeded(
+                    instruction, session: session, owner: owner
+                ) {
+                    outcome.dispatchObservation = owner.turnTiming.materializedDispatchObservation(
+                        for: session, userItemIDs: launchInstruction.materializedUserItemIDs
+                    )
+                    if let managedContext = launchInstruction.acpManagedContext {
+                        outcome.acpInitialProvenance = managedContext.segments.map { segment in
+                            AgentACPSteeringAttemptLedger.ReplayableUserIntent(
+                                sourceID: segment.sourceID,
+                                providerText: segment.providerText,
+                                managed: segment.managed,
+                                runtimeInputAdmission: segment.runtimeInputAdmission
+                            )
+                        }
+                    }
+                    await launch?.start(session, launchInstruction.retainingStopFence(stopFence), outcome)
+                } else if instruction.acpManagedContext != nil {
+                    headSkippedAsRevoked = true
+                }
             }
             guard let settled = session.scheduledACPFollowUp, settled.id == scheduled.id else {
                 session.releaseContinuationOwnedQueuedTurn(id: scheduled.instruction.id)
@@ -161,7 +180,7 @@ final class AgentSessionRunContinuationRuntime {
             }
             session.scheduledACPFollowUp = nil
             session.releaseContinuationOwnedQueuedTurn(id: settled.instruction.id)
-            if outcome.outcome.didStart {
+            if outcome.outcome.didStart || headSkippedAsRevoked {
                 let eligible = settled.queuedInstructions.filter { $0.stopFence.permitsStart(of: session) }
                 let cancelledEntries = settled.queuedInstructions
                     .filter { !$0.stopFence.permitsStart(of: session) }
@@ -186,6 +205,49 @@ final class AgentSessionRunContinuationRuntime {
                     for next in eligible {
                         scheduleTypedACPFollowUp(session: session, instruction: next.instruction, capturedStopFence: next.stopFence, launch: launch)
                     }
+                    // When a revoked head had no sibling in `settled.queuedInstructions`, advance
+                    // through canonical `session.pendingInstructions` so healthy FIFO successors
+                    // are never stranded without an active run or continuation producer.
+                    if headSkippedAsRevoked,
+                       session.scheduledACPFollowUp == nil,
+                       !session.runState.isActive,
+                       owner.sessions[session.tabID] === session,
+                       !owner.isRetiring,
+                       !owner.hasReleasedWriterClaims
+                    {
+                        var cancelledCanonical: [AgentRunPendingInstruction] = []
+                        while !session.pendingInstructions.isEmpty, session.scheduledACPFollowUp == nil {
+                            let next = session.pendingInstructions.removeFirst()
+                            if session.reservedPendingInstruction?.instructionID == next.id {
+                                session.reservedPendingInstruction = nil
+                            }
+                            guard !session.isQueuedComposerWriteAttempted(id: next.id) else { continue }
+                            let nextFence = next.stopFence ?? AgentRunStartStopFence(session: session)
+                            if nextFence.permitsStart(of: session) {
+                                scheduleTypedACPFollowUp(
+                                    session: session,
+                                    instruction: next,
+                                    capturedStopFence: nextFence,
+                                    launch: launch
+                                )
+                            } else {
+                                if let managedContext = next.acpManagedContext {
+                                    withdrawACPManagedFollowUpRows(managedContext, session: session, owner: owner)
+                                }
+                                if nextFence.binding == session.persistentSessionBindingIdentity {
+                                    cancelledCanonical.append(next)
+                                }
+                            }
+                        }
+                        if !cancelledCanonical.isEmpty {
+                            owner.queuedComposer.restoreQueuedInstructionsFIFO(
+                                cancelledCanonical,
+                                to: session,
+                                expectedBinding: restorationBinding,
+                                message: "Restored local ACP follow-up after cancelled start"
+                            )
+                        }
+                    }
                 }
             } else if owner.sessions[session.tabID] === session {
                 var entriesToRestore: [AgentSessionQueuedComposerRuntime.RestorableEntry] = []
@@ -204,12 +266,18 @@ final class AgentSessionRunContinuationRuntime {
                 }
                 for item in settled.queuedInstructions {
                     session.releaseContinuationOwnedQueuedTurn(id: item.instruction.id)
+                    if let managedContext = item.instruction.acpManagedContext {
+                        withdrawACPManagedFollowUpRows(managedContext, session: session, owner: owner)
+                    }
                     if !session.isQueuedComposerWriteAttempted(id: item.instruction.id),
                        item.stopFence.binding == session.persistentSessionBindingIdentity,
                        let entry = AgentSessionQueuedComposerRuntime.RestorableEntry.from(item.instruction)
                     {
                         entriesToRestore.append(entry)
                     }
+                }
+                if let headManagedContext = settled.instruction.acpManagedContext {
+                    withdrawACPManagedFollowUpRows(headManagedContext, session: session, owner: owner)
                 }
                 entriesToRestore.append(contentsOf: withdrawStrandedLocalPendingInstructions(from: session))
                 if !entriesToRestore.isEmpty {
@@ -357,5 +425,122 @@ final class AgentSessionRunContinuationRuntime {
         }
         session.pendingInstructions = kept
         return restored
+    }
+
+    /// Revalidates each segment of a coalesced ACP managed rollover in FIFO order. Withdraws
+    /// only revoked/invalid managed segments and recomposes surviving siblings so one invalid
+    /// producer never discards still-authorized siblings.
+    private func recomposeACPManagedFollowUpIfNeeded(
+        _ instruction: AgentTabSession.PendingInstruction,
+        session: AgentTabSession,
+        owner: AgentSessionRuntimeStore.Scope
+    ) -> AgentTabSession.PendingInstruction? {
+        guard let context = instruction.acpManagedContext else { return instruction }
+        var surviving: [AgentRunPendingInstruction.ACPManagedFollowUpContext.Segment] = []
+        var revokedManaged: [AgentTabSession.ACPSteeringManagedContext] = []
+
+        for segment in context.segments {
+            if let managed = segment.managed {
+                let admissionOK = segment.runtimeInputAdmission?.isCurrent() != false
+                if admissionOK, acpManagedSegmentIsCurrent(managed, session: session) {
+                    surviving.append(segment)
+                } else {
+                    revokedManaged.append(managed)
+                }
+            } else {
+                surviving.append(segment)
+            }
+        }
+
+        if !revokedManaged.isEmpty {
+            withdrawACPManagedEntries(revokedManaged, session: session, owner: owner)
+        }
+        guard !surviving.isEmpty else { return nil }
+        if surviving.count == context.segments.count {
+            return instruction
+        }
+
+        let steeringTexts = surviving
+            .map(\.providerText)
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard !steeringTexts.isEmpty else { return nil }
+
+        let recomposedProviderText = steeringTexts.joined(separator: "\n\n")
+
+        let localDrafts = surviving
+            .filter { $0.managed == nil }
+            .map(\.draftText)
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let survivingManagedContext: AgentRunPendingInstruction.ACPManagedFollowUpContext? =
+            surviving.contains(where: { $0.managed != nil })
+                ? .init(segments: surviving)
+                : nil
+
+        return AgentRunPendingInstruction(
+            id: surviving.count == 1 ? surviving[0].id : UUID(),
+            providerText: recomposedProviderText,
+            localDraftText: localDrafts.isEmpty ? nil : localDrafts.joined(separator: "\n"),
+            stopFence: instruction.stopFence,
+            skipsSlashExpansion: instruction.skipsSlashExpansion,
+            materializedUserItemIDs: surviving.compactMap(\.optimisticUserItemID),
+            acpManagedContext: survivingManagedContext
+        )
+    }
+
+    private func acpManagedSegmentIsCurrent(
+        _ managed: AgentTabSession.ACPSteeringManagedContext,
+        session: AgentTabSession
+    ) -> Bool {
+        if let liveness = managed.liveness, !liveness().permitsDelivery {
+            return false
+        }
+        let candidate = managed.endpoint
+        return session.tabID == candidate.tabID
+            && session.activeAgentSessionID == candidate.sessionID
+            && session.persistentSessionBindingIdentity?.generation == candidate.persistentBindingGeneration
+            && session.bindingTransitionGeneration == candidate.bindingTransitionGeneration
+            && !session.bindingTransitionInProgress
+            && session.items.contains {
+                $0.id == managed.attributedItemID && $0.crossSessionAttribution == managed.attribution
+            }
+    }
+
+    private func withdrawACPManagedFollowUpRows(
+        _ context: AgentRunPendingInstruction.ACPManagedFollowUpContext?,
+        session: AgentTabSession,
+        owner: AgentSessionRuntimeStore.Scope
+    ) {
+        guard let context else { return }
+        withdrawACPManagedEntries(context.managedEntries, session: session, owner: owner)
+    }
+
+    private func withdrawACPManagedEntries(
+        _ entries: [AgentTabSession.ACPSteeringManagedContext],
+        session: AgentTabSession,
+        owner: AgentSessionRuntimeStore.Scope
+    ) {
+        var removedRow = false
+        for managed in entries {
+            let candidate = managed.endpoint
+            if session.tabID == candidate.tabID,
+               session.activeAgentSessionID == candidate.sessionID,
+               session.persistentSessionBindingIdentity?.generation == candidate.persistentBindingGeneration,
+               session.bindingTransitionGeneration == candidate.bindingTransitionGeneration,
+               let index = session.items.firstIndex(where: {
+                   $0.id == managed.attributedItemID && $0.crossSessionAttribution == managed.attribution
+               })
+            {
+                _ = session.removeItem(at: index)
+                removedRow = true
+            }
+            managed.sink.resolve(.notAccepted(
+                message: "The ACP steer was withdrawn before the provider accepted it."
+            ))
+        }
+        if removedRow {
+            session.isDirty = true
+            owner.presentation.bindingChanged(session)
+            owner.persistence.scheduleSave(for: session)
+        }
     }
 }

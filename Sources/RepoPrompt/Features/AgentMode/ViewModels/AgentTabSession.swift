@@ -1230,28 +1230,34 @@ final class AgentTabSession: ObservableObject {
         let attributedItemID: UUID
         let endpoint: DomainAgentSessionLinkEndpointIdentity
         let attribution: AgentCrossSessionAttribution?
+        /// Narrow read-only liveness witness captured at managed admission (never re-invokes `commitAuthorization`).
+        let liveness: AgentSessionLinkSendLivenessProbe?
 
         init(
             sink: AgentSessionLinkManagedSteerSink,
             attributedItemID: UUID,
             endpoint: DomainAgentSessionLinkEndpointIdentity,
-            attribution: AgentCrossSessionAttribution?
+            attribution: AgentCrossSessionAttribution?,
+            liveness: AgentSessionLinkSendLivenessProbe? = nil
         ) {
             self.sink = sink
             self.attributedItemID = attributedItemID
             self.endpoint = endpoint
             self.attribution = attribution
+            self.liveness = liveness
         }
 
         init(
             sink: AgentSessionLinkManagedSteerSink,
             attributedItemID: UUID,
             candidate: AgentSessionLinkEndpointCandidate,
-            attribution: AgentCrossSessionAttribution
+            attribution: AgentCrossSessionAttribution,
+            liveness: AgentSessionLinkSendLivenessProbe? = nil
         ) {
             self.init(
                 sink: sink, attributedItemID: attributedItemID,
-                endpoint: candidate.domainEndpoint, attribution: attribution
+                endpoint: candidate.domainEndpoint, attribution: attribution,
+                liveness: liveness
             )
         }
     }
@@ -1264,10 +1270,6 @@ final class AgentTabSession: ObservableObject {
         let targetRunAttemptID: UUID?
         /// The steering text we actually send to the provider (may include workflow wrapping, etc.)
         let providerText: String
-        /// The active ACP prompt's user text when this steering was queued. Some
-        /// providers drop the cancelled prompt from provider history, so the flush
-        /// re-bundles this with `providerText` after session/cancel.
-        let interruptedPromptProviderText: String?
         let attachments: [AgentFileAttachment]
         let taggedFileAttachments: [AgentTaggedFileAttachment]
         /// The original user-typed text to restore into the composer on failure/cancel.
@@ -1288,7 +1290,17 @@ final class AgentTabSession: ObservableObject {
     /// Lifecycle disposal withdraws only rows from the exact binding that accepted the steer.
     /// A queued-follow-up receipt is already settled and no longer lives in this steering queue.
     func settlePendingManagedACPSteeringAsNotAccepted() {
-        for instruction in pendingACPSteeringInstructions {
+        let pending = pendingACPSteeringInstructions
+        let inFlightUnwritten: [ACPSteeringInstruction] = if let batch = acpSteeringAttemptLedger?.inFlight,
+                                                             batch.writeReceipt.tryRevokeBeforeWrite()
+        {
+            batch.entries
+        } else {
+            []
+        }
+        acpSteeringAttemptLedger?.closeWithoutClaimingLocalDrafts(reason: "session.lifecycleDisposal")
+        acpSteeringAttemptLedger = nil
+        for instruction in inFlightUnwritten + pending {
             guard let managed = instruction.managed else { continue }
             let candidate = managed.endpoint
             if tabID == candidate.tabID,
@@ -1315,6 +1327,10 @@ final class AgentTabSession: ObservableObject {
             }
         }
     }
+
+    /// In-memory attempt-scoped owner for ACP active steering readiness, single in-flight batch
+    /// reservation, exact terminal cut, and bounded predecessor provenance.
+    var acpSteeringAttemptLedger: AgentACPSteeringAttemptLedger?
 
     /// Task that drains `pendingACPSteeringInstructions` one-by-one, waiting for MCP tool idle between each.
     var acpSteeringFlushTask: Task<Void, Never>?
@@ -2620,6 +2636,8 @@ final class AgentTabSession: ObservableObject {
         acpSteeringFlushTask?.cancel()
         acpSteeringFlushTask = nil
         acpSteeringFlushID = nil
+        acpSteeringAttemptLedger?.closeWithoutClaimingLocalDrafts(reason: "cancelEphemeralRuntimeState")
+        acpSteeringAttemptLedger = nil
         clearClaudeReasoningStatus(clearDisplayedStatus: true)
         assistantDeltaFlushTask?.cancel()
         assistantDeltaFlushTask = nil

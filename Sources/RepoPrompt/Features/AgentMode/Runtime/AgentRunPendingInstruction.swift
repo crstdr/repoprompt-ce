@@ -92,11 +92,36 @@ struct AgentRunPendingInstruction: Equatable, Identifiable, ExpressibleByStringL
         let originalUserSequenceIndex: Int?
     }
 
+    /// Transient in-memory ACP rollover context retained across completed-run continuation
+    /// handoffs. Stores decomposable per-producer segments in FIFO order so revoking one
+    /// managed entry withdraws only that producer while preserving healthy siblings.
+    /// Never persisted; evaluated for exact authority revalidation and failure/Stop
+    /// withdrawal without widening permissions or re-invoking `commitAuthorization`.
+    struct ACPManagedFollowUpContext {
+        struct Segment {
+            let id: UUID
+            let sourceID: UUID
+            let providerText: String
+            let draftText: String
+            let optimisticUserItemID: UUID?
+            let managed: AgentTabSession.ACPSteeringManagedContext?
+            let runtimeInputAdmission: AgentSessionProviderInputRuntime.Admission?
+        }
+
+        let segments: [Segment]
+
+        var managedEntries: [AgentTabSession.ACPSteeringManagedContext] {
+            segments.compactMap(\.managed)
+        }
+    }
+
     let deferredProviderInput: PreparedProviderInput?
     /// Existing request rows represented by a converted ACP steering batch.
     let materializedUserItemIDs: [UUID]
     /// Retains the producer's original Stop generation across terminal follow-up handoffs.
     let stopFence: AgentRunStartStopFence?
+    /// Transient in-memory ACP managed authority/provenance context for typed rollover.
+    let acpManagedContext: ACPManagedFollowUpContext?
 
     var providerText: String {
         switch payload {
@@ -147,13 +172,15 @@ struct AgentRunPendingInstruction: Equatable, Identifiable, ExpressibleByStringL
         payload: Payload,
         stopFence: AgentRunStartStopFence? = nil,
         deferredProviderInput: PreparedProviderInput? = nil,
-        materializedUserItemIDs: [UUID] = []
+        materializedUserItemIDs: [UUID] = [],
+        acpManagedContext: ACPManagedFollowUpContext? = nil
     ) {
         self.id = id
         self.payload = payload
         self.stopFence = stopFence
         self.deferredProviderInput = deferredProviderInput
         self.materializedUserItemIDs = materializedUserItemIDs
+        self.acpManagedContext = acpManagedContext
     }
 
     init(
@@ -166,6 +193,7 @@ struct AgentRunPendingInstruction: Equatable, Identifiable, ExpressibleByStringL
         self.stopFence = stopFence
         deferredProviderInput = nil
         materializedUserItemIDs = []
+        acpManagedContext = nil
     }
 
     init(
@@ -174,7 +202,8 @@ struct AgentRunPendingInstruction: Equatable, Identifiable, ExpressibleByStringL
         localDraftText: String?,
         stopFence: AgentRunStartStopFence? = nil,
         skipsSlashExpansion: Bool = false,
-        materializedUserItemIDs: [UUID] = []
+        materializedUserItemIDs: [UUID] = [],
+        acpManagedContext: ACPManagedFollowUpContext? = nil
     ) {
         self.id = id
         payload = .materialized(
@@ -185,6 +214,7 @@ struct AgentRunPendingInstruction: Equatable, Identifiable, ExpressibleByStringL
         self.stopFence = stopFence
         deferredProviderInput = nil
         self.materializedUserItemIDs = materializedUserItemIDs
+        self.acpManagedContext = acpManagedContext
     }
 
     static func deferredLocalComposer(
@@ -196,7 +226,12 @@ struct AgentRunPendingInstruction: Equatable, Identifiable, ExpressibleByStringL
     }
 
     func retainingStopFence(_ fence: AgentRunStartStopFence) -> Self {
-        Self(id: id, payload: payload, stopFence: fence, deferredProviderInput: deferredProviderInput, materializedUserItemIDs: materializedUserItemIDs)
+        Self(
+            id: id, payload: payload, stopFence: fence,
+            deferredProviderInput: deferredProviderInput,
+            materializedUserItemIDs: materializedUserItemIDs,
+            acpManagedContext: acpManagedContext
+        )
     }
 
     init(stringLiteral value: String) {
@@ -207,10 +242,13 @@ struct AgentRunPendingInstruction: Equatable, Identifiable, ExpressibleByStringL
         Self(providerText: text, localDraftText: nil)
     }
 
-    /// Deferred local-composer turns compare by unique `id` so two identical queued drafts
-    /// are never conflated; materialized entries retain `ExpressibleByStringLiteral` compatibility.
+    /// Deferred local-composer turns and managed ACP rollovers compare by unique `id` so two
+    /// identical queued messages are never conflated; plain materialized entries retain
+    /// `ExpressibleByStringLiteral` compatibility.
     static func == (lhs: Self, rhs: Self) -> Bool {
-        if lhs.isDeferredLocalComposer || rhs.isDeferredLocalComposer {
+        if lhs.isDeferredLocalComposer || rhs.isDeferredLocalComposer
+            || lhs.acpManagedContext != nil || rhs.acpManagedContext != nil
+        {
             return lhs.id == rhs.id && lhs.payload == rhs.payload && lhs.stopFence == rhs.stopFence
                 && lhs.deferredProviderInput == rhs.deferredProviderInput
         }

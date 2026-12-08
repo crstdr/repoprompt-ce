@@ -12,26 +12,89 @@ package actor ACPAgentSessionController {
     /// that retrying after a lost response could duplicate input. Independent of controller
     /// teardown so the caller can classify an interrupted, dequeued steering batch.
     package final class PromptWriteReceipt: Sendable {
-        package init() {}
+        private enum WriteAdmissionState {
+            case pending
+            case admitted
+            case revoked
+        }
 
-        private let written = OSAllocatedUnfairLock(initialState: false)
-        private let writeAttempted = OSAllocatedUnfairLock(initialState: false)
+        private struct ReceiptState {
+            var admission: WriteAdmissionState = .pending
+            var writeAttempted = false
+            var written = false
+            var onWritten: (@Sendable () -> Void)?
+        }
+
+        private let state: OSAllocatedUnfairLock<ReceiptState>
+
+        package init(onWritten: (@Sendable () -> Void)? = nil) {
+            state = OSAllocatedUnfairLock(initialState: ReceiptState(onWritten: onWritten))
+        }
+
+        /// Atomically revokes write admission before the controller crosses the write boundary.
+        /// Returns `true` only when no write has been admitted, attempted, or completed; once
+        /// revoked, `tryClaimWriteAdmission()` fails closed before sending any bytes.
+        package func tryRevokeBeforeWrite() -> Bool {
+            state.withLock { current in
+                guard current.admission == .pending, !current.writeAttempted, !current.written else {
+                    return false
+                }
+                current.admission = .revoked
+                return true
+            }
+        }
+
+        /// Atomically claims physical write admission for the controller. Once claimed, recovery
+        /// cannot reclaim this batch as unwritten.
+        package func tryClaimWriteAdmission() -> Bool {
+            state.withLock { current in
+                guard current.admission == .pending else { return false }
+                current.admission = .admitted
+                return true
+            }
+        }
+
+        package var isRevokedBeforeWrite: Bool {
+            state.withLock { $0.admission == .revoked }
+        }
 
         package var mayHaveBeenWritten: Bool {
-            wasWritten || writeAttempted.withLock { $0 }
+            state.withLock { $0.written || $0.writeAttempted }
         }
 
         fileprivate func noteWriteAttempted() {
-            writeAttempted.withLock { $0 = true }
+            state.withLock { $0.writeAttempted = true }
         }
 
         package var wasWritten: Bool {
-            written.withLock { $0 }
+            state.withLock { $0.written }
         }
 
         fileprivate func noteWritten() {
-            written.withLock { $0 = true }
+            let callback = state.withLock { current -> (@Sendable () -> Void)? in
+                current.written = true
+                let taken = current.onWritten
+                current.onWritten = nil
+                return taken
+            }
+            callback?()
         }
+    }
+
+    package struct SteeringReplacementToken: Hashable {
+        package let predecessorPromptTurnID: UUID
+        package let replacementBatchID: UUID
+
+        package init(predecessorPromptTurnID: UUID, replacementBatchID: UUID) {
+            self.predecessorPromptTurnID = predecessorPromptTurnID
+            self.replacementBatchID = replacementBatchID
+        }
+    }
+
+    package enum SteeringInterruptDisposition: Equatable {
+        case interrupted(SteeringReplacementToken)
+        case predecessorCompleted
+        case readyWithoutPredecessor
     }
 
     package struct RequestTimeouts {
@@ -708,6 +771,7 @@ package actor ACPAgentSessionController {
             }
         #endif
         guard state == .sessionOpen, process != nil, sessionID != nil else { return false }
+        heldSteeringReplacement = nil
         didEmitTerminal = false
         eventStreamFinished = false
         resetEventsStreamForNextTurn()
@@ -926,6 +990,7 @@ package actor ACPAgentSessionController {
         writeReceipt: PromptWriteReceipt? = nil,
         maximumTextBytes: Int? = nil,
         steeringActivePrompt: Bool = false,
+        replacementToken: SteeringReplacementToken? = nil,
         acknowledgeBeforeTerminal: (@MainActor @Sendable () async -> Void)? = nil
     ) async throws {
         if steeringActivePrompt {
@@ -939,15 +1004,22 @@ package actor ACPAgentSessionController {
             }
         }
         guard state == .sessionOpen || state == .promptRunning, let sessionID else {
+            if let replacementToken {
+                abandonSteeringReplacement(token: replacementToken)
+            }
             throw ControllerError.invalidState(expected: "sessionOpen or promptRunning", actual: state)
         }
         if !steeringActivePrompt, state == .promptRunning, activePromptTurnID != nil {
+            if let replacementToken {
+                abandonSteeringReplacement(token: replacementToken)
+            }
             throw ControllerError.invalidState(expected: "no active prompt turn", actual: state)
         }
         try await submitPromptTurn(
             .message(message), sessionID: sessionID, overrideRunRequest: overrideRunRequest,
             writeReceipt: writeReceipt, maximumTextBytes: maximumTextBytes,
-            steeringActivePrompt: steeringActivePrompt, acknowledgeBeforeTerminal: acknowledgeBeforeTerminal
+            steeringActivePrompt: steeringActivePrompt, replacementToken: replacementToken,
+            acknowledgeBeforeTerminal: acknowledgeBeforeTerminal
         )
     }
 
@@ -1007,6 +1079,7 @@ package actor ACPAgentSessionController {
         writeReceipt: PromptWriteReceipt? = nil,
         maximumTextBytes: Int? = nil,
         steeringActivePrompt: Bool = false,
+        replacementToken: SteeringReplacementToken? = nil,
         acknowledgeBeforeTerminal: (@MainActor @Sendable () async -> Void)? = nil
     ) async throws {
         let promptTurnID = UUID()
@@ -1074,7 +1147,12 @@ package actor ACPAgentSessionController {
                     "sessionId": sessionID,
                     "prompt": promptBlocks
                 ],
-                promptDispatch: PromptDispatch(turnID: promptTurnID, overlaps: steeringActivePrompt, receipt: writeReceipt)
+                promptDispatch: PromptDispatch(
+                    turnID: promptTurnID,
+                    overlaps: steeringActivePrompt,
+                    receipt: writeReceipt,
+                    replacementToken: replacementToken
+                )
             )
             #if DEBUG
                 if isRawACPCaptureEnabled {
@@ -1113,13 +1191,19 @@ package actor ACPAgentSessionController {
             }
             retireSupersededPromptRequest()
             // Local admission refused before construction or transport; the connection is intact.
-            if refusedUnsupportedImages || error is PromptTextBudgetExceeded {
-                if state == .promptRunning {
+            if refusedUnsupportedImages || error is PromptTextBudgetExceeded || writeReceipt?.isRevokedBeforeWrite == true {
+                if let replacementToken {
+                    abandonSteeringReplacement(token: replacementToken)
+                }
+                if !steeringActivePrompt, state == .promptRunning {
                     state = .sessionOpen
                 }
                 throw error
             }
             if error is CancellationError {
+                if let replacementToken {
+                    abandonSteeringReplacement(token: replacementToken)
+                }
                 throw error
             }
             let message = displayText(for: provider.normalizeError(error))
@@ -1182,7 +1266,8 @@ package actor ACPAgentSessionController {
         emit(.stream(stop))
         emitTerminal(
             state: terminalState(for: stopReason),
-            errorText: terminalErrorText(for: stopReason)
+            errorText: terminalErrorText(for: stopReason),
+            promptTurnID: promptTurnID
         )
         if state != .closing, state != .closed {
             state = .sessionOpen
@@ -1838,6 +1923,12 @@ package actor ACPAgentSessionController {
     }
 
     package func cancelPrompt() async {
+        if let held = heldSteeringReplacement {
+            heldSteeringReplacement = nil
+            if let terminal = held.heldTerminal {
+                emitTerminal(state: terminal.state, errorText: terminal.errorText)
+            }
+        }
         guard sessionID != nil else { return }
         do {
             try sendSessionCancelNotification()
@@ -1853,7 +1944,32 @@ package actor ACPAgentSessionController {
         }
     #endif
 
+    private struct HeldSteeringReplacement {
+        let token: SteeringReplacementToken
+        var heldTerminal: (state: AgentSessionRunState, errorText: String?)?
+    }
+
+    private var heldSteeringReplacement: HeldSteeringReplacement?
+
+    package func abandonSteeringReplacement(token: SteeringReplacementToken) {
+        guard let held = heldSteeringReplacement, held.token == token else { return }
+        heldSteeringReplacement = nil
+        if let terminal = held.heldTerminal {
+            emitTerminal(state: terminal.state, errorText: terminal.errorText)
+        }
+    }
+
     package func interruptActivePromptForSteering(timeoutSeconds: TimeInterval = 15) async throws {
+        _ = try await interruptActivePromptForSteering(
+            timeoutSeconds: timeoutSeconds,
+            replacementBatchID: nil
+        )
+    }
+
+    package func interruptActivePromptForSteering(
+        timeoutSeconds: TimeInterval = 15,
+        replacementBatchID: UUID?
+    ) async throws -> SteeringInterruptDisposition {
         guard sessionID != nil else {
             throw ControllerError.invalidState(expected: "sessionOpen or promptRunning", actual: state)
         }
@@ -1872,27 +1988,64 @@ package actor ACPAgentSessionController {
             guard state == .promptRunning || state == .sessionOpen else {
                 throw ControllerError.invalidState(expected: "sessionOpen or promptRunning", actual: state)
             }
-            if state == .promptRunning {
-                log("ACP steering interrupt sending session/cancel turn=\(promptTurnID)")
-                try sendSessionCancelNotification()
-            } else {
-                log("ACP steering interrupt waiting stale active turn=\(promptTurnID) state=\(state.rawValue)")
+            let token = replacementBatchID.map {
+                SteeringReplacementToken(predecessorPromptTurnID: promptTurnID, replacementBatchID: $0)
             }
-            cancelPendingPermissionRequestsLocally()
-            try await waitForPromptSettlement(turnID: promptTurnID, timeoutSeconds: timeoutSeconds)
+            if let token {
+                heldSteeringReplacement = HeldSteeringReplacement(token: token, heldTerminal: nil)
+            }
+            do {
+                if state == .promptRunning {
+                    log("ACP steering interrupt sending session/cancel turn=\(promptTurnID)")
+                    try sendSessionCancelNotification()
+                } else {
+                    log("ACP steering interrupt waiting stale active turn=\(promptTurnID) state=\(state.rawValue)")
+                }
+                cancelPendingPermissionRequestsLocally()
+                try await waitForPromptSettlement(turnID: promptTurnID, timeoutSeconds: timeoutSeconds)
+            } catch {
+                if let token {
+                    abandonSteeringReplacement(token: token)
+                }
+                throw error
+            }
             if activePromptTurnID == promptTurnID {
                 log("ACP steering interrupt clearing settled turn still marked active turn=\(promptTurnID) state=\(state.rawValue)")
                 settlePromptTurn(promptTurnID, result: .success(()))
             }
             log("ACP steering interrupt prompt settled turn=\(promptTurnID) state=\(state.rawValue) hasActiveTurn=\(activePromptTurnID != nil)")
-            guard state != .closing, state != .closed else {
+            guard state != .closing, state != .closed, state != .failed else {
+                if let token {
+                    abandonSteeringReplacement(token: token)
+                }
                 throw ControllerError.transportClosed
+            }
+            if let token {
+                if let held = heldSteeringReplacement, held.token == token {
+                    if held.heldTerminal?.state == .completed {
+                        abandonSteeringReplacement(token: token)
+                        if state == .promptRunning {
+                            state = .sessionOpen
+                        }
+                        return .predecessorCompleted
+                    }
+                    resetPerTurnStateForSteeringPrompt()
+                    if state == .promptRunning {
+                        state = .sessionOpen
+                    }
+                    return .interrupted(token)
+                }
+                // Token was cleared while awaiting settlement (e.g. Stop or process-wide failure).
+                if state == .promptRunning {
+                    state = .sessionOpen
+                }
+                return .predecessorCompleted
             }
             resetPerTurnStateForSteeringPrompt()
             if state == .promptRunning {
                 state = .sessionOpen
             }
-            return
+            return .predecessorCompleted
         }
 
         guard state == .sessionOpen || state == .promptRunning else {
@@ -1904,7 +2057,15 @@ package actor ACPAgentSessionController {
         } else {
             log("ACP steering interrupt skipped; controller already sessionOpen")
         }
-        resetPerTurnStateForSteeringPrompt()
+        if replacementBatchID == nil {
+            resetPerTurnStateForSteeringPrompt()
+            return .predecessorCompleted
+        }
+        if !didEmitTerminal {
+            resetPerTurnStateForSteeringPrompt()
+            return .readyWithoutPredecessor
+        }
+        return .predecessorCompleted
     }
 
     private func sendSessionCancelNotification() throws {
@@ -2932,6 +3093,7 @@ package actor ACPAgentSessionController {
         let turnID: UUID
         let overlaps: Bool
         let receipt: PromptWriteReceipt?
+        let replacementToken: SteeringReplacementToken?
     }
 
     private func sendRequest(
@@ -2965,10 +3127,19 @@ package actor ACPAgentSessionController {
                     "id": requestID.jsonValue,
                     "method": method,
                     "params": params
-                ]) { [self] in
+                ], onWriteAttempt: { [self] in
                     if let promptDispatch {
                         try preparePromptWrite(promptDispatch, requestKey: requestID.storageKey)
                     }
+                }, onFirstPositiveWrite: promptDispatch?.receipt.map { receipt in
+                    { receipt.noteWriteAttempted() }
+                })
+                // Commit replacement suppression synchronously inside the actor right after
+                // frame write, before awaiting the RPC response or firing receipt notifications.
+                if let token = promptDispatch?.replacementToken,
+                   heldSteeringReplacement?.token == token
+                {
+                    heldSteeringReplacement = nil
                 }
                 promptDispatch?.receipt?.noteWritten()
             } catch {
@@ -2980,6 +3151,14 @@ package actor ACPAgentSessionController {
     }
 
     private func preparePromptWrite(_ dispatch: PromptDispatch, requestKey: String) throws {
+        if let token = dispatch.replacementToken {
+            guard heldSteeringReplacement?.token == token else {
+                throw ControllerError.invalidState(expected: "active steering replacement token", actual: state)
+            }
+        }
+        if let receipt = dispatch.receipt, !receipt.tryClaimWriteAdmission() {
+            throw ControllerError.invalidState(expected: "unrevoked prompt write receipt", actual: state)
+        }
         if steersWithoutCancellingPrompt {
             if dispatch.overlaps {
                 try Task.checkCancellation()
@@ -2992,8 +3171,6 @@ package actor ACPAgentSessionController {
                 supersededPromptRequestKey = activePromptRequestKey
                 supersededPromptTurnID = activePromptTurnID
                 self.activePromptTurnID = dispatch.turnID
-                // The pipe writer reports errno, not whether a prefix was written.
-                dispatch.receipt?.noteWriteAttempted()
             } else if activePromptTurnID != dispatch.turnID {
                 throw ControllerError.invalidState(expected: "current Antigravity prompt", actual: state)
             }
@@ -3001,7 +3178,11 @@ package actor ACPAgentSessionController {
         }
     }
 
-    private func sendJSONLine(_ payload: [String: Any], onWriteAttempt: (() throws -> Void)? = nil) throws {
+    private func sendJSONLine(
+        _ payload: [String: Any],
+        onWriteAttempt: (() throws -> Void)? = nil,
+        onFirstPositiveWrite: (() -> Void)? = nil
+    ) throws {
         guard let stdinDescriptor = process?.stdinDescriptor else {
             throw ControllerError.processNotRunning
         }
@@ -3015,7 +3196,7 @@ package actor ACPAgentSessionController {
             diagnose(.outboundJSON(line))
         }
         try onWriteAttempt?()
-        try FDWriteSupport.writeAll(frame, to: stdinDescriptor)
+        try FDWriteSupport.writeAll(frame, to: stdinDescriptor, onFirstPositiveWrite: onFirstPositiveWrite)
     }
 
     private func failPendingRequests(with error: Error) {
@@ -4668,7 +4849,23 @@ package actor ACPAgentSessionController {
         _ = eventsContinuation?.yield(event)
     }
 
-    private func emitTerminal(state: AgentSessionRunState, errorText: String?) {
+    private func emitTerminal(
+        state: AgentSessionRunState,
+        errorText: String?,
+        promptTurnID: UUID? = nil
+    ) {
+        if let promptTurnID,
+           var held = heldSteeringReplacement,
+           held.token.predecessorPromptTurnID == promptTurnID,
+           state != .failed
+        {
+            held.heldTerminal = (state, errorText)
+            heldSteeringReplacement = held
+            recentDevinToolCalls.removeAll()
+            recentDevinToolCallIDs.removeAll()
+            return
+        }
+        heldSteeringReplacement = nil
         guard !didEmitTerminal else { return }
         didEmitTerminal = true
         recentDevinToolCalls.removeAll()

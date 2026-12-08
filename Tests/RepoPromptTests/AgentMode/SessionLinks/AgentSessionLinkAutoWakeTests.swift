@@ -1020,7 +1020,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             }
             let instruction = AgentTabSession.ACPSteeringInstruction(
                 id: UUID(), targetRunID: f.session.runID, targetRunAttemptID: f.session.activeRunAttemptID,
-                providerText: "Canonical terminal follow-up", interruptedPromptProviderText: nil,
+                providerText: "Canonical terminal follow-up",
                 attachments: [], taggedFileAttachments: [], draftText: "Original follow-up draft",
                 optimisticUserItemID: nil, createdAt: Date()
             )
@@ -3619,7 +3619,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             .codexFallback(queueID: wakeID),
             .headlessRun(runID: wakeID),
             .acpPromptTurn(runAttemptID: wakeID),
-            .acpActiveSteering(runAttemptID: wakeID),
+            .acpActiveSteering(batchID: wakeID),
             .waitingContinuation(waitID: wakeID)
         ] {
             XCTAssertNil(
@@ -9356,7 +9356,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
                 fixture.viewModel.linkExecutionRuntime.agentSessionLinkReleasePeriodicACPContinuationSlot(for: fixture.session)
                 XCTAssertEqual(fixture.session.oversight.pendingAutoWake?.wakeID, wakeID)
             }
-            for foreign: AgentSessionLinkPromptDispatchID in [.acpPromptTurn(runAttemptID: UUID()), .acpActiveSteering(runAttemptID: runAttemptID)] {
+            for foreign: AgentSessionLinkPromptDispatchID in [.acpPromptTurn(runAttemptID: UUID()), .acpActiveSteering(batchID: runAttemptID)] {
                 var attempt = acquired
                 attempt.periodicProducerDispatchID = foreign
                 fixture.session.oversight.pendingAutoWake = attempt

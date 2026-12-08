@@ -80,6 +80,10 @@ final class ACPIntegratedAgentModeRunner {
     private let antigravityHostIsDrained: (UUID) -> Bool
     private var toolTrackingByTabID: [UUID: AgentToolTrackingController] = [:]
     private var toolTrackingRunIDByTabID: [UUID: UUID] = [:]
+    private var toolTrackingOwnerByTabID: [UUID: AgentRunOwnership] = [:]
+    /// Host-owned callbacks for ACP attempt steering readiness and exact terminal cut.
+    var onACPSteeringAttemptReady: (@MainActor (AgentTabSession) -> Void)?
+    var onACPSteeringTerminalCut: (@MainActor (AgentTabSession, AgentRunOwnership, ACPAgentSessionController?, AgentSessionRunState) -> Void)?
     private enum ToolObservationSource: Equatable { case tracker, provider }
     private var acpTrackerInvocationIDsByTabID: [UUID: Set<UUID>] = [:]
     private var acpProviderInvocationIDsByTabID: [UUID: Set<UUID>] = [:]
@@ -274,6 +278,12 @@ final class ACPIntegratedAgentModeRunner {
         if localComposerCandidate != nil {
             session.noteAcceptedTaskInput()
         }
+        let steeringLedger = AgentACPSteeringAttemptLedger(ownership: ownership)
+        steeringLedger.onReady = { [weak self, weak session] in
+            guard let self, let session else { return }
+            onACPSteeringAttemptReady?(session)
+        }
+        session.acpSteeringAttemptLedger = steeringLedger
         session.acpWorkspaceAdmission = AgentACPWorkspaceAdmission(input: workspace, ownership: ownership, session: session)
         let runAttemptID = ownership.attemptID
         session.recordRunProgress(ownership: ownership, kind: .stageTransition, stage: .preparingRuntime)
@@ -365,6 +375,7 @@ final class ACPIntegratedAgentModeRunner {
                     session: session,
                     ownership: ownership,
                     runID: runID,
+                    initialUserMessage: initialUserMessage,
                     initialMessageForRun: initialMessageForRun,
                     dedicatedNoteID: dedicatedNoteID,
                     attachments: attachments,
@@ -494,7 +505,9 @@ final class ACPIntegratedAgentModeRunner {
                                 session.acpController = controller
                                 let requiresPrePromptMCPRouting = runRequest.agentKind.requiresPrePromptAgentModeMCPRouting
                                 session.installRunAttemptTerminalResources(ownership: ownership) { [weak self] terminalState in
-                                    let trackerTeardown = self?.prepareToolTrackingTeardown(for: session, matchingRunID: runID)
+                                    let trackerTeardown = self?.prepareToolTrackingTeardown(
+                                        for: session, matchingOwnership: ownership, matchingRunID: runID
+                                    )
                                     return {
                                         await trackerTeardown?()
                                         switch terminalState {
@@ -528,6 +541,7 @@ final class ACPIntegratedAgentModeRunner {
                                         session: session,
                                         runID: runID,
                                         runAttemptID: runAttemptID,
+                                        initialUserMessage: initialUserMessage,
                                         initialMessageForRun: initialMessageForRun,
                                         attachments: attachments,
                                         controller: controller,
@@ -599,6 +613,7 @@ final class ACPIntegratedAgentModeRunner {
         session: AgentTabSession,
         ownership: AgentRunOwnership,
         runID: UUID,
+        initialUserMessage: String = "",
         initialMessageForRun: String,
         dedicatedNoteID: AgentSelfCompactionDispatchID?,
         attachments: [AgentFileAttachment],
@@ -618,7 +633,9 @@ final class ACPIntegratedAgentModeRunner {
             : makeLease(runID)
         let leaseDisposition = providerControlCommand == nil ? nil : ProviderControlLeaseDisposition()
         session.installRunAttemptTerminalResources(ownership: ownership) { [weak self] terminalState in
-            let trackerTeardown = self?.prepareToolTrackingTeardown(for: session, matchingRunID: runID)
+            let trackerTeardown = self?.prepareToolTrackingTeardown(
+                for: session, matchingOwnership: ownership, matchingRunID: runID
+            )
             return {
                 await trackerTeardown?()
                 switch terminalState {
@@ -648,6 +665,7 @@ final class ACPIntegratedAgentModeRunner {
                 session: session,
                 runID: runID,
                 runAttemptID: runAttemptID,
+                initialUserMessage: initialUserMessage,
                 initialMessageForRun: initialMessageForRun,
                 dedicatedNoteID: dedicatedNoteID,
                 attachments: attachments,
@@ -770,6 +788,7 @@ final class ACPIntegratedAgentModeRunner {
               let ownership = session.activeRunOwnership,
               ownership.attemptID == runAttemptID
         else { return }
+        onACPSteeringTerminalCut?(session, ownership, nil, .failed)
         await terminalCommitBarrier.commit(.init(
             binding: hooks.bindTerminalSession(session),
             ownership: ownership,
@@ -803,12 +822,25 @@ final class ACPIntegratedAgentModeRunner {
         targetRunID: UUID?,
         targetRunAttemptID: UUID?,
         targetController: ACPAgentSessionController,
+        batchID: UUID = UUID(),
+        ledger: AgentACPSteeringAttemptLedger? = nil,
         writeReceipt: ACPAgentSessionController.PromptWriteReceipt? = nil,
         inputResourcesAreCurrent: @escaping @MainActor () -> Bool = { true },
         validateInputResources: (@MainActor () async -> Bool)? = nil,
-        dispatchObservations: [AgentRunDispatchObservation] = []
+        dispatchObservations: [AgentRunDispatchObservation] = [],
+        settleObservationsOnRefusal: Bool = true
     ) async -> Bool {
-        guard inputResourcesAreCurrent() else { return false }
+        let ledgerAllowsWrite = {
+            ledger?.canWrite(batchID: batchID) ?? true
+        }
+        let refuseObservations = {
+            if settleObservationsOnRefusal {
+                dispatchObservations.forEach { $0.confirmNotAttempted() }
+            } else {
+                dispatchObservations.forEach { $0.cancelPreparedPhysicalWrite() }
+            }
+        }
+        guard inputResourcesAreCurrent(), ledgerAllowsWrite() else { return false }
         guard session.operationAdmissionFailureMessage == nil else { return false }
         guard runRequest.agentKind == session.selectedAgent,
               runRequest.agentKind.acpProviderID != nil,
@@ -828,7 +860,7 @@ final class ACPIntegratedAgentModeRunner {
             log("active prompt preflight rejected incompatible ACP request model=\(runRequest.modelString ?? "default") workspace=\(runRequest.workspacePath ?? "nil")", runID: runID)
             return false
         }
-        guard inputResourcesAreCurrent(), session.runState == .running,
+        guard inputResourcesAreCurrent(), ledgerAllowsWrite(), session.runState == .running,
               session.runID == runID,
               session.activeRunAttemptID == runAttemptID,
               session.acpController === controller
@@ -843,12 +875,31 @@ final class ACPIntegratedAgentModeRunner {
         // dynamic model aliases (notably Cursor `auto`) can fail before session/cancel.
 
         let steersWithoutCancel = controller.steersWithoutCancellingPrompt
+        var replacementToken: ACPAgentSessionController.SteeringReplacementToken?
+        let abandonReplacementIfNeeded = { [controller] in
+            if let token = replacementToken {
+                replacementToken = nil
+                await controller.abandonSteeringReplacement(token: token)
+            }
+        }
         if !steersWithoutCancel {
             setRunningStatus("Interrupting…", source: .transport, session: session, urgent: true)
             log("active steering interrupt begin attempt=\(runAttemptID)", runID: runID)
             do {
-                try await controller.interruptActivePromptForSteering()
-                log("active steering interrupt settled attempt=\(runAttemptID)", runID: runID)
+                let disposition = try await controller.interruptActivePromptForSteering(replacementBatchID: batchID)
+                switch disposition {
+                case let .interrupted(token):
+                    replacementToken = token
+                    ledger?.recordActualCancel(batchID: batchID)
+                    log("active steering interrupt settled attempt=\(runAttemptID) token=\(token.replacementBatchID)", runID: runID)
+                case .predecessorCompleted:
+                    // Predecessor settled naturally; route this batch to warm typed follow-up
+                    // instead of writing into a finished attempt.
+                    log("active steering skipped; predecessor already completed attempt=\(runAttemptID)", runID: runID)
+                    return false
+                case .readyWithoutPredecessor:
+                    log("active steering continuing without active predecessor attempt=\(runAttemptID)", runID: runID)
+                }
             } catch {
                 let normalized = await controller.normalizeError(error)
                 let normalizedText = displayText(for: normalized)
@@ -857,11 +908,12 @@ final class ACPIntegratedAgentModeRunner {
             }
         }
 
-        guard inputResourcesAreCurrent(), session.runState == .running,
+        guard inputResourcesAreCurrent(), ledgerAllowsWrite(), session.runState == .running,
               session.runID == runID,
               session.activeRunAttemptID == runAttemptID,
               session.acpController === controller
         else {
+            await abandonReplacementIfNeeded()
             log("active steering became stale after interrupt state=\(session.runState.rawValue) currentRunID=\(String(describing: session.runID)) currentAttempt=\(String(describing: session.activeRunAttemptID))", runID: runID)
             return false
         }
@@ -872,7 +924,10 @@ final class ACPIntegratedAgentModeRunner {
         if let dispatchID = carry.dispatchID,
            !session.selfCompactNoteDispatchIsCurrent(dispatchID)
         {
-            if carry.exactNote { return false }
+            if carry.exactNote {
+                await abandonReplacementIfNeeded()
+                return false
+            }
             carry = .init(text: messageForRun, dispatchID: nil)
         }
         let agentMessage = carry.exactNote
@@ -883,10 +938,10 @@ final class ACPIntegratedAgentModeRunner {
                 runID,
                 attachments
             )
-        // Active ACP steering is its own logical dispatch. A false return proves only that
-        // completion was not observed. The caller must consult its write receipt before
-        // requeueing: a written prompt with a lost response must never be replayed.
-        let oversightDispatch = AgentSessionLinkPromptDispatchID.acpActiveSteering(runAttemptID: runAttemptID)
+        // Active ACP steering is its own logical dispatch keyed by immutable batch UUID.
+        // A false return proves only that completion was not observed. The caller must consult
+        // its write receipt before requeueing: a written prompt with a lost response must never be replayed.
+        let oversightDispatch = AgentSessionLinkPromptDispatchID.acpActiveSteering(batchID: batchID)
         var monitoring: AgentModeRunService.AgentSessionLinkDecoratedAgentMessage?
         defer { withExtendedLifetime(monitoring?.quietMarkerProducerLifetime) {} }
         var inputProof: AgentSessionLinkProviderInputRelease.Proof?
@@ -901,22 +956,30 @@ final class ACPIntegratedAgentModeRunner {
                     session,
                     oversightDispatch
                 )
+                await abandonReplacementIfNeeded()
                 return false
             }
-            guard inputResourcesAreCurrent(), await validateInputResources?() ?? true, inputResourcesAreCurrent() else {
+            guard inputResourcesAreCurrent(), ledgerAllowsWrite(), await validateInputResources?() ?? true,
+                  inputResourcesAreCurrent(), ledgerAllowsWrite()
+            else {
                 hooks.providerInput.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, oversightDispatch)
+                await abandonReplacementIfNeeded()
                 return false
             }
             guard retainPhysicalDispatchAfterProof(
                 session: session, runID: runID, runAttemptID: runAttemptID,
                 controller: controller, dispatch: oversightDispatch
-            ) else { return false }
+            ) else {
+                await abandonReplacementIfNeeded()
+                return false
+            }
             inputProof = await hooks.providerInput.proveAgentSessionLinkProviderInput(session, decorated.claim)
-            guard inputResourcesAreCurrent(), retainPhysicalDispatchAfterProof(
+            guard inputResourcesAreCurrent(), ledgerAllowsWrite(), retainPhysicalDispatchAfterProof(
                 session: session, runID: runID, runAttemptID: runAttemptID,
                 controller: controller, dispatch: oversightDispatch
             ) else {
-                dispatchObservations.forEach { $0.confirmNotAttempted() }
+                refuseObservations()
+                await abandonReplacementIfNeeded()
                 return false
             }
             if !dispatchObservations.isEmpty {
@@ -927,12 +990,13 @@ final class ACPIntegratedAgentModeRunner {
                         break
                     }
                 }
-                guard allRetired, inputResourcesAreCurrent(), retainPhysicalDispatchAfterProof(
+                guard allRetired, inputResourcesAreCurrent(), ledgerAllowsWrite(), retainPhysicalDispatchAfterProof(
                     session: session, runID: runID, runAttemptID: runAttemptID,
                     controller: controller, dispatch: oversightDispatch
                 ) else {
-                    dispatchObservations.forEach { $0.confirmNotAttempted() }
+                    refuseObservations()
                     hooks.providerInput.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, oversightDispatch)
+                    await abandonReplacementIfNeeded()
                     return false
                 }
             }
@@ -940,11 +1004,12 @@ final class ACPIntegratedAgentModeRunner {
                 session,
                 oversightDispatch
             ) else {
-                dispatchObservations.forEach { $0.confirmNotAttempted() }
+                refuseObservations()
                 hooks.providerInput.recordAgentSessionLinkPhysicalDispatchNotAttempted(
                     session,
                     oversightDispatch
                 )
+                await abandonReplacementIfNeeded()
                 return false
             }
             monitoring = decorated
@@ -956,11 +1021,12 @@ final class ACPIntegratedAgentModeRunner {
                     break
                 }
             }
-            guard allRetired, inputResourcesAreCurrent(),
+            guard allRetired, inputResourcesAreCurrent(), ledgerAllowsWrite(),
                   session.runID == runID, session.activeRunAttemptID == runAttemptID,
                   session.acpController === controller
             else {
-                dispatchObservations.forEach { $0.confirmNotAttempted() }
+                refuseObservations()
+                await abandonReplacementIfNeeded()
                 return false
             }
         }
@@ -968,19 +1034,24 @@ final class ACPIntegratedAgentModeRunner {
             guard session.selfCompactNoteDispatchIsCurrent(dispatchID),
                   AgentSelfCompactParkedPrefix.markAttempted(dispatchID, session: session)
             else {
-                dispatchObservations.forEach { $0.confirmNotAttempted() }
+                refuseObservations()
                 // The failed claim does not own an attempt marker to clear.
                 if !carry.exactNote {
                     hooks.providerInput.recordAgentSessionLinkPhysicalDispatchFailure(session, oversightDispatch)
                 }
+                await abandonReplacementIfNeeded()
                 return false
             }
             hooks.persistence.scheduleSave(session)
         }
 
         do {
-            guard inputResourcesAreCurrent() else {
-                dispatchObservations.forEach { $0.confirmNotAttempted() }
+            guard inputResourcesAreCurrent(), ledgerAllowsWrite() else {
+                refuseObservations()
+                if !carry.exactNote {
+                    hooks.providerInput.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, oversightDispatch)
+                }
+                await abandonReplacementIfNeeded()
                 return false
             }
             if let owner = session.activeRunOwnership, session.quietLedger.quietMode(owner: owner) == .exactZeroToolToken {
@@ -989,37 +1060,48 @@ final class ACPIntegratedAgentModeRunner {
             log("active steering session/prompt begin attempt=\(runAttemptID)", runID: runID)
             let released = inputProof.map { hooks.providerInput.handoffAgentSessionLinkProviderInput(session, oversightDispatch, monitoring?.claim, $0) }
             guard released?.mustAbortDispatch != true else {
-                dispatchObservations.forEach { $0.confirmNotAttempted() }
+                refuseObservations()
+                if !carry.exactNote {
+                    hooks.providerInput.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, oversightDispatch)
+                }
+                await abandonReplacementIfNeeded()
                 return false
             }
             let oracle = carry.exactNote ? nil : session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
             defer { session.oracleBackgroundAwareness.release(oracle) }
             let outbound = released?.message(agentMessage) ?? agentMessage
             let acknowledge = reserveWakeMarkerAcknowledgment(session: session, monitoring: monitoring, claim: released?.claim)
+            let tokenForPrompt = replacementToken
+            replacementToken = nil
             dispatchObservations.forEach { $0.beginAttempt() }
             try await controller.prompt(
                 oracle?.decorating(outbound) ?? outbound, request: runRequest,
                 writeReceipt: writeReceipt, steeringActivePrompt: steersWithoutCancel,
+                replacementToken: tokenForPrompt,
                 acknowledgeBeforeTerminal: acknowledge
             )
             dispatchObservations.forEach { $0.confirmDispatch() }
             session.oracleBackgroundAwareness.accept(oracle)
             acceptPromptInput(session: session, monitoring: acknowledge == nil ? monitoring : nil, claim: released?.claim, carry: carry)
             log("active steering session/prompt completed attempt=\(runAttemptID)", runID: runID)
-            let identity = await controller.currentProviderSessionIdentity()
-            applyProviderSessionIdentity(identity, session: session)
+            if ownsOriginalAttemptOrTerminal(session, runID: runID, runAttemptID: runAttemptID) {
+                let identity = await controller.currentProviderSessionIdentity()
+                if ownsOriginalAttemptOrTerminal(session, runID: runID, runAttemptID: runAttemptID) {
+                    applyProviderSessionIdentity(identity, session: session)
+                }
+            }
             // A successful prompt return means the steering prompt was delivered and
             // completed at the ACP layer. The event consumer may already have handled
             // the terminal and finalized the run, so do not require the original
             // activeRunAttemptID to still be present here.
             return true
         } catch is ACPAgentSessionController.PromptTextBudgetExceeded {
-            dispatchObservations.forEach { $0.confirmNotAttempted() }
+            refuseObservations()
             await recordPromptFailure(session: session, controller: controller, carry: carry, oversightDispatch: oversightDispatch)
             return false
         } catch {
             if writeReceipt?.mayHaveBeenWritten == false {
-                dispatchObservations.forEach { $0.confirmNotAttempted() }
+                refuseObservations()
             } else {
                 dispatchObservations.forEach { $0.finish() }
             }
@@ -1068,11 +1150,13 @@ final class ACPIntegratedAgentModeRunner {
               ownership.attemptID == runAttemptID
         else { return }
         hooks.providerInput.recordPendingHandoffSendOutcome(session, false)
+        let terminalState: AgentSessionRunState = errorText == nil ? .cancelled : .failed
+        onACPSteeringTerminalCut?(session, ownership, nil, terminalState)
         await terminalCommitBarrier.commit(.init(
             binding: hooks.bindTerminalSession(session),
             ownership: ownership,
             expectedRunID: runID,
-            terminalState: errorText == nil ? .cancelled : .failed,
+            terminalState: terminalState,
             source: errorText == nil ? "acp.startupCancelled" : "acp.startupFailure",
             errorText: errorText,
             attachmentReservationID: attachmentReservationID,
@@ -1098,6 +1182,7 @@ final class ACPIntegratedAgentModeRunner {
         guard isStartupStillCurrent(session: session, runAttemptID: ownership.attemptID),
               session.activeRunOwnership == ownership else { return }
         hooks.providerInput.recordPendingHandoffSendOutcome(session, false)
+        onACPSteeringTerminalCut?(session, ownership, nil, .cancelled)
         await terminalCommitBarrier.commit(.init(
             binding: hooks.bindTerminalSession(session), ownership: ownership,
             expectedRunID: session.runID, terminalState: .cancelled,
@@ -1173,6 +1258,7 @@ final class ACPIntegratedAgentModeRunner {
         session: AgentTabSession,
         runID: UUID,
         runAttemptID: UUID,
+        initialUserMessage: String = "",
         initialMessageForRun: String,
         attachments: [AgentFileAttachment],
         controller: ACPAgentSessionController,
@@ -1317,6 +1403,7 @@ final class ACPIntegratedAgentModeRunner {
                     session: session,
                     runID: runID,
                     runAttemptID: runAttemptID,
+                    initialUserMessage: initialUserMessage,
                     initialMessageForRun: initialMessageForPromptTurn,
                     attachments: attachments,
                     controller: controller,
@@ -1380,6 +1467,7 @@ final class ACPIntegratedAgentModeRunner {
         session: AgentTabSession,
         runID: UUID,
         runAttemptID: UUID,
+        initialUserMessage: String = "",
         initialMessageForRun: String,
         dedicatedNoteID: AgentSelfCompactionDispatchID?,
         attachments: [AgentFileAttachment],
@@ -1501,6 +1589,7 @@ final class ACPIntegratedAgentModeRunner {
                     session: session,
                     runID: runID,
                     runAttemptID: runAttemptID,
+                    initialUserMessage: initialUserMessage,
                     initialMessageForRun: initialMessageForRun,
                     attachments: attachments,
                     controller: controller,
@@ -1548,6 +1637,7 @@ final class ACPIntegratedAgentModeRunner {
         session: AgentTabSession,
         runID: UUID,
         runAttemptID: UUID,
+        initialUserMessage: String = "",
         initialMessageForRun: String,
         attachments: [AgentFileAttachment],
         controller: ACPAgentSessionController,
@@ -1761,7 +1851,34 @@ final class ACPIntegratedAgentModeRunner {
             testPromptConsumerCreated?()
         #endif
         let consumeTask = makeEventConsumer(events, session: session, runID: runID, runAttemptID: runAttemptID)
-        let writeReceipt = dispatchObservation.map { _ in ACPAgentSessionController.PromptWriteReceipt() }
+        let activeLedger = session.acpSteeringAttemptLedger?.ownership.attemptID == runAttemptID
+            ? session.acpSteeringAttemptLedger : nil
+        activeLedger?.markConsumerReady()
+        let isRowlessSystemOrWakeTurn = dedicatedNoteID != nil
+            || session.oversight.pendingAutoWakeOwnsTransportBoundary
+        let trimmedInitialUserMessage = initialUserMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        let initialProvenance: [AgentACPSteeringAttemptLedger.ReplayableUserIntent] = if !isRowlessSystemOrWakeTurn {
+            if let explicit = startOutcome?.acpInitialProvenance {
+                explicit
+            } else if !trimmedInitialUserMessage.isEmpty {
+                [AgentACPSteeringAttemptLedger.ReplayableUserIntent(
+                    sourceID: dispatchObservation?.promotedQueueID ?? UUID(),
+                    providerText: initialUserMessage
+                )]
+            } else {
+                []
+            }
+        } else {
+            []
+        }
+        let writeReceipt = ACPAgentSessionController.PromptWriteReceipt { [weak session, weak activeLedger] in
+            Task { @MainActor in
+                guard let session, let activeLedger,
+                      session.acpSteeringAttemptLedger === activeLedger
+                else { return }
+                activeLedger.noteInitialPromptWritten(provenance: initialProvenance)
+            }
+        }
         let carriesSwitchHandover = session.pendingHandoff.providerSwitchDelivery == .sending
             && session.pendingHandoff.isStagedForSend && session.pendingHandoff.providerSwitchAcceptedID == nil
         do {
@@ -1817,7 +1934,7 @@ final class ACPIntegratedAgentModeRunner {
                 errorText: "Prompt is too long for Antigravity's \(AgentProviderHandover.antigravityMaximumPromptBytes)-byte limit."
             )
         } catch {
-            if writeReceipt?.mayHaveBeenWritten == false { dispatchObservation?.confirmNotAttempted() }
+            if !writeReceipt.mayHaveBeenWritten { dispatchObservation?.confirmNotAttempted() }
             else { dispatchObservation?.finish() }
             await recordPromptFailure(session: session, controller: controller, carry: carry, oversightDispatch: oversightDispatch)
             let normalizedError = await controller.normalizeError(error)
@@ -2336,14 +2453,6 @@ final class ACPIntegratedAgentModeRunner {
                     }
                 }
             case let .terminal(state, errorText):
-                if session.pendingSupersedingTurnCompletions > 0 {
-                    session.pendingSupersedingTurnCompletions -= 1
-                    if session.runState.isActive {
-                        session.runState = .running
-                        setRunningStatus("Thinking…", source: .transport, session: session, urgent: true)
-                    }
-                    continue
-                }
                 switch state {
                 case .completed:
                     return .completed
@@ -2380,6 +2489,7 @@ final class ACPIntegratedAgentModeRunner {
         ), let ownership = session.activeRunOwnership,
         ownership.attemptID == runAttemptID else { return }
         hooks.providerInput.recordPendingHandoffSendOutcome(session, false)
+        onACPSteeringTerminalCut?(session, ownership, controller, .failed)
         await hooks.commitAcquireFailure(
             session: session, outcome: outcome, runID: runID, ownership: ownership,
             attachmentReservationID: attachmentReservationID,
@@ -2448,6 +2558,21 @@ final class ACPIntegratedAgentModeRunner {
             log("finalize ignored; session no longer owns run", runID: runID)
             return
         }
+        // Drain already-enqueued MCP tool result callbacks while this attempt's tracker is still
+        // current so retiring the tracker at terminal commit does not drop final tool results.
+        if terminalState == .completed,
+           let tracker = toolTrackingByTabID[session.tabID],
+           tracker.isTracking(runID: runID, attemptID: ownership.attemptID)
+        {
+            await tracker.waitForPendingEventDeliveries()
+            guard session.activeRunOwnership == ownership else {
+                log("finalize ignored after tracker drain; session no longer owns run", runID: runID)
+                return
+            }
+        }
+        // Synchronously close the ACP steering attempt owner and settle unwritten same-attempt
+        // steering BEFORE terminalCommitBarrier.commit reserves any completed follow-up.
+        onACPSteeringTerminalCut?(session, ownership, controller, terminalState)
         let supportsSessionResume = terminalState == .completed && controller != nil
         var binding = hooks.bindTerminalSession(session)
         let classifiesQuiet = supportsSessionResume && errorText == nil && session.quietLedger.quietMode(owner: ownership) == .exactZeroToolToken
@@ -2481,7 +2606,6 @@ final class ACPIntegratedAgentModeRunner {
             notifyTurnComplete: notifyTurnComplete,
             classifiesQuietCheckIn: classifiesQuiet,
             prepareProviderState: {
-                session.pendingSupersedingTurnCompletions = 0
                 if retainsController {
                     // Nothing reached the provider; the session's controller and run identity stand.
                 } else if terminalState != .completed {
@@ -2566,22 +2690,33 @@ final class ACPIntegratedAgentModeRunner {
         runID: UUID,
         clientNameHint: String
     ) async {
-        guard session.runID == runID, session.runState.isActive else { return }
+        guard let owner = session.activeRunOwnership,
+              session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID),
+              session.runState.isActive
+        else { return }
         #if DEBUG
             print("[ACPAgentRunToolTracking] ACP startToolTracking session=\(session.activeAgentSessionID?.uuidString ?? "nil") tab=\(session.tabID.uuidString) agent=\(session.selectedAgent.rawValue) runID=\(runID.uuidString) clientHint=\(clientNameHint)")
         #endif
+        let previousController = toolTrackingByTabID[session.tabID]
         resetACPToolCorrelation(for: session.tabID)
         toolTrackingRunIDByTabID[session.tabID] = runID
-        let controller = toolTrackingByTabID[session.tabID] ?? {
-            let c = AgentToolTrackingController()
-            toolTrackingByTabID[session.tabID] = c
-            return c
-        }()
-        let owner = session.activeRunOwnership
-        let observesOrdinaryActivity = owner.flatMap { session.quietLedger.quietMode(owner: $0) } == .exactZeroToolToken
-        let ordinaryActivity: (@MainActor @Sendable () -> Void)? = if observesOrdinaryActivity, let owner {
+        toolTrackingOwnerByTabID[session.tabID] = owner
+        let controller = AgentToolTrackingController()
+        toolTrackingByTabID[session.tabID] = controller
+        let observesOrdinaryActivity = session.quietLedger.quietMode(owner: owner) == .exactZeroToolToken
+        let isTrackerCurrent = { [weak self, weak session, weak controller] () -> Bool in
+            guard let self, let session, let controller else { return false }
+            return session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID)
+                && toolTrackingByTabID[session.tabID] === controller
+                && toolTrackingOwnerByTabID[session.tabID] == owner
+        }
+        if let previousController {
+            await previousController.stopTracking()
+            guard isTrackerCurrent() else { return }
+        }
+        let ordinaryActivity: (@MainActor @Sendable () -> Void)? = if observesOrdinaryActivity {
             { [weak session] in
-                guard let session, session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID) else { return }
+                guard let session, isTrackerCurrent() else { return }
                 session.quietLedger.noteOccurrence(owner: owner)
             }
         } else {
@@ -2589,29 +2724,35 @@ final class ACPIntegratedAgentModeRunner {
         }
         await controller.startTracking(
             runID: runID,
-            attemptID: observesOrdinaryActivity ? owner?.attemptID : nil,
+            attemptID: owner.attemptID,
             clientNameHint: clientNameHint,
             onCalled: { [weak self, weak session] invocationID, toolName, args in
-                guard let self, let session else { return }
-                if observesOrdinaryActivity, let activeOwner = session.activeRunOwnership, activeOwner != owner { return }
+                guard let self, let session, isTrackerCurrent() else { return }
                 handleTrackerToolCall(invocationID: invocationID, toolName: toolName, args: args, session: session)
             },
             onCompleted: { [weak self, weak session] invocationID, toolName, args, resultJSON, isError in
-                guard let self, let session else { return }
-                if observesOrdinaryActivity, let activeOwner = session.activeRunOwnership, activeOwner != owner { return }
+                guard let self, let session, isTrackerCurrent() else { return }
                 handleTrackerToolResult(invocationID: invocationID, toolName: toolName, args: args, resultJSON: resultJSON, isError: isError, session: session)
             },
             onOrdinaryActivity: ordinaryActivity
         )
+        if !isTrackerCurrent() {
+            await controller.stopTracking()
+        }
     }
 
     private func prepareToolTrackingTeardown(
         for session: AgentTabSession,
+        matchingOwnership: AgentRunOwnership? = nil,
         matchingRunID: UUID? = nil
     ) -> AgentRunAttemptTerminalResources.Teardown? {
+        if let matchingOwnership, toolTrackingOwnerByTabID[session.tabID] != matchingOwnership {
+            return nil
+        }
         if let matchingRunID, toolTrackingRunIDByTabID[session.tabID] != matchingRunID {
             return nil
         }
+        toolTrackingOwnerByTabID.removeValue(forKey: session.tabID)
         toolTrackingRunIDByTabID.removeValue(forKey: session.tabID)
         guard let controller = toolTrackingByTabID.removeValue(forKey: session.tabID) else { return nil }
         resetACPToolCorrelation(for: session.tabID)

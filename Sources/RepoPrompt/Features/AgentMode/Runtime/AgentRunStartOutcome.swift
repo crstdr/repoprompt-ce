@@ -212,6 +212,7 @@ final class AgentRunDispatchObservation: Equatable {
 
     private let sink = AgentSessionLinkManagedSteerSink()
     private let beforePhysicalWrite: (@MainActor () async -> Bool)?
+    private let onCancelPreparedPhysicalWrite: (@MainActor () -> Void)?
     private let onBeginAttempt: (@MainActor () -> Void)?
     private let onConfirmNotAttempted: (@MainActor () -> Void)?
     private let onSettled: (@MainActor (Outcome) -> Void)?
@@ -232,6 +233,7 @@ final class AgentRunDispatchObservation: Equatable {
 
     init(
         beforePhysicalWrite: (@MainActor () async -> Bool)? = nil,
+        onCancelPreparedPhysicalWrite: (@MainActor () -> Void)? = nil,
         onBeginAttempt: (@MainActor () -> Void)? = nil,
         onConfirmNotAttempted: (@MainActor () -> Void)? = nil,
         onSettled: (@MainActor (Outcome) -> Void)? = nil,
@@ -239,6 +241,7 @@ final class AgentRunDispatchObservation: Equatable {
         settlePromotion: (@MainActor (AgentRunStartStopFence?, PromotionDestination) -> Bool)? = nil
     ) {
         self.beforePhysicalWrite = beforePhysicalWrite
+        self.onCancelPreparedPhysicalWrite = onCancelPreparedPhysicalWrite
         self.onBeginAttempt = onBeginAttempt
         self.onConfirmNotAttempted = onConfirmNotAttempted
         self.onSettled = onSettled
@@ -254,6 +257,15 @@ final class AgentRunDispatchObservation: Equatable {
         guard let beforePhysicalWrite else { return true }
         let prepared = await beforePhysicalWrite()
         return prepared && !settled
+    }
+
+    /// Reverses pre-write retirement without settling this observation, so a healthy promoted
+    /// sibling can be recomposed into a successor active batch without losing its live owner.
+    /// Safe to invoke after `beginAttempt()` only when the transport proves zero bytes were written.
+    func cancelPreparedPhysicalWrite() {
+        guard !settled else { return }
+        attempted = false
+        onCancelPreparedPhysicalWrite?()
     }
 
     func beginAttempt() {
@@ -345,6 +357,10 @@ final class AgentRunStartOutcomeRecorder {
     var dispatchObservation: AgentRunDispatchObservation?
     var deferredTurnHandledByLauncher = false
     var deferredTurnRestorationEntry: AgentSessionQueuedComposerRuntime.RestorableEntry?
+    /// Explicit replayable user-intent provenance for an initial ACP turn started via
+    /// cross-session send or a typed managed rollover, so later consecutive steering preserves
+    /// per-segment managed liveness witnesses if interrupted.
+    var acpInitialProvenance: [AgentACPSteeringAttemptLedger.ReplayableUserIntent]?
 
     private(set) var hasRecordedOutcome = false
     private(set) var outcome: Outcome = .startFailed(message: nil) {
