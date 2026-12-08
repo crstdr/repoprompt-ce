@@ -81,6 +81,12 @@ final class ClaudeAgentModeCoordinator {
         case superseded
     }
 
+    struct CooperativeSteeringContext: Equatable {
+        let expectedControllerID: ObjectIdentifier
+        let holdID: UUID
+        let attemptID: UUID
+    }
+
     struct HostCapabilities {
         let isSessionCurrent: @MainActor (_ session: AgentTabSession) -> Bool
         let requestUIRefresh: @MainActor (_ session: AgentTabSession, _ urgent: Bool) -> Void
@@ -569,7 +575,11 @@ final class ClaudeAgentModeCoordinator {
     private func reconcileEventListener(for session: AgentTabSession, controller: any NativeAgentRuntimeControlling) async {
         await controller.ensureEventsStreamReady()
         let handle = await controller.eventStreamHandle
+        let supportsCooperative = await controller.supportsCooperativeSteering
         guard hostCapabilities.isSessionCurrent(session), sessionOwnsClaudeController(controller, for: session) else { return }
+        if supportsCooperative {
+            session.claudeCooperativeSteeringControllerID = ObjectIdentifier(controller as AnyObject)
+        }
         eventListener(for: session).install(controller: controller, handle: handle)
     }
 
@@ -581,6 +591,11 @@ final class ClaudeAgentModeCoordinator {
     func observeRuntimeInit(_ status: NativeAgentRuntimeRuntimeInitStatus, session: AgentTabSession) -> Bool {
         if let id = status.sessionID, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             updateProviderSessionIDIfNeeded(id, for: session)
+        }
+        if let controller = session.claudeController, status.supportsCooperativeSteering {
+            session.claudeCooperativeSteeringControllerID = ObjectIdentifier(controller as AnyObject)
+        } else {
+            session.claudeCooperativeSteeringControllerID = nil
         }
         session.claudeAutoCompactWindowTokens = status.autoCompactWindowTokens
         guard session.selectedAgent.usesClaudeNativeRuntime else { return false }
@@ -1297,7 +1312,7 @@ final class ClaudeAgentModeCoordinator {
              .invalidControlResponse,
              .controlRequestTimedOut:
             return true
-        case .liveModelSwitchRequiresRestart, .configurationNotCurrent, .cancelledBeforeWrite:
+        case .liveModelSwitchRequiresRestart, .configurationNotCurrent, .cancelledBeforeWrite, .cooperativeSteeringUnsupported:
             // Configuration/pre-write refusals are not evidence of a missing conversation.
             return false
         }
@@ -1465,6 +1480,7 @@ final class ClaudeAgentModeCoordinator {
         attachments _: [AgentFileAttachment],
         intent: NativeSessionIntent,
         allowsCatalogRouteControllerRecovery: Bool,
+        cooperativeSteering: CooperativeSteeringContext? = nil,
         autoEffortSelection: AutoEffortTurnSelection? = nil,
         providerControlCommand: AgentProviderControlCommand? = nil,
         selfCompactDispatchID: AgentSelfCompactionDispatchID? = nil,
@@ -1484,11 +1500,14 @@ final class ClaudeAgentModeCoordinator {
         guard intentIsCurrent(intent, for: session) else { return .superseded }
         let isSelfNote = selfCompactDispatchID?.stage == .note
         let proactiveCompact = providerControlCommand?.claudeWakeCompaction
-        let usesExistingControllerOnly = isSelfNote || proactiveCompact != nil
+        let isCooperativeSteering = cooperativeSteering != nil
+        let usesExistingControllerOnly = isSelfNote || proactiveCompact != nil || isCooperativeSteering
         let isMaintenance = providerControlCommand != nil || isSelfNote
         let auditTurnID = session.pendingTurnRuntimeAnchors.first?.userItemID
         var handler = toolHandler(for: session)
-        handler.resetTurnState(for: session)
+        if !isCooperativeSteering {
+            handler.resetTurnState(for: session)
+        }
 
         // One logical dispatch spans the whole bounded controller-retry loop below: a recycled
         // controller is a transport retry of the *same* user turn, so every attempt must carry a
@@ -1562,8 +1581,8 @@ final class ClaudeAgentModeCoordinator {
             {
                 return refusal
             }
-            // A control command never interrupts: it proceeds only when nothing is in flight.
-            let turnIsClear = if isMaintenance {
+            // A control command or cooperative mid-turn steering never interrupts the active turn.
+            let turnIsClear = if isMaintenance || isCooperativeSteering {
                 true
             } else {
                 await interruptClaudeTurnIfNeeded(
@@ -1622,7 +1641,13 @@ final class ClaudeAgentModeCoordinator {
                 }
                 return .superseded
             }
-            session.acceptClaudeHostTurn(turnID)
+            session.acceptClaudeHostTurn(turnID, isCooperative: isCooperativeSteering)
+            if let cooperativeSteering {
+                session.releaseClaudeCooperativeSettlementHold(
+                    id: cooperativeSteering.holdID,
+                    attemptID: cooperativeSteering.attemptID
+                )
+            }
             return .sent
         }
 
@@ -1654,10 +1679,19 @@ final class ClaudeAgentModeCoordinator {
             case .superseded:
                 return .superseded
             }
-            guard intentIsCurrent(intent, for: session),
-                  let controller = session.claudeController
-            else {
+            guard intentIsCurrent(intent, for: session) else {
                 return .superseded
+            }
+            guard let controller = session.claudeController else {
+                if isCooperativeSteering {
+                    return recordSendFailure(Self.inputNotSentMessage, session: session, intent: intent)
+                }
+                return .superseded
+            }
+            if let cooperativeSteering,
+               ObjectIdentifier(controller as AnyObject) != cooperativeSteering.expectedControllerID
+            {
+                return recordSendFailure(Self.inputNotSentMessage, session: session, intent: intent)
             }
             guard await retainRoutingCleanup(from: routingLease, on: controller, for: session),
                   inputResourcesAreCurrent(), intentIsCurrent(intent, for: session),
@@ -1679,6 +1713,9 @@ final class ClaudeAgentModeCoordinator {
 
             if hasEffectiveClaudeControllerLaunchSettingsMismatch(for: session, providerLaunchInput: providerLaunchInput) {
                 if proactiveCompact != nil { return .superseded }
+                if isCooperativeSteering {
+                    return recordSendFailure(Self.inputNotSentMessage, session: session, intent: intent)
+                }
                 if let refusal = await prepareClearTurn(controller) { return refusal }
                 guard await recycleAndRefreshTracking(controller) else { return .superseded }
                 continue
@@ -1779,6 +1816,9 @@ final class ClaudeAgentModeCoordinator {
             // Application can suspend, so the complete snapshot is fenced again before dispatch.
             if hasEffectiveClaudeControllerLaunchSettingsMismatch(for: session, providerLaunchInput: providerLaunchInput) {
                 if proactiveCompact != nil { return .superseded }
+                if isCooperativeSteering {
+                    return recordSendFailure(Self.inputNotSentMessage, session: session, intent: intent)
+                }
                 guard await recycleAndRefreshTracking(controller) else { return .superseded }
                 continue
             }
@@ -1866,6 +1906,9 @@ final class ClaudeAgentModeCoordinator {
                     guard configurationIsCurrent() else { return .superseded }
                     let applicationError = (error as? NativeAgentRuntimeConfigurationFailure)?.underlyingError ?? error
                     if case NativeAgentRuntimeControllerError.liveModelSwitchRequiresRestart = applicationError {
+                        if isCooperativeSteering {
+                            return recordSendFailure(Self.inputNotSentMessage, session: session, intent: intent)
+                        }
                         await recycleClaudeControllerForLaunchSettingsChange(
                             session: session, existingController: controller, runtimeVariantChanged: false
                         )
@@ -2179,7 +2222,11 @@ final class ClaudeAgentModeCoordinator {
                 do {
                     defer { withdrawnVouchRevision = invalidateWakeUsageAfterSend(controller, previousVouch: previousVouch) }
                     resolvedDispatchObservation?.beginAttempt()
-                    turnID = try await controller.sendUserMessage(providerBoundText, configuration: configurationProof)
+                    turnID = try await controller.sendUserMessage(
+                        providerBoundText,
+                        configuration: configurationProof,
+                        delivery: isCooperativeSteering ? .cooperativeNext : .standard
+                    )
                 }
                 resolvedDispatchObservation?.confirmDispatch()
                 session.oracleBackgroundAwareness.accept(oracle)
@@ -2224,7 +2271,8 @@ final class ClaudeAgentModeCoordinator {
                 }
                 return outcome
             } catch NativeAgentRuntimeControllerError.configurationNotCurrent,
-                NativeAgentRuntimeControllerError.cancelledBeforeWrite
+                NativeAgentRuntimeControllerError.cancelledBeforeWrite,
+                NativeAgentRuntimeControllerError.cooperativeSteeringUnsupported
             {
                 inputAttemptChanged?(false)
                 (dispatchObservation ?? providerLaunchInput?.dispatchObservation)?.confirmNotAttempted()
@@ -2412,6 +2460,7 @@ final class ClaudeAgentModeCoordinator {
         AgentModeProcessRunIdentity.clearProcessRunID(for: session)
         session.pendingSupersedingTurnCompletions = 0
         session.claudeSupersedingProtectedTurnIDs.removeAll()
+        session.clearClaudeCooperativeSettlementHolds()
         return detached
     }
 
@@ -2667,6 +2716,7 @@ final class ClaudeAgentModeCoordinator {
         AgentModeProcessRunIdentity.clearProcessRunID(for: session)
         session.pendingSupersedingTurnCompletions = 0
         session.claudeSupersedingProtectedTurnIDs.removeAll()
+        session.clearClaudeCooperativeSettlementHolds()
         session.clearClaudeReasoningStatus(clearDisplayedStatus: true)
         session.setRunningStatus(nil, source: nil)
         await clearClaudeToolTracking(for: session)
@@ -2692,6 +2742,7 @@ final class ClaudeAgentModeCoordinator {
         }
         session.pendingSupersedingTurnCompletions = 0
         session.claudeSupersedingProtectedTurnIDs.removeAll()
+        session.clearClaudeCooperativeSettlementHolds()
         session.clearClaudeReasoningStatus(clearDisplayedStatus: true)
         session.setRunningStatus(nil, source: nil)
         return detached
