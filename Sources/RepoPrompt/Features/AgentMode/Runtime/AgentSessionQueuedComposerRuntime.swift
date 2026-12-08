@@ -329,9 +329,9 @@ final class AgentSessionQueuedComposerRuntime {
             },
             onCancelPreparedPhysicalWrite: { [weak self, weak session] in
                 guard let self, let session,
-                      session.persistentSessionBindingIdentity == binding,
-                      !session.isQueuedComposerWriteAttempted(id: id) else { return }
+                      session.persistentSessionBindingIdentity == binding else { return }
                 session.revertQueuedComposerToQueuedOnProvenNotAttempted(id: id)
+                session.isDirty = true
                 scope?.persistence.scheduleSave(for: session)
             },
             onBeginAttempt: { [weak self, weak session] in
@@ -348,6 +348,7 @@ final class AgentSessionQueuedComposerRuntime {
                 if let acceptance = owned.promotedAcceptance {
                     session.registerPreDispatchMaterializedUserItem(queueID: id, userItemID: acceptance.userItem.id)
                 }
+                session.isDirty = true
                 scope?.persistence.scheduleSave(for: session)
             },
             onSettled: { [weak self, weak session] outcome in

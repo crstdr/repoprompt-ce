@@ -203,13 +203,25 @@ final class AgentACPSteeringAttemptLedger {
         ownership: AgentRunOwnership
     ) -> (entries: [AgentTabSession.ACPSteeringInstruction], tokens: [Int])? {
         guard self.ownership == ownership, let batch = inFlight else { return nil }
-        guard !batch.writeReceipt.mayHaveBeenWritten else {
-            // Written or possibly written batch retains its own receipt owner and is never transferred.
+        guard batch.writeReceipt.tryRevokeBeforeWrite() else {
+            // Controller already claimed physical write admission (or wrote); this batch
+            // retains its own receipt owner and cannot be reclaimed as unwritten.
             return nil
         }
         inFlight = nil
         claimedBatchIDs.insert(batch.batchID)
         return (batch.entries, batch.userInputTokens)
+    }
+
+    /// Closes the ledger on synchronous session disposal / ephemeral teardown and revokes any
+    /// un-admitted in-flight write receipt without marking local drafts as claimed, so a
+    /// cancelled flush task still restores local drafts if needed.
+    func closeWithoutClaimingLocalDrafts(reason: String) {
+        onReady = nil
+        _ = inFlight?.writeReceipt.tryRevokeBeforeWrite()
+        if !isClosed {
+            phase = .closed(reason: reason)
+        }
     }
 
     /// Returns eligible confirmed predecessor intents excluding `excludedSourceIDs` and any

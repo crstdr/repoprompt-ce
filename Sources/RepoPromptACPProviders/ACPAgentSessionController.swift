@@ -12,31 +12,69 @@ package actor ACPAgentSessionController {
     /// that retrying after a lost response could duplicate input. Independent of controller
     /// teardown so the caller can classify an interrupted, dequeued steering batch.
     package final class PromptWriteReceipt: Sendable {
-        package init(onWritten: (@Sendable () -> Void)? = nil) {
-            onWrittenCallback = OSAllocatedUnfairLock(initialState: onWritten)
+        private enum WriteAdmissionState {
+            case pending
+            case admitted
+            case revoked
         }
 
-        private let written = OSAllocatedUnfairLock(initialState: false)
-        private let writeAttempted = OSAllocatedUnfairLock(initialState: false)
-        private let onWrittenCallback: OSAllocatedUnfairLock<(@Sendable () -> Void)?>
+        private struct ReceiptState {
+            var admission: WriteAdmissionState = .pending
+            var writeAttempted = false
+            var written = false
+            var onWritten: (@Sendable () -> Void)?
+        }
+
+        private let state: OSAllocatedUnfairLock<ReceiptState>
+
+        package init(onWritten: (@Sendable () -> Void)? = nil) {
+            state = OSAllocatedUnfairLock(initialState: ReceiptState(onWritten: onWritten))
+        }
+
+        /// Atomically revokes write admission before the controller crosses the write boundary.
+        /// Returns `true` only when no write has been admitted, attempted, or completed; once
+        /// revoked, `tryClaimWriteAdmission()` fails closed before sending any bytes.
+        package func tryRevokeBeforeWrite() -> Bool {
+            state.withLock { current in
+                guard current.admission == .pending, !current.writeAttempted, !current.written else {
+                    return false
+                }
+                current.admission = .revoked
+                return true
+            }
+        }
+
+        /// Atomically claims physical write admission for the controller. Once claimed, recovery
+        /// cannot reclaim this batch as unwritten.
+        package func tryClaimWriteAdmission() -> Bool {
+            state.withLock { current in
+                guard current.admission == .pending else { return false }
+                current.admission = .admitted
+                return true
+            }
+        }
+
+        package var isRevokedBeforeWrite: Bool {
+            state.withLock { $0.admission == .revoked }
+        }
 
         package var mayHaveBeenWritten: Bool {
-            wasWritten || writeAttempted.withLock { $0 }
+            state.withLock { $0.written || $0.writeAttempted }
         }
 
         fileprivate func noteWriteAttempted() {
-            writeAttempted.withLock { $0 = true }
+            state.withLock { $0.writeAttempted = true }
         }
 
         package var wasWritten: Bool {
-            written.withLock { $0 }
+            state.withLock { $0.written }
         }
 
         fileprivate func noteWritten() {
-            written.withLock { $0 = true }
-            let callback = onWrittenCallback.withLock { current -> (@Sendable () -> Void)? in
-                let taken = current
-                current = nil
+            let callback = state.withLock { current -> (@Sendable () -> Void)? in
+                current.written = true
+                let taken = current.onWritten
+                current.onWritten = nil
                 return taken
             }
             callback?()
@@ -1153,11 +1191,11 @@ package actor ACPAgentSessionController {
             }
             retireSupersededPromptRequest()
             // Local admission refused before construction or transport; the connection is intact.
-            if refusedUnsupportedImages || error is PromptTextBudgetExceeded {
+            if refusedUnsupportedImages || error is PromptTextBudgetExceeded || writeReceipt?.isRevokedBeforeWrite == true {
                 if let replacementToken {
                     abandonSteeringReplacement(token: replacementToken)
                 }
-                if state == .promptRunning {
+                if !steeringActivePrompt, state == .promptRunning {
                     state = .sessionOpen
                 }
                 throw error
@@ -3117,6 +3155,9 @@ package actor ACPAgentSessionController {
             guard heldSteeringReplacement?.token == token else {
                 throw ControllerError.invalidState(expected: "active steering replacement token", actual: state)
             }
+        }
+        if let receipt = dispatch.receipt, !receipt.tryClaimWriteAdmission() {
+            throw ControllerError.invalidState(expected: "unrevoked prompt write receipt", actual: state)
         }
         if steersWithoutCancellingPrompt {
             if dispatch.overlaps {

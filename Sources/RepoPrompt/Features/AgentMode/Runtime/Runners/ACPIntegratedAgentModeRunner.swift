@@ -1859,12 +1859,14 @@ final class ACPIntegratedAgentModeRunner {
         let isRowlessSystemOrWakeTurn = dedicatedNoteID != nil
             || session.oversight.pendingAutoWakeOwnsTransportBoundary
         let trimmedInitialUserMessage = initialUserMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        let initialManaged = startOutcome?.acpInitialManagedProvenance
         let initialProvenance: [AgentACPSteeringAttemptLedger.ReplayableUserIntent] = if !isRowlessSystemOrWakeTurn,
                                                                                          !trimmedInitialUserMessage.isEmpty
         {
             [AgentACPSteeringAttemptLedger.ReplayableUserIntent(
-                sourceID: dispatchObservation?.promotedQueueID ?? UUID(),
-                providerText: initialUserMessage
+                sourceID: initialManaged?.attributedItemID ?? dispatchObservation?.promotedQueueID ?? UUID(),
+                providerText: initialUserMessage,
+                managed: initialManaged
             )]
         } else {
             []

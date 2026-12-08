@@ -1171,6 +1171,38 @@ final class ACPCLIProviderExecutionTests: XCTestCase {
         }
     }
 
+    func testRevokedPromptWriteReceiptFailsClosedBeforeSendingWireBytes() async throws {
+        let fixture = try makeFixture(consumer: .openCode, holdPrompt: false)
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let request = ACPRunRequest(agentKind: .openCode, modelString: nil, workspacePath: nil, resumeSessionID: nil, attachments: [], taskLabelKind: nil)
+        var provider = fixture.provider
+        provider.responseText = "Should not run"
+        let controller = try ACPAgentSessionController(provider: provider, runRequest: request, host: RecordingHost(), allowsProviderProcessLaunchForTesting: true)
+        do {
+            _ = try await controller.bootstrap()
+            let receipt = ACPAgentSessionController.PromptWriteReceipt()
+            XCTAssertTrue(receipt.tryRevokeBeforeWrite())
+            XCTAssertTrue(receipt.isRevokedBeforeWrite)
+
+            do {
+                try await controller.prompt(
+                    AgentMessage(systemPrompt: "", userMessage: "Revoked before wire"),
+                    writeReceipt: receipt
+                )
+                XCTFail("Expected controller.prompt to refuse revoked receipt before write")
+            } catch {}
+
+            XCTAssertFalse(receipt.mayHaveBeenWritten)
+            XCTAssertFalse(receipt.wasWritten)
+            let methods = try recordedMethods(at: fixture.observations)
+            XCTAssertFalse(methods.contains("session/prompt"), "Revoked receipt must never write session/prompt to wire")
+            await controller.shutdown()
+        } catch {
+            await controller.shutdown()
+            throw error
+        }
+    }
+
     private func makeFixture(consumer: Consumer, holdPrompt: Bool) throws -> (directory: URL, observations: URL, provider: FixtureProvider) {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ACPCLI-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

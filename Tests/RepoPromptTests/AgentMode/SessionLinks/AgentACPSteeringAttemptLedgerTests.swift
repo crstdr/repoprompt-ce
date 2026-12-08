@@ -130,4 +130,31 @@ final class AgentACPSteeringAttemptLedgerTests: XCTestCase {
             ledger.interruptedMessages(excluding: [], isManagedCurrent: { _, _ in false }).isEmpty
         )
     }
+
+    func testAtomicWriteAdmissionAndRecoveryAreMutuallyExclusive() {
+        // Case 1: Recovery revokes receipt first -> controller write admission fails closed.
+        let ownershipA = makeOwnership()
+        let ledgerA = AgentACPSteeringAttemptLedger(ownership: ownershipA, initiallyReady: true)
+        let receiptA = ACPAgentSessionController.PromptWriteReceipt()
+        let entryA = makeInstruction(text: "Revoked before write")
+        XCTAssertNotNil(ledgerA.reserveBatch(batchID: UUID(), entries: [entryA], userInputTokens: [4], writeReceipt: receiptA))
+
+        let takenA = ledgerA.close(ownership: ownershipA, reason: "stop")
+        XCTAssertEqual(takenA?.entries.map(\.id), [entryA.id])
+        XCTAssertTrue(receiptA.isRevokedBeforeWrite)
+        XCTAssertFalse(receiptA.tryClaimWriteAdmission(), "Revoked receipt must fail closed before write")
+
+        // Case 2: Controller claims write admission first -> recovery cannot reclaim batch as unwritten.
+        let ownershipB = makeOwnership()
+        let ledgerB = AgentACPSteeringAttemptLedger(ownership: ownershipB, initiallyReady: true)
+        let receiptB = ACPAgentSessionController.PromptWriteReceipt()
+        let entryB = makeInstruction(text: "Admitted before Stop")
+        XCTAssertNotNil(ledgerB.reserveBatch(batchID: UUID(), entries: [entryB], userInputTokens: [4], writeReceipt: receiptB))
+
+        XCTAssertTrue(receiptB.tryClaimWriteAdmission())
+        XCTAssertFalse(receiptB.isRevokedBeforeWrite)
+        XCTAssertFalse(receiptB.mayHaveBeenWritten, "Write admission is distinct from positive-byte write evidence")
+        let takenB = ledgerB.close(ownership: ownershipB, reason: "stop")
+        XCTAssertNil(takenB, "Once controller claims write admission, recovery must treat batch as non-reclaimable")
+    }
 }

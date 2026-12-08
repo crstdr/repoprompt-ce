@@ -838,7 +838,6 @@ final class AgentModeRunService {
                 let steeringUserInputTokens = dequeuedUserInputTokens.count == steeringBatch.count
                     ? dequeuedUserInputTokens.reduce(0, +)
                     : hooks.usage.estimateRuntimeTokens(providerTextForSend)
-                hooks.usage.addUserInputTokensToActiveNonCodexTurn(steeringUserInputTokens, session)
 
                 let writeReceipt = ACPAgentSessionController.PromptWriteReceipt { [weak ledger] in
                     Task { @MainActor in
@@ -952,6 +951,7 @@ final class AgentModeRunService {
                    hooks.queuedWorkRecovery.isCurrentSessionBinding(session, flushStopFence)
                 {
                     if sent || writeReceipt.wasWritten {
+                        hooks.usage.addUserInputTokensToActiveNonCodexTurn(steeringUserInputTokens, session)
                         hooks.providerInput.recordTaggedFileFailures(augmentedSteeringText.failures, session)
                     }
                     // An uncertain handoff write must not rearm that text for the next prompt.
@@ -1026,9 +1026,11 @@ final class AgentModeRunService {
                         session.pendingNonCodexUserInputTokenQueue.insert(contentsOf: retainedTokens, at: 0)
                         continue
                     }
-                    // If the run already ended in failure/cancel, restore local drafts and withdraw
-                    // managed entries instead of converting into a queue the barrier will abandon.
-                    if !session.runState.isActive, session.runState != .completed {
+                    // If the run already ended in failure/cancel OR the predecessor was actually
+                    // cancelled (whose abandoned `.cancelled` terminal will not trigger a
+                    // completed-only follow-up), restore local drafts and withdraw managed entries
+                    // immediately so nothing is stranded in `pendingInstructions`.
+                    if wasActuallyCancelled || (!session.runState.isActive && session.runState != .completed) {
                         withdrawManagedACPSteering(steeringBatch, session: session, stopFence: flushStopFence)
                         restoreLocalACPSteeringDrafts(steeringBatch, tabID: tabID, session: session, stopFence: flushStopFence)
                         return
@@ -1073,14 +1075,30 @@ final class AgentModeRunService {
         }
         let runID = ledger?.runID ?? session.runID
         let attemptID = ownership.attemptID
-        let pendingForAttempt = session.pendingACPSteeringInstructions.filter {
-            ($0.targetRunID == runID && $0.targetRunAttemptID == attemptID)
-                || $0.targetRunAttemptID == attemptID
+        var pendingForAttempt: [AgentTabSession.ACPSteeringInstruction] = []
+        var keptPending: [AgentTabSession.ACPSteeringInstruction] = []
+        var keptTokens: [Int] = []
+        let hasAlignedTokens = session.pendingNonCodexUserInputTokenQueue.count == session.pendingACPSteeringInstructions.count
+        for (index, instruction) in session.pendingACPSteeringInstructions.enumerated() {
+            let matchesAttempt = (instruction.targetRunID == runID && instruction.targetRunAttemptID == attemptID)
+                || instruction.targetRunAttemptID == attemptID
+            if matchesAttempt {
+                pendingForAttempt.append(instruction)
+            } else {
+                keptPending.append(instruction)
+                if hasAlignedTokens {
+                    keptTokens.append(session.pendingNonCodexUserInputTokenQueue[index])
+                }
+            }
         }
         if !pendingForAttempt.isEmpty {
-            session.pendingACPSteeringInstructions.removeAll {
-                ($0.targetRunID == runID && $0.targetRunAttemptID == attemptID)
-                    || $0.targetRunAttemptID == attemptID
+            session.pendingACPSteeringInstructions = keptPending
+            if hasAlignedTokens {
+                session.pendingNonCodexUserInputTokenQueue = keptTokens
+            } else {
+                session.pendingNonCodexUserInputTokenQueue.removeFirst(
+                    min(pendingForAttempt.count, session.pendingNonCodexUserInputTokenQueue.count)
+                )
             }
         }
         let allUnwritten = (unwrittenInFlight?.entries ?? []) + pendingForAttempt
@@ -1502,14 +1520,24 @@ final class AgentModeRunService {
             return
         }
         current.forEach { $0.dispatchObservation?.confirmNotAttempted() }
-        let managedEntries = current.compactMap(\.managed)
-        let acpManagedContext: AgentRunPendingInstruction.ACPManagedFollowUpContext? = managedEntries.isEmpty
-            ? nil
-            : .init(
-                managedEntries: managedEntries,
-                admissions: current.compactMap(\.runtimeInputAdmission),
-                sourceIDs: current.map { $0.optimisticUserItemID ?? $0.id }
+        let hasManagedEntries = current.contains(where: { $0.managed != nil })
+        let acpManagedContext: AgentRunPendingInstruction.ACPManagedFollowUpContext? = hasManagedEntries
+            ? .init(
+                segments: current.map { instruction in
+                    .init(
+                        id: instruction.id,
+                        sourceID: instruction.optimisticUserItemID ?? instruction.id,
+                        providerText: instruction.providerText,
+                        draftText: instruction.draftText,
+                        optimisticUserItemID: instruction.optimisticUserItemID,
+                        managed: instruction.managed,
+                        runtimeInputAdmission: instruction.runtimeInputAdmission
+                    )
+                },
+                interruptedProviderTexts: interruptedIntents.map(\.providerText),
+                cancelFirst: hasInterruptedMaterial && session.selectedAgent != .antigravity
             )
+            : nil
         let followUp = AgentRunPendingInstruction(
             id: current.count == 1 ? current[0].id : UUID(),
             providerText: providerText,
@@ -2117,12 +2145,32 @@ final class AgentModeRunService {
             let allScheduled = [AgentTabSession.ScheduledACPFollowUp.QueuedInstruction(
                 instruction: scheduled.instruction, stopFence: scheduled.stopFence
             )] + scheduled.queuedInstructions
+            var removedScheduledManagedRow = false
             for item in allScheduled {
                 session.releaseContinuationOwnedQueuedTurn(id: item.instruction.id)
                 guard !session.isQueuedComposerWriteAttempted(id: item.instruction.id) else { continue }
-                if item.stopFence.binding == session.persistentSessionBindingIdentity {
+                if let managedContext = item.instruction.acpManagedContext {
+                    for managed in managedContext.managedEntries {
+                        if item.stopFence.binding == session.persistentSessionBindingIdentity,
+                           let index = session.items.firstIndex(where: { $0.id == managed.attributedItemID })
+                        {
+                            _ = session.removeItem(at: index)
+                            removedScheduledManagedRow = true
+                        }
+                        managed.sink.resolve(.notAccepted(
+                            message: "The ACP steer was withdrawn before the provider accepted it."
+                        ))
+                    }
+                }
+                if item.stopFence.binding == session.persistentSessionBindingIdentity,
+                   item.instruction.isDeferredLocalComposer || item.instruction.localDraftText != nil
+                {
                     withdrawnPendingInstructions.append(item.instruction)
                 }
+            }
+            if removedScheduledManagedRow {
+                hooks.bindingObservation.updateBindings(session)
+                hooks.persistence.scheduleSave(session)
             }
         }
         for item in session.pendingInstructions {

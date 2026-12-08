@@ -1292,12 +1292,13 @@ final class AgentTabSession: ObservableObject {
     func settlePendingManagedACPSteeringAsNotAccepted() {
         let pending = pendingACPSteeringInstructions
         let inFlightUnwritten: [ACPSteeringInstruction] = if let batch = acpSteeringAttemptLedger?.inFlight,
-                                                             !batch.writeReceipt.mayHaveBeenWritten
+                                                             batch.writeReceipt.tryRevokeBeforeWrite()
         {
             batch.entries
         } else {
             []
         }
+        acpSteeringAttemptLedger?.closeWithoutClaimingLocalDrafts(reason: "session.lifecycleDisposal")
         acpSteeringAttemptLedger = nil
         for instruction in inFlightUnwritten + pending {
             guard let managed = instruction.managed else { continue }
@@ -2625,6 +2626,7 @@ final class AgentTabSession: ObservableObject {
         acpSteeringFlushTask?.cancel()
         acpSteeringFlushTask = nil
         acpSteeringFlushID = nil
+        acpSteeringAttemptLedger?.closeWithoutClaimingLocalDrafts(reason: "cancelEphemeralRuntimeState")
         acpSteeringAttemptLedger = nil
         clearClaudeReasoningStatus(clearDisplayedStatus: true)
         assistantDeltaFlushTask?.cancel()

@@ -149,15 +149,17 @@ final class AgentSessionRunContinuationRuntime {
                 return
             }
             let outcome = AgentRunStartOutcomeRecorder()
-            let managedContextCurrent = acpManagedFollowUpContextIsCurrent(instruction.acpManagedContext, session: session)
             if owner.sessions[session.tabID] === session, !owner.isRetiring,
-               !owner.hasReleasedWriterClaims, stopFence.permitsStart(of: session),
-               managedContextCurrent
+               !owner.hasReleasedWriterClaims, stopFence.permitsStart(of: session)
             {
-                outcome.dispatchObservation = owner.turnTiming.materializedDispatchObservation(for: session, userItemIDs: instruction.materializedUserItemIDs)
-                await launch?.start(session, instruction.retainingStopFence(stopFence), outcome)
-            } else if !managedContextCurrent, owner.sessions[session.tabID] === session {
-                withdrawACPManagedFollowUpRows(instruction.acpManagedContext, session: session, owner: owner)
+                if let launchInstruction = recomposeACPManagedFollowUpIfNeeded(
+                    instruction, session: session, owner: owner
+                ) {
+                    outcome.dispatchObservation = owner.turnTiming.materializedDispatchObservation(
+                        for: session, userItemIDs: launchInstruction.materializedUserItemIDs
+                    )
+                    await launch?.start(session, launchInstruction.retainingStopFence(stopFence), outcome)
+                }
             }
             guard let settled = session.scheduledACPFollowUp, settled.id == scheduled.id else {
                 session.releaseContinuationOwnedQueuedTurn(id: scheduled.instruction.id)
@@ -369,26 +371,110 @@ final class AgentSessionRunContinuationRuntime {
         return restored
     }
 
-    private func acpManagedFollowUpContextIsCurrent(
-        _ context: AgentRunPendingInstruction.ACPManagedFollowUpContext?,
+    /// Revalidates each segment of a coalesced ACP managed rollover in FIFO order. Withdraws
+    /// only revoked/invalid managed segments and recomposes surviving siblings so one invalid
+    /// producer never discards still-authorized siblings.
+    private func recomposeACPManagedFollowUpIfNeeded(
+        _ instruction: AgentTabSession.PendingInstruction,
+        session: AgentTabSession,
+        owner: AgentSessionRuntimeStore.Scope
+    ) -> AgentTabSession.PendingInstruction? {
+        guard let context = instruction.acpManagedContext else { return instruction }
+        var surviving: [AgentRunPendingInstruction.ACPManagedFollowUpContext.Segment] = []
+        var revokedManaged: [AgentTabSession.ACPSteeringManagedContext] = []
+
+        for segment in context.segments {
+            if let managed = segment.managed {
+                let admissionOK = segment.runtimeInputAdmission?.isCurrent() != false
+                if admissionOK, acpManagedSegmentIsCurrent(managed, session: session) {
+                    surviving.append(segment)
+                } else {
+                    revokedManaged.append(managed)
+                }
+            } else {
+                surviving.append(segment)
+            }
+        }
+
+        if !revokedManaged.isEmpty {
+            withdrawACPManagedEntries(revokedManaged, session: session, owner: owner)
+        }
+        guard !surviving.isEmpty else { return nil }
+        if surviving.count == context.segments.count {
+            return instruction
+        }
+
+        let steeringTexts = surviving
+            .map(\.providerText)
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard !steeringTexts.isEmpty else { return nil }
+
+        let recomposedProviderText: String
+        if context.cancelFirst, !context.interruptedProviderTexts.isEmpty || steeringTexts.count > 1 {
+            let interruptedSection = context.interruptedProviderTexts.isEmpty ? "" : """
+            <interrupted_user_messages>
+            \(context.interruptedProviderTexts.enumerated().map { index, text in
+                "<message index=\"\(index + 1)\">\n\(text)\n</message>"
+            }.joined(separator: "\n"))
+            </interrupted_user_messages>
+
+            """
+            let steeringSection = """
+            <steering_messages>
+            \(steeringTexts.enumerated().map { index, text in
+                "<message index=\"\(index + 1)\">\n\(text)\n</message>"
+            }.joined(separator: "\n"))
+            </steering_messages>
+            """
+            recomposedProviderText = """
+            \(interruptedSection)\(steeringSection)
+
+            The active ACP prompt was cancelled so this steering could be delivered. Treat the interrupted user messages, if any, followed by the steering messages above as the latest user messages in chronological order.
+            """
+        } else {
+            recomposedProviderText = steeringTexts.joined(separator: "\n\n")
+        }
+
+        let localDrafts = surviving
+            .filter { $0.managed == nil }
+            .map(\.draftText)
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let survivingManagedContext: AgentRunPendingInstruction.ACPManagedFollowUpContext? =
+            surviving.contains(where: { $0.managed != nil })
+                ? .init(
+                    segments: surviving,
+                    interruptedProviderTexts: context.interruptedProviderTexts,
+                    cancelFirst: context.cancelFirst
+                )
+                : nil
+
+        return AgentRunPendingInstruction(
+            id: surviving.count == 1 ? surviving[0].id : UUID(),
+            providerText: recomposedProviderText,
+            localDraftText: localDrafts.isEmpty ? nil : localDrafts.joined(separator: "\n"),
+            stopFence: instruction.stopFence,
+            skipsSlashExpansion: instruction.skipsSlashExpansion,
+            materializedUserItemIDs: surviving.compactMap(\.optimisticUserItemID),
+            acpManagedContext: survivingManagedContext
+        )
+    }
+
+    private func acpManagedSegmentIsCurrent(
+        _ managed: AgentTabSession.ACPSteeringManagedContext,
         session: AgentTabSession
     ) -> Bool {
-        guard let context else { return true }
-        guard context.admissions.allSatisfy({ $0.isCurrent() }) else { return false }
-        return context.managedEntries.allSatisfy { managed in
-            if let liveness = managed.liveness, !liveness().permitsDelivery {
-                return false
-            }
-            let candidate = managed.endpoint
-            return session.tabID == candidate.tabID
-                && session.activeAgentSessionID == candidate.sessionID
-                && session.persistentSessionBindingIdentity?.generation == candidate.persistentBindingGeneration
-                && session.bindingTransitionGeneration == candidate.bindingTransitionGeneration
-                && !session.bindingTransitionInProgress
-                && session.items.contains {
-                    $0.id == managed.attributedItemID && $0.crossSessionAttribution == managed.attribution
-                }
+        if let liveness = managed.liveness, !liveness().permitsDelivery {
+            return false
         }
+        let candidate = managed.endpoint
+        return session.tabID == candidate.tabID
+            && session.activeAgentSessionID == candidate.sessionID
+            && session.persistentSessionBindingIdentity?.generation == candidate.persistentBindingGeneration
+            && session.bindingTransitionGeneration == candidate.bindingTransitionGeneration
+            && !session.bindingTransitionInProgress
+            && session.items.contains {
+                $0.id == managed.attributedItemID && $0.crossSessionAttribution == managed.attribution
+            }
     }
 
     private func withdrawACPManagedFollowUpRows(
@@ -397,8 +483,16 @@ final class AgentSessionRunContinuationRuntime {
         owner: AgentSessionRuntimeStore.Scope
     ) {
         guard let context else { return }
+        withdrawACPManagedEntries(context.managedEntries, session: session, owner: owner)
+    }
+
+    private func withdrawACPManagedEntries(
+        _ entries: [AgentTabSession.ACPSteeringManagedContext],
+        session: AgentTabSession,
+        owner: AgentSessionRuntimeStore.Scope
+    ) {
         var removedRow = false
-        for managed in context.managedEntries {
+        for managed in entries {
             let candidate = managed.endpoint
             if session.tabID == candidate.tabID,
                session.activeAgentSessionID == candidate.sessionID,

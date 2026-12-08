@@ -93,12 +93,28 @@ struct AgentRunPendingInstruction: Equatable, Identifiable, ExpressibleByStringL
     }
 
     /// Transient in-memory ACP rollover context retained across completed-run continuation
-    /// handoffs. Never persisted; evaluated for exact authority revalidation and failure/Stop
+    /// handoffs. Stores decomposable per-producer segments in FIFO order so revoking one
+    /// managed entry withdraws only that producer while preserving healthy siblings.
+    /// Never persisted; evaluated for exact authority revalidation and failure/Stop
     /// withdrawal without widening permissions or re-invoking `commitAuthorization`.
     struct ACPManagedFollowUpContext {
-        let managedEntries: [AgentTabSession.ACPSteeringManagedContext]
-        let admissions: [AgentSessionProviderInputRuntime.Admission]
-        let sourceIDs: [UUID]
+        struct Segment {
+            let id: UUID
+            let sourceID: UUID
+            let providerText: String
+            let draftText: String
+            let optimisticUserItemID: UUID?
+            let managed: AgentTabSession.ACPSteeringManagedContext?
+            let runtimeInputAdmission: AgentSessionProviderInputRuntime.Admission?
+        }
+
+        let segments: [Segment]
+        let interruptedProviderTexts: [String]
+        let cancelFirst: Bool
+
+        var managedEntries: [AgentTabSession.ACPSteeringManagedContext] {
+            segments.compactMap(\.managed)
+        }
     }
 
     let deferredProviderInput: PreparedProviderInput?

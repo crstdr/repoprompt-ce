@@ -261,8 +261,10 @@ final class AgentRunDispatchObservation: Equatable {
 
     /// Reverses pre-write retirement without settling this observation, so a healthy promoted
     /// sibling can be recomposed into a successor active batch without losing its live owner.
+    /// Safe to invoke after `beginAttempt()` only when the transport proves zero bytes were written.
     func cancelPreparedPhysicalWrite() {
-        guard !settled, !attempted else { return }
+        guard !settled else { return }
+        attempted = false
         onCancelPreparedPhysicalWrite?()
     }
 
@@ -355,6 +357,9 @@ final class AgentRunStartOutcomeRecorder {
     var dispatchObservation: AgentRunDispatchObservation?
     var deferredTurnHandledByLauncher = false
     var deferredTurnRestorationEntry: AgentSessionQueuedComposerRuntime.RestorableEntry?
+    /// Managed producer provenance for an initial ACP turn started via cross-session send,
+    /// so later consecutive steering can carry forward its liveness witness if interrupted.
+    var acpInitialManagedProvenance: AgentTabSession.ACPSteeringManagedContext?
 
     private(set) var hasRecordedOutcome = false
     private(set) var outcome: Outcome = .startFailed(message: nil) {
