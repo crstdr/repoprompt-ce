@@ -459,7 +459,7 @@ final class AgentWorkflowStore: ObservableObject {
         })
     }
 
-    private func resolveWorkflow(_ workflowID: String) -> AgentWorkflowDefinition? {
+    func resolveWorkflow(_ workflowID: String) -> AgentWorkflowDefinition? {
         featureableWorkflows.first(where: { $0.id == workflowID })
     }
 }

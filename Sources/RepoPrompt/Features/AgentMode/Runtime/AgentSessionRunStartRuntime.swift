@@ -50,11 +50,15 @@ final class AgentSessionRunStartRuntime {
         environment: Environment
     ) async -> CodexAgentModeCoordinator.NativeSendOutcome? {
         var candidateTransferred = false
+        var dispatchObservationTransferred = false
         defer {
             // Run preparation has no rollback for ordinary non-Codex rows. An explicit retained
             // startup refusal closes here; a launched runner owns acceptance/terminal settlement.
-            if !candidateTransferred {
+            if !candidateTransferred, !directStartOptions.defersCandidateSettlementToCaller {
                 session.settleLocalComposerOrigin(directStartOptions.localComposerCandidate, disposition: .retained)
+            }
+            if !dispatchObservationTransferred {
+                startOutcome?.dispatchObservation?.confirmNotAttempted()
             }
         }
         guard let owner = scope, owner.sessions[session.tabID] === session,
@@ -214,18 +218,27 @@ final class AgentSessionRunStartRuntime {
                 let userItem = existingItem ?? AgentChatItem.user(initialMessage, sequenceIndex: session.nextSequenceIndex)
                 if existingItem == nil { session.appendItem(userItem) }
                 if let owner = session.activeRunOwnership { session.claudeTerminalAnchor = (owner, .exact(userItem.id)) }
+                let observation = startOutcome?.dispatchObservation
+                let promotion = observation?.ownsPromotedTurn == true ? observation : nil
                 guard queueClaudeSteering(
-                    session: session, service: execution,
+                    id: promotion?.promotedQueueID ?? UUID(), session: session, service: execution,
                     wrappedText: initialMessage, attachments: attachments,
                     taggedFiles: existingItem?.taggedFileAttachments ?? taggedFileAttachments,
                     draftText: directStartOptions.restorationDraftText ?? initialMessage, userItem: userItem,
                     localComposerCandidate: directStartOptions.localComposerCandidate,
                     skipsSlashExpansion: directStartOptions.skipsSlashExpansion,
-                    providerTaggedFiles: taggedFileAttachments
+                    providerTaggedFiles: taggedFileAttachments,
+                    dispatchObservation: promotion
                 ) else {
                     return refuseClaudeStart()
                 }
                 candidateTransferred = true
+                dispatchObservationTransferred = true
+                // A promoted input still belongs to recovery until the steering producer writes it.
+                if promotion == nil {
+                    observation?.beginAttempt()
+                    observation?.confirmDispatch()
+                }
                 startOutcome?.recordAccepted()
                 owner.presentation.bindingChanged(session)
                 owner.persistence.scheduleSave(for: session)
@@ -327,6 +340,8 @@ final class AgentSessionRunStartRuntime {
                     throw AgentHostWorkspaceResources.Failure.authorityUnavailable
                 }
                 visualLaunchInput = captured
+            } else if environment.hostResources == nil, startOutcome?.dispatchObservation != nil {
+                visualLaunchInput = try? environment.captureVisualProviderLaunchInput?(command)
             } else {
                 visualLaunchInput = nil
             }
@@ -423,7 +438,8 @@ final class AgentSessionRunStartRuntime {
                 origin: context.origin,
                 dispatchTicket: context.dispatchTicket,
                 stopFence: context.stopFence ?? stopFence,
-                isLocalUserInput: context.isLocalUserInput
+                isLocalUserInput: context.isLocalUserInput,
+                externalInputFence: context.externalInputFence
             )
         }
 
@@ -431,6 +447,9 @@ final class AgentSessionRunStartRuntime {
             if await environment.test_startOverride?(session, augmentedInitialMessage, initialMessageForRun) == true {
                 guard inputIsCurrent() else { return nil }
                 AgentSessionProviderInputRuntime.recordTaggedFileFailures(taggedFileFailures, session: session, scope: owner)
+                dispatchObservationTransferred = true
+                startOutcome?.dispatchObservation?.beginAttempt()
+                startOutcome?.dispatchObservation?.confirmDispatch()
                 startOutcome?.recordAccepted()
                 return nil
             }
@@ -465,6 +484,7 @@ final class AgentSessionRunStartRuntime {
         AgentSessionProviderInputRuntime.recordTaggedFileFailures(taggedFileFailures, session: session, scope: owner)
         candidateTransferred = true
         claudeEventsTransferred = true
+        dispatchObservationTransferred = true
         let providerMessage: String = if directStartOptions.localComposerCandidate != nil, let identity = session.computerUseParentIdentity,
                                          let grant = session.computerUseParentGrant,
                                          let notice = AppDomainRuntimeComposition.computerUseHelper.takeNotice(for: grant, parent: identity)
@@ -498,21 +518,35 @@ final class AgentSessionRunStartRuntime {
     /// The existing run service remains the serialized transport/drain authority.
     @discardableResult
     func queueClaudeSteering(
+        id: UUID = UUID(),
         session: AgentTabSession, service: AgentModeRunService, wrappedText: String,
         attachments: [AgentFileAttachment], taggedFiles: [AgentTaggedFileAttachment],
         draftText: String, userItem: AgentChatItem, localComposerCandidate: UUID?,
         skipsSlashExpansion: Bool, providerTaggedFiles: [AgentTaggedFileAttachment]? = nil,
         accepted: (() -> Void)? = nil,
-        inputAdmission: AgentSessionProviderInputRuntime.Admission? = nil
+        inputAdmission: AgentSessionProviderInputRuntime.Admission? = nil,
+        dispatchObservation: AgentRunDispatchObservation? = nil
     ) -> Bool {
         guard let owner = scope, owner.sessions[session.tabID] === session,
               !owner.hasReleasedWriterClaims else { return false }
         // Claude Code preserves draft text and wakes current MCP waiters as soon
         // as the local steering request is accepted, then sends after MCP tools idle.
+        let deliveryMode: AgentTabSession.ClaudeSteeringDeliveryMode =
+            if session.selectedAgent.usesClaudeNativeRuntime,
+            session.runState == .running || session.runState == .waitingForApproval,
+            session.runID != nil,
+            session.activeRunAttemptID != nil,
+            let controller = session.claudeController,
+            session.supportsClaudeCooperativeSteeringForCurrentController {
+                .cooperativeNext(controllerID: ObjectIdentifier(controller as AnyObject))
+            } else {
+                .legacyInterrupt
+            }
         let steering = AgentTabSession.ClaudeSteeringInstruction(
-            id: UUID(),
+            id: id,
             targetRunID: session.runID,
             targetRunAttemptID: session.activeRunAttemptID,
+            deliveryMode: deliveryMode,
             providerText: wrappedText,
             attachments: attachments,
             taggedFileAttachments: taggedFiles,
@@ -522,12 +556,19 @@ final class AgentSessionRunStartRuntime {
             supersedingProtectedTurnIDs: [],
             skipsSlashExpansion: skipsSlashExpansion,
             providerTaggedFileAttachments: providerTaggedFiles,
-            runtimeInputAdmission: inputAdmission
+            runtimeInputAdmission: inputAdmission,
+            dispatchObservation: dispatchObservation
         )
         session.pendingClaudeSteeringInstructions.append(steering)
-        session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
+        if dispatchObservation?.ownsPromotedTurn != true {
+            session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
+        }
         accepted?()
-        service.protectCurrentClaudeTurnForAcceptedSteeringIfNeeded(session: session, steeringID: steering.id)
+        if steering.isCooperative, let attemptID = steering.targetRunAttemptID {
+            session.acquireClaudeCooperativeSettlementHold(id: steering.id, attemptID: attemptID)
+        } else {
+            service.protectCurrentClaudeTurnForAcceptedSteeringIfNeeded(session: session, steeringID: steering.id)
+        }
         Self.steeringDebugLog("[AgentRunSteeringWake] Claude steering queued tab=\(session.tabID) runID=\(String(describing: session.runID)) attempt=\(String(describing: session.activeRunAttemptID)) queue=\(session.pendingClaudeSteeringInstructions.count) mcpDispatch=\(session.isMCPInstructionDispatchInProgress)")
         guard !session.isMCPInstructionDispatchInProgress else {
             Self.steeringDebugLog("[AgentRunSteeringWake] Claude steering flush owned by MCP dispatch tab=\(session.tabID) queue=\(session.pendingClaudeSteeringInstructions.count)")

@@ -66,7 +66,8 @@ extension AgentSessionRuntimeStore.Scope {
         }
         if session.isComposerSubmissionInFlight || continuation.hasPendingStarts(for: session)
             || session.mcpFollowUpRunPending || session.scheduledACPFollowUp != nil
-            || !session.pendingInstructions.isEmpty || session.selfCompactAdmissionPendingID != nil
+            || !session.pendingInstructions.isEmpty || session.reservedPendingInstructionID != nil
+            || !session.continuationOwnedQueuedTurns.isEmpty || session.selfCompactAdmissionPendingID != nil
             || session.bindingTransitionInProgress || session.isPreparingInitialWorktree || session.isChangingExecutionLocation
             || session.oversight.pendingAutoWake != nil
         {

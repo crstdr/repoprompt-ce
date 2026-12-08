@@ -75,11 +75,37 @@ extension AgentSessionRuntimeHost {
                 outcome.recordStartFailure(message: "The originating continuation session is unavailable.")
                 return
             }
-            _ = await startCanonicalRequest(
-                command: command, message: instruction.providerText,
-                options: .init(skipsSlashExpansion: instruction.skipsSlashExpansion, stopFence: instruction.stopFence),
-                outcome: outcome
-            )
+            switch instruction.payload {
+            case let .materialized(providerText, _, skipsSlashExpansion):
+                _ = await startCanonicalRequest(
+                    command: command,
+                    message: providerText,
+                    options: .init(skipsSlashExpansion: skipsSlashExpansion, stopFence: instruction.stopFence),
+                    outcome: outcome
+                )
+            case let .deferredLocalComposer(turn):
+                await scope.queuedComposer.runDeferredLaunch(
+                    session: original,
+                    instruction: instruction,
+                    turn: turn,
+                    outcome: outcome,
+                    preFlight: { [self] in
+                        (try? command.requireCurrent()) != nil
+                            && command.writer.scope === scope
+                            && workspaceActivation?.isCurrent == true
+                            && !route.isClosing
+                    },
+                    start: { [self] options in
+                        await startCanonicalRequest(
+                            command: command,
+                            message: instruction.providerText,
+                            taggedFileAttachments: instruction.providerTaggedFileAttachments,
+                            options: options,
+                            outcome: outcome
+                        )
+                    }
+                )
+            }
         }
     }
 

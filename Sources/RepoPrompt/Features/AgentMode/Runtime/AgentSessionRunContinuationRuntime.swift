@@ -73,6 +73,15 @@ final class AgentSessionRunContinuationRuntime {
     }
 
     @discardableResult
+    func trackProducer(
+        for session: AgentTabSession,
+        operation: @escaping @MainActor () async -> Void
+    ) -> Task<Void, Never>? {
+        guard let owner = scope else { return nil }
+        return enqueue(owner: owner, session: session, operation: operation)
+    }
+
+    @discardableResult
     private func enqueue(owner: AgentSessionRuntimeStore.Scope, session: AgentTabSession, operation: @escaping () async -> Void) -> Task<Void, Never> {
         let identity = ObjectIdentifier(session)
         let id = UUID()
@@ -97,14 +106,23 @@ final class AgentSessionRunContinuationRuntime {
     ) {
         guard let owner = scope else { return }
         let stopFence = capturedStopFence ?? instruction.stopFence ?? AgentRunStartStopFence(session: session)
+        let restorationBinding = AgentSessionQueuedComposerRuntime.BindingFence(session: session)
+        if case let .deferredLocalComposer(turn) = instruction.payload {
+            session.registerContinuationOwnedQueuedTurn(id: instruction.id, turn: turn)
+        }
         guard owner.sessions[session.tabID] === session, !owner.hasReleasedWriterClaims,
               !owner.isRetiring, stopFence.permitsStart(of: session)
         else {
+            session.releaseContinuationOwnedQueuedTurn(id: instruction.id)
             if owner.sessions[session.tabID] === session,
-               stopFence.binding == session.persistentSessionBindingIdentity,
-               let draft = instruction.localDraftText
+               stopFence.binding == session.persistentSessionBindingIdentity
             {
-                restore(draft, session: session, owner: owner, reason: "cancelled start")
+                owner.queuedComposer.restoreQueuedInstructionsFIFO(
+                    [instruction],
+                    to: session,
+                    expectedBinding: restorationBinding,
+                    message: "Restored local ACP follow-up after cancelled start"
+                )
             }
             return
         }
@@ -126,25 +144,43 @@ final class AgentSessionRunContinuationRuntime {
                 defer { test_didFinishScheduledACPFollowUpStart?() }
                 await test_beforeScheduledACPFollowUpStart?()
             #endif
-            guard session.scheduledACPFollowUp?.id == scheduled.id else { return }
+            guard session.scheduledACPFollowUp?.id == scheduled.id else {
+                session.releaseContinuationOwnedQueuedTurn(id: scheduled.instruction.id)
+                return
+            }
             let outcome = AgentRunStartOutcomeRecorder()
             if owner.sessions[session.tabID] === session, !owner.isRetiring,
                !owner.hasReleasedWriterClaims, stopFence.permitsStart(of: session)
             {
+                outcome.dispatchObservation = owner.turnTiming.materializedDispatchObservation(for: session, userItemIDs: instruction.materializedUserItemIDs)
                 await launch?.start(session, instruction.retainingStopFence(stopFence), outcome)
             }
-            guard let settled = session.scheduledACPFollowUp, settled.id == scheduled.id else { return }
+            guard let settled = session.scheduledACPFollowUp, settled.id == scheduled.id else {
+                session.releaseContinuationOwnedQueuedTurn(id: scheduled.instruction.id)
+                return
+            }
             session.scheduledACPFollowUp = nil
+            session.releaseContinuationOwnedQueuedTurn(id: settled.instruction.id)
             if outcome.outcome.didStart {
                 let eligible = settled.queuedInstructions.filter { $0.stopFence.permitsStart(of: session) }
-                let cancelledDrafts = settled.queuedInstructions
+                let cancelledEntries = settled.queuedInstructions
                     .filter { !$0.stopFence.permitsStart(of: session) }
                     .filter { $0.stopFence.binding == session.persistentSessionBindingIdentity }
-                    .compactMap(\.instruction.localDraftText)
-                if owner.sessions[session.tabID] === session, !cancelledDrafts.isEmpty {
-                    restore(cancelledDrafts.joined(separator: "\n"), session: session, owner: owner, reason: "cancelled start")
+                for item in cancelledEntries {
+                    session.releaseContinuationOwnedQueuedTurn(id: item.instruction.id)
+                }
+                if owner.sessions[session.tabID] === session, !cancelledEntries.isEmpty {
+                    owner.queuedComposer.restoreQueuedInstructionsFIFO(
+                        cancelledEntries.map(\.instruction),
+                        to: session,
+                        expectedBinding: restorationBinding,
+                        message: "Restored local ACP follow-up after cancelled start"
+                    )
                 }
                 if session.runState.isActive {
+                    for item in eligible {
+                        session.releaseContinuationOwnedQueuedTurn(id: item.instruction.id)
+                    }
                     session.pendingInstructions.append(contentsOf: eligible.map { $0.instruction.retainingStopFence($0.stopFence) })
                 } else {
                     for next in eligible {
@@ -152,13 +188,41 @@ final class AgentSessionRunContinuationRuntime {
                     }
                 }
             } else if owner.sessions[session.tabID] === session {
-                let drafts = ([AgentTabSession.ScheduledACPFollowUp.QueuedInstruction(
-                    instruction: settled.instruction, stopFence: settled.stopFence
-                )] + settled.queuedInstructions)
-                    .filter { $0.stopFence.binding == session.persistentSessionBindingIdentity }
-                    .compactMap(\.instruction.localDraftText)
-                if !drafts.isEmpty {
-                    restore(drafts.joined(separator: "\n"), session: session, owner: owner, reason: "failed start")
+                var entriesToRestore: [AgentSessionQueuedComposerRuntime.RestorableEntry] = []
+                if !session.isQueuedComposerWriteAttempted(id: settled.instruction.id) {
+                    if outcome.deferredTurnHandledByLauncher {
+                        if let headEntry = outcome.deferredTurnRestorationEntry,
+                           settled.stopFence.binding == session.persistentSessionBindingIdentity
+                        {
+                            entriesToRestore.append(headEntry)
+                        }
+                    } else if settled.stopFence.binding == session.persistentSessionBindingIdentity,
+                              let headEntry = AgentSessionQueuedComposerRuntime.RestorableEntry.from(settled.instruction)
+                    {
+                        entriesToRestore.append(headEntry)
+                    }
+                }
+                for item in settled.queuedInstructions {
+                    session.releaseContinuationOwnedQueuedTurn(id: item.instruction.id)
+                    if !session.isQueuedComposerWriteAttempted(id: item.instruction.id),
+                       item.stopFence.binding == session.persistentSessionBindingIdentity,
+                       let entry = AgentSessionQueuedComposerRuntime.RestorableEntry.from(item.instruction)
+                    {
+                        entriesToRestore.append(entry)
+                    }
+                }
+                entriesToRestore.append(contentsOf: withdrawStrandedLocalPendingInstructions(from: session))
+                if !entriesToRestore.isEmpty {
+                    owner.queuedComposer.restoreQueuedTurnsFIFO(
+                        entriesToRestore,
+                        to: session,
+                        expectedBinding: restorationBinding,
+                        message: "Restored local ACP follow-up after failed start"
+                    )
+                }
+            } else {
+                for item in settled.queuedInstructions {
+                    session.releaseContinuationOwnedQueuedTurn(id: item.instruction.id)
                 }
             }
             if session.scheduledACPFollowUp == nil {
@@ -175,6 +239,9 @@ final class AgentSessionRunContinuationRuntime {
     ) async {
         guard let owner = scope else { return }
         let instruction = instruction.retainingStopFence(instruction.stopFence ?? AgentRunStartStopFence(session: session))
+        if case let .deferredLocalComposer(turn) = instruction.payload {
+            session.registerContinuationOwnedQueuedTurn(id: instruction.id, turn: turn)
+        }
         await enqueue(owner: owner, session: session) { [self] in
             await performFollowUp(session: session, instruction: instruction, launch: launch)
         }.value
@@ -187,7 +254,12 @@ final class AgentSessionRunContinuationRuntime {
     ) async {
         guard let owner = scope else { return }
         defer { withExtendedLifetime(owner) {} }
+        let restorationBinding = AgentSessionQueuedComposerRuntime.BindingFence(session: session)
+        if case let .deferredLocalComposer(turn) = instruction.payload {
+            session.registerContinuationOwnedQueuedTurn(id: instruction.id, turn: turn)
+        }
         guard owner.sessions[session.tabID] === session, !owner.hasReleasedWriterClaims else {
+            session.releaseContinuationOwnedQueuedTurn(id: instruction.id)
             if session.scheduledACPFollowUp == nil { session.mcpFollowUpRunPending = false }
             #if DEBUG
                 session.perfRecorder.increment("run.followUp.dropped.staleSession", tabID: session.tabID)
@@ -200,8 +272,10 @@ final class AgentSessionRunContinuationRuntime {
         let outcome = AgentRunStartOutcomeRecorder()
         let admitted = !owner.isRetiring && fence.permitsStart(of: session) && launch != nil
         if admitted {
+            outcome.dispatchObservation = owner.turnTiming.materializedDispatchObservation(for: session, userItemIDs: instruction.materializedUserItemIDs)
             await launch?.start(session, instruction.retainingStopFence(fence), outcome)
         }
+        session.releaseContinuationOwnedQueuedTurn(id: instruction.id)
         if !admitted, owner.sessions[session.tabID] === session,
            session.scheduledACPFollowUp == nil,
            fence.binding == session.persistentSessionBindingIdentity
@@ -209,7 +283,10 @@ final class AgentSessionRunContinuationRuntime {
             session.mcpFollowUpRunPending = false
             owner.mcp.handleObservedMCPStateChange(for: session)
         }
-        if !outcome.outcome.didStart,
+        let canRequeueForClaudeTerminalAnchor = !outcome.outcome.didStart
+            && !session.isQueuedComposerWriteAttempted(id: instruction.id)
+            && (!outcome.deferredTurnHandledByLauncher || outcome.deferredTurnRestorationEntry != nil)
+        if canRequeueForClaudeTerminalAnchor,
            owner.sessions[session.tabID] === session, fence.permitsStart(of: session),
            session.selectedAgent.usesClaudeNativeRuntime,
            session.activeRunOwnership.map({ session.claudeTerminalAnchor?.0 == $0 }) == true
@@ -218,13 +295,67 @@ final class AgentSessionRunContinuationRuntime {
             session.isDirty = true
             owner.presentation.bindingChanged(session)
             owner.persistence.scheduleSave(for: session)
+            return
+        }
+        if !outcome.outcome.didStart,
+           owner.sessions[session.tabID] === session,
+           restorationBinding.matches(session)
+        {
+            var entriesToRestore: [AgentSessionQueuedComposerRuntime.RestorableEntry] = []
+            if !session.isQueuedComposerWriteAttempted(id: instruction.id) {
+                if outcome.deferredTurnHandledByLauncher {
+                    if let entry = outcome.deferredTurnRestorationEntry,
+                       fence.binding == session.persistentSessionBindingIdentity
+                    {
+                        entriesToRestore.append(entry)
+                    }
+                } else if fence.binding == session.persistentSessionBindingIdentity,
+                          let entry = AgentSessionQueuedComposerRuntime.RestorableEntry.from(instruction)
+                {
+                    entriesToRestore.append(entry)
+                }
+            }
+            entriesToRestore.append(contentsOf: withdrawStrandedLocalPendingInstructions(from: session))
+            if !entriesToRestore.isEmpty {
+                owner.queuedComposer.restoreQueuedTurnsFIFO(
+                    entriesToRestore,
+                    to: session,
+                    expectedBinding: restorationBinding,
+                    message: "Restored queued messages to draft after follow-up could not start."
+                )
+            }
         }
     }
 
-    private func restore(_ draft: String, session: AgentTabSession, owner: AgentSessionRuntimeStore.Scope, reason: String) {
-        owner.drafts.restore(
-            tabID: session.tabID, text: draft,
-            message: "Restored local ACP follow-up after \(reason)", strategy: .prependAlways
-        )
+    /// Withdraws unattempted, deferred local composer FIFO siblings stranded in `pendingInstructions`
+    /// when a follow-up producer fails to start and no active run or reservation remains to drain
+    /// them. Leaves materialized instructions (managed follow-ups and rejected steering fallbacks) untouched.
+    private func withdrawStrandedLocalPendingInstructions(
+        from session: AgentTabSession
+    ) -> [AgentSessionQueuedComposerRuntime.RestorableEntry] {
+        guard !session.runState.isActive,
+              session.activeRunOwnership == nil,
+              session.reservedPendingInstruction == nil,
+              session.scheduledACPFollowUp == nil,
+              !session.pendingInstructions.isEmpty
+        else { return [] }
+        var restored: [AgentSessionQueuedComposerRuntime.RestorableEntry] = []
+        var kept: [AgentRunPendingInstruction] = []
+        for item in session.pendingInstructions {
+            guard item.isDeferredLocalComposer else {
+                kept.append(item)
+                continue
+            }
+            guard !session.isQueuedComposerWriteAttempted(id: item.id) else {
+                continue
+            }
+            if item.stopFence == nil || item.stopFence?.binding == session.persistentSessionBindingIdentity,
+               let entry = AgentSessionQueuedComposerRuntime.RestorableEntry.from(item)
+            {
+                restored.append(entry)
+            }
+        }
+        session.pendingInstructions = kept
+        return restored
     }
 }
