@@ -327,6 +327,13 @@ final class AgentSessionQueuedComposerRuntime {
                       session.continuationOwnedQueuedTurns.contains(where: { $0.id == id }) else { return false }
                 return await retireQueuedComposerRecoveryBeforeWrite(id: id, session: session)
             },
+            onCancelPreparedPhysicalWrite: { [weak self, weak session] in
+                guard let self, let session,
+                      session.persistentSessionBindingIdentity == binding,
+                      !session.isQueuedComposerWriteAttempted(id: id) else { return }
+                session.revertQueuedComposerToQueuedOnProvenNotAttempted(id: id)
+                scope?.persistence.scheduleSave(for: session)
+            },
             onBeginAttempt: { [weak self, weak session] in
                 guard let self, let session, session.persistentSessionBindingIdentity == binding,
                       session.continuationOwnedQueuedTurns.contains(where: { $0.id == id }) else { return }

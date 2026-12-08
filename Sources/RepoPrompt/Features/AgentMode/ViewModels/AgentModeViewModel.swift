@@ -17186,37 +17186,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         session: TabSession,
         stopFence: AgentRunStartStopFence
     ) {
-        guard stopFence.permitsStart(of: session),
-              let queuedIndex = session.pendingACPSteeringInstructions.firstIndex(where: { $0.id == id })
-        else { return }
-        if session.pendingACPSteeringInstructions[queuedIndex].dispatchObservation?.ownsPromotedTurn == true {
-            runService.settleRejectedACPSteeringSubmission(id: id, session: session, stopFence: stopFence)
-            return
-        }
-        let queued = session.pendingACPSteeringInstructions.remove(at: queuedIndex)
-        let instruction = TabSession.PendingInstruction(
-            providerText: queued.providerText,
-            localDraftText: queued.managed == nil ? queued.draftText : nil,
-            stopFence: stopFence,
-            skipsSlashExpansion: queued.skipsSlashExpansion,
-            materializedUserItemIDs: queued.optimisticUserItemID.map { [$0] } ?? []
-        )
-        if session.runState.isActive {
-            session.pendingInstructions.insert(instruction, at: 0)
-            queued.managed?.sink.resolve(.delivered(.queuedFollowUp))
-        } else if session.runState == .completed, session.acpController != nil {
-            queued.managed?.sink.resolve(.delivered(.queuedFollowUp))
-            scheduleTypedACPFollowUpRun(
-                session: session, instruction: instruction, capturedStopFence: instruction.stopFence
-            )
-        } else {
-            // A rejected ACP steer remains a provider follow-up, never a composer draft.
-            session.pendingInstructions.insert(instruction, at: 0)
-            queued.managed?.sink.resolve(.delivered(.queuedFollowUp))
-            session.isDirty = true
-            updateBindingsFromSession(session)
-            persistenceRuntime.scheduleSave(for: session.tabID)
-        }
+        runService.settleRejectedACPSteeringSubmission(id: id, session: session, stopFence: stopFence)
     }
 
     private func submitActiveProviderSteering(
@@ -17244,13 +17214,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             // Claude native steering. The run service waits for MCP tools to go idle,
             // sends session/cancel, waits for the active ACP prompt to settle, then
             // submits the steering session/prompt. Do not prompt directly here.
-            let interruptedPromptProviderText = interruptedACPProviderText(for: session, before: userItem)
             let steering = TabSession.ACPSteeringInstruction(
                 id: promotedQueueID ?? UUID(),
                 targetRunID: session.runID,
                 targetRunAttemptID: session.activeRunAttemptID,
                 providerText: wrappedText,
-                interruptedPromptProviderText: interruptedPromptProviderText,
                 attachments: attachmentsToSend,
                 taggedFileAttachments: taggedFilesToSend,
                 draftText: restorableDraftText,
@@ -17261,7 +17229,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                         sink: $0.sink,
                         attributedItemID: userItem.id,
                         endpoint: $0.endpoint,
-                        attribution: $0.attribution
+                        attribution: $0.attribution,
+                        liveness: $0.liveness
                     )
                 },
                 skipsSlashExpansion: skipsSlashExpansion,

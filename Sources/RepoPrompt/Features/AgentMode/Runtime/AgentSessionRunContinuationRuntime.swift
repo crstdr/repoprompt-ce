@@ -149,11 +149,15 @@ final class AgentSessionRunContinuationRuntime {
                 return
             }
             let outcome = AgentRunStartOutcomeRecorder()
+            let managedContextCurrent = acpManagedFollowUpContextIsCurrent(instruction.acpManagedContext, session: session)
             if owner.sessions[session.tabID] === session, !owner.isRetiring,
-               !owner.hasReleasedWriterClaims, stopFence.permitsStart(of: session)
+               !owner.hasReleasedWriterClaims, stopFence.permitsStart(of: session),
+               managedContextCurrent
             {
                 outcome.dispatchObservation = owner.turnTiming.materializedDispatchObservation(for: session, userItemIDs: instruction.materializedUserItemIDs)
                 await launch?.start(session, instruction.retainingStopFence(stopFence), outcome)
+            } else if !managedContextCurrent, owner.sessions[session.tabID] === session {
+                withdrawACPManagedFollowUpRows(instruction.acpManagedContext, session: session, owner: owner)
             }
             guard let settled = session.scheduledACPFollowUp, settled.id == scheduled.id else {
                 session.releaseContinuationOwnedQueuedTurn(id: scheduled.instruction.id)
@@ -204,12 +208,18 @@ final class AgentSessionRunContinuationRuntime {
                 }
                 for item in settled.queuedInstructions {
                     session.releaseContinuationOwnedQueuedTurn(id: item.instruction.id)
+                    if let managedContext = item.instruction.acpManagedContext {
+                        withdrawACPManagedFollowUpRows(managedContext, session: session, owner: owner)
+                    }
                     if !session.isQueuedComposerWriteAttempted(id: item.instruction.id),
                        item.stopFence.binding == session.persistentSessionBindingIdentity,
                        let entry = AgentSessionQueuedComposerRuntime.RestorableEntry.from(item.instruction)
                     {
                         entriesToRestore.append(entry)
                     }
+                }
+                if let headManagedContext = settled.instruction.acpManagedContext {
+                    withdrawACPManagedFollowUpRows(headManagedContext, session: session, owner: owner)
                 }
                 entriesToRestore.append(contentsOf: withdrawStrandedLocalPendingInstructions(from: session))
                 if !entriesToRestore.isEmpty {
@@ -357,5 +367,58 @@ final class AgentSessionRunContinuationRuntime {
         }
         session.pendingInstructions = kept
         return restored
+    }
+
+    private func acpManagedFollowUpContextIsCurrent(
+        _ context: AgentRunPendingInstruction.ACPManagedFollowUpContext?,
+        session: AgentTabSession
+    ) -> Bool {
+        guard let context else { return true }
+        guard context.admissions.allSatisfy({ $0.isCurrent() }) else { return false }
+        return context.managedEntries.allSatisfy { managed in
+            if let liveness = managed.liveness, !liveness().permitsDelivery {
+                return false
+            }
+            let candidate = managed.endpoint
+            return session.tabID == candidate.tabID
+                && session.activeAgentSessionID == candidate.sessionID
+                && session.persistentSessionBindingIdentity?.generation == candidate.persistentBindingGeneration
+                && session.bindingTransitionGeneration == candidate.bindingTransitionGeneration
+                && !session.bindingTransitionInProgress
+                && session.items.contains {
+                    $0.id == managed.attributedItemID && $0.crossSessionAttribution == managed.attribution
+                }
+        }
+    }
+
+    private func withdrawACPManagedFollowUpRows(
+        _ context: AgentRunPendingInstruction.ACPManagedFollowUpContext?,
+        session: AgentTabSession,
+        owner: AgentSessionRuntimeStore.Scope
+    ) {
+        guard let context else { return }
+        var removedRow = false
+        for managed in context.managedEntries {
+            let candidate = managed.endpoint
+            if session.tabID == candidate.tabID,
+               session.activeAgentSessionID == candidate.sessionID,
+               session.persistentSessionBindingIdentity?.generation == candidate.persistentBindingGeneration,
+               session.bindingTransitionGeneration == candidate.bindingTransitionGeneration,
+               let index = session.items.firstIndex(where: {
+                   $0.id == managed.attributedItemID && $0.crossSessionAttribution == managed.attribution
+               })
+            {
+                _ = session.removeItem(at: index)
+                removedRow = true
+            }
+            managed.sink.resolve(.notAccepted(
+                message: "The ACP steer was withdrawn before the provider accepted it."
+            ))
+        }
+        if removedRow {
+            session.isDirty = true
+            owner.presentation.bindingChanged(session)
+            owner.persistence.scheduleSave(for: session)
+        }
     }
 }

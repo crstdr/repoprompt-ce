@@ -1863,7 +1863,7 @@ final class AgentSessionLinkPromptClaimStoreTests: XCTestCase {
     func testAcceptanceRetiresSiblingClaimsAtOrBelowThatRevision() throws {
         let store = AgentSessionLinkOutboundPromptClaimStore()
         let live = inventory(revision: 1, targetCount: 1)
-        let abandoned = AgentSessionLinkPromptDispatchID.acpActiveSteering(runAttemptID: UUID())
+        let abandoned = AgentSessionLinkPromptDispatchID.acpActiveSteering(batchID: UUID())
         let delivered = AgentSessionLinkPromptDispatchID.acpPromptTurn(runAttemptID: UUID())
 
         _ = claim(store, dispatchID: abandoned, inventory: live)
@@ -3152,7 +3152,7 @@ final class AgentSessionLinkPromptProviderParityTests: XCTestCase {
         Family(name: "acp.initial", makeDispatchID: { .acpPromptTurn(runAttemptID: UUID()) }),
         Family(name: "acp.reuse", makeDispatchID: { .acpPromptTurn(runAttemptID: UUID()) }),
         Family(name: "acp.followUp", makeDispatchID: { .acpPromptTurn(runAttemptID: UUID()) }),
-        Family(name: "acp.steer", makeDispatchID: { .acpActiveSteering(runAttemptID: UUID()) }),
+        Family(name: "acp.steer", makeDispatchID: { .acpActiveSteering(batchID: UUID()) }),
         Family(name: "waiting.continuation", makeDispatchID: { .waitingContinuation(waitID: UUID()) })
     ]
 

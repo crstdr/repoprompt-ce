@@ -119,13 +119,14 @@ extension AgentSessionLinkExecutionRuntime {
             guard let service = owner.execution else { preconditionFailure("Admission requires an execution service") }
             let steering = TabSession.ACPSteeringInstruction(
                 id: UUID(), targetRunID: session.runID, targetRunAttemptID: session.activeRunAttemptID,
-                providerText: wrapped, interruptedPromptProviderText: Self.interruptedACPProviderText(for: session, before: row),
+                providerText: wrapped,
                 attachments: [], taggedFileAttachments: [], draftText: "", optimisticUserItemID: row.id,
                 createdAt: Date(), managed: .init(
                     sink: turn.sink,
                     attributedItemID: row.id,
                     endpoint: turn.endpoint,
-                    attribution: turn.attribution
+                    attribution: turn.attribution,
+                    liveness: turn.liveness
                 ),
                 runtimeInputAdmission: inputAdmission
             )

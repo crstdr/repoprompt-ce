@@ -1081,6 +1081,96 @@ final class ACPCLIProviderExecutionTests: XCTestCase {
         }
     }
 
+    func testCancelFirstAbandonSteeringReplacementPublishesHeldTerminalOnce() async throws {
+        let fixture = try makeFixture(consumer: .openCode, holdPrompt: true)
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let request = ACPRunRequest(agentKind: .openCode, modelString: nil, workspacePath: nil, resumeSessionID: nil, attachments: [], taskLabelKind: nil)
+        var provider = fixture.provider
+        provider.responseText = "OpenCode started"
+        let controller = try ACPAgentSessionController(provider: provider, runRequest: request, host: RecordingHost(), allowsProviderProcessLaunchForTesting: true)
+        do {
+            _ = try await controller.bootstrap()
+            let firstEvent = XCTestExpectation(description: "Original OpenCode prompt started streaming")
+            let events = await collectACPEvents(controller.currentEventsStream(), firstEvent: firstEvent)
+            let first = Task { try await controller.prompt(AgentMessage(systemPrompt: "", userMessage: "First")) }
+            guard await XCTWaiter.fulfillment(of: [firstEvent], timeout: 15) == .completed else {
+                XCTFail("Fixture did not start the first prompt")
+                await controller.shutdown()
+                return
+            }
+            let batchID = UUID()
+            let disposition = try await controller.interruptActivePromptForSteering(replacementBatchID: batchID)
+            try await first.value
+            guard case let .interrupted(token) = disposition else {
+                XCTFail("Expected .interrupted(token), got \(disposition)")
+                await controller.shutdown()
+                return
+            }
+            XCTAssertEqual(token.replacementBatchID, batchID)
+
+            // Abandoning the token before replacement write must publish the held .cancelled terminal once.
+            await controller.abandonSteeringReplacement(token: token)
+            await controller.abandonSteeringReplacement(token: token) // idempotent
+            await controller.shutdown()
+
+            let terminals = await events.value.compactMap { event -> AgentSessionRunState? in
+                if case let .terminal(state, _) = event { return state }
+                return nil
+            }
+            XCTAssertEqual(terminals, [.cancelled])
+        } catch {
+            await controller.shutdown()
+            throw error
+        }
+    }
+
+    func testCancelFirstPrewriteFailureOverridesHeldTerminalWithSingleFailure() async throws {
+        let fixture = try makeFixture(consumer: .openCode, holdPrompt: true)
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let request = ACPRunRequest(agentKind: .openCode, modelString: nil, workspacePath: nil, resumeSessionID: nil, attachments: [], taskLabelKind: nil)
+        var provider = fixture.provider
+        provider.responseText = "OpenCode started"
+        let controller = try ACPAgentSessionController(provider: provider, runRequest: request, host: RecordingHost(), allowsProviderProcessLaunchForTesting: true)
+        do {
+            _ = try await controller.bootstrap()
+            let firstEvent = XCTestExpectation(description: "Original OpenCode prompt started streaming")
+            let events = await collectACPEvents(controller.currentEventsStream(), firstEvent: firstEvent)
+            let first = Task { try await controller.prompt(AgentMessage(systemPrompt: "", userMessage: "First")) }
+            guard await XCTWaiter.fulfillment(of: [firstEvent], timeout: 15) == .completed else {
+                XCTFail("Fixture did not start the first prompt")
+                await controller.shutdown()
+                return
+            }
+            let disposition = try await controller.interruptActivePromptForSteering(replacementBatchID: UUID())
+            try await first.value
+            guard case let .interrupted(token) = disposition else {
+                XCTFail("Expected .interrupted(token), got \(disposition)")
+                await controller.shutdown()
+                return
+            }
+
+            // A non-emitting prewrite refusal (budget exceeded) must release the held .cancelled terminal.
+            do {
+                try await controller.prompt(
+                    AgentMessage(systemPrompt: "", userMessage: "oversized replacement"),
+                    maximumTextBytes: 4,
+                    replacementToken: token
+                )
+                XCTFail("Expected PromptTextBudgetExceeded")
+            } catch is ACPAgentSessionController.PromptTextBudgetExceeded {}
+
+            await controller.shutdown()
+            let terminals = await events.value.compactMap { event -> AgentSessionRunState? in
+                if case let .terminal(state, _) = event { return state }
+                return nil
+            }
+            XCTAssertEqual(terminals, [.cancelled])
+        } catch {
+            await controller.shutdown()
+            throw error
+        }
+    }
+
     private func makeFixture(consumer: Consumer, holdPrompt: Bool) throws -> (directory: URL, observations: URL, provider: FixtureProvider) {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ACPCLI-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

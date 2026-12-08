@@ -97,6 +97,22 @@ struct AgentSessionLinkManagedTurn {
     /// Attribution persisted on the transcript row, identical to a `send` row's badge.
     let attribution: AgentCrossSessionAttribution
     let sink: AgentSessionLinkManagedSteerSink
+    /// Narrow read-only liveness witness captured at admission (never re-invokes `commitAuthorization`).
+    let liveness: AgentSessionLinkSendLivenessProbe?
+
+    init(
+        candidate: AgentSessionLinkEndpointCandidate,
+        providerText: String,
+        attribution: AgentCrossSessionAttribution,
+        sink: AgentSessionLinkManagedSteerSink,
+        liveness: AgentSessionLinkSendLivenessProbe? = nil
+    ) {
+        self.candidate = candidate
+        self.providerText = providerText
+        self.attribution = attribution
+        self.sink = sink
+        self.liveness = liveness
+    }
 }
 
 /// Pre-mutation admission for one managed steer, decided from live target facts alone.
@@ -173,19 +189,22 @@ struct AgentNoncomposerTurn {
     let attribution: AgentCrossSessionAttribution?
     let externalInputMetadata: AgentExternalInputMetadata?
     let sink: AgentSessionLinkManagedSteerSink
+    let liveness: AgentSessionLinkSendLivenessProbe?
 
     init(
         endpoint: DomainAgentSessionLinkEndpointIdentity,
         providerText: String,
         attribution: AgentCrossSessionAttribution? = nil,
         externalInputMetadata: AgentExternalInputMetadata? = nil,
-        sink: AgentSessionLinkManagedSteerSink
+        sink: AgentSessionLinkManagedSteerSink,
+        liveness: AgentSessionLinkSendLivenessProbe? = nil
     ) {
         self.endpoint = endpoint
         self.providerText = providerText
         self.attribution = attribution
         self.externalInputMetadata = externalInputMetadata
         self.sink = sink
+        self.liveness = liveness
     }
 
     init(managed turn: AgentSessionLinkManagedTurn) {
@@ -194,5 +213,6 @@ struct AgentNoncomposerTurn {
         attribution = turn.attribution
         externalInputMetadata = nil
         sink = turn.sink
+        liveness = turn.liveness
     }
 }
