@@ -1283,28 +1283,38 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         }
     }
 
+    private enum StdoutChunkEvent {
+        case line(Data)
+        case diagnostic(LineFramer.Diagnostic)
+    }
+
     private func handleStdoutChunk(_ data: Data) async {
-        var lines: [Data] = []
-        stdoutFramer.feed(data, onDiagnostic: { [self] diagnostic in
-            switch diagnostic {
-            case let .overflow(droppedBytes, retainedBytes):
-                hookRejectionWitness = nil
-                emitSemanticUncertainty("Provider stream overflow")
-                writeRawEventLogRecord(kind: "framer.overflow", payload: [
-                    "droppedBytes": droppedBytes,
-                    "retainedBytes": retainedBytes
-                ] as [String: Any])
-                if config.enableDebugLogging {
-                    print("[ClaudeNativeSession] LineFramer overflow: dropped \(droppedBytes) bytes, retained \(retainedBytes) bytes")
-                }
-            case .nonJSONCandidateQuoteStateReset:
-                writeRawEventLogRecord(kind: "framer.nonJSONCandidateReset")
-            }
+        var events: [StdoutChunkEvent] = []
+        stdoutFramer.feed(data, onDiagnostic: { diagnostic in
+            events.append(.diagnostic(diagnostic))
         }) { line in
-            lines.append(line)
+            events.append(.line(line))
         }
-        for line in lines {
-            await handleLine(line)
+        for event in events {
+            switch event {
+            case let .line(line):
+                await handleLine(line)
+            case let .diagnostic(diagnostic):
+                switch diagnostic {
+                case let .overflow(droppedBytes, retainedBytes):
+                    hookRejectionWitness = nil
+                    emitSemanticUncertainty("Provider stream overflow")
+                    writeRawEventLogRecord(kind: "framer.overflow", payload: [
+                        "droppedBytes": droppedBytes,
+                        "retainedBytes": retainedBytes
+                    ] as [String: Any])
+                    if config.enableDebugLogging {
+                        print("[ClaudeNativeSession] LineFramer overflow: dropped \(droppedBytes) bytes, retained \(retainedBytes) bytes")
+                    }
+                case .nonJSONCandidateQuoteStateReset:
+                    writeRawEventLogRecord(kind: "framer.nonJSONCandidateReset")
+                }
+            }
         }
     }
 

@@ -1939,8 +1939,13 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
 
         await controller.test_receiveConfigurationResponseLine(concatenated)
         let events = await failureEvents(controller)
-        let failedIDs = Set(completions(events).flatMap(\.0))
-        XCTAssertEqual(failedIDs, [a, b], "Intervening non-object bytes in concatenated recovery must invalidate the witness and retire protocol")
+        let answers = completions(events)
+        let completedIDs = answers.flatMap(\.0)
+        XCTAssertEqual(completedIDs.count, 2, "Each outstanding turn must complete exactly once")
+        XCTAssertEqual(Set(completedIDs), [a, b], "Intervening non-object bytes in concatenated recovery must invalidate the witness and retire protocol")
+        for answer in answers {
+            if case .failed = answer.1 {} else { XCTFail("Protocol retirement must fail every outstanding turn") }
+        }
     }
 
     func testConcatenatedRecoveryTrailingGarbageOrUnclosedObjectInvalidatesHookRejectionWitness() async throws {
@@ -1972,8 +1977,98 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
             await controller.test_receiveConfigurationResponseLine(concatenated)
             try await feed(hookBlockedFrame(reason: "After \(entry.label)"), to: controller)
             let events = await failureEvents(controller)
-            let failedIDs = Set(completions(events).flatMap(\.0))
-            XCTAssertEqual(failedIDs, [a, b], "Trailing \(entry.label) after recovered lifecycle frames must invalidate the witness before the next hook-block frame")
+            let answers = completions(events)
+            let completedIDs = answers.flatMap(\.0)
+            XCTAssertEqual(completedIDs.count, 2, "Each outstanding turn must complete exactly once (\(entry.label))")
+            XCTAssertEqual(Set(completedIDs), [a, b], "Trailing \(entry.label) after recovered lifecycle frames must invalidate the witness before the next hook-block frame")
+            for answer in answers {
+                if case .failed = answer.1 {} else { XCTFail("Protocol retirement must fail every outstanding turn (\(entry.label))") }
+            }
+        }
+    }
+
+    func testConcatenatedRecoveryWithoutGapRoutesValidFramesAndPreservesHookWitness() async throws {
+        let controller = await controller()
+        addTeardownBlock { await controller.shutdown() }
+        let application = try await controller.applyModelAndEffortWithProof(model: nil, effortLevel: nil)
+        guard case let .applied(proof) = application else { return XCTFail("Expected configuration proof") }
+        try await feed(cooperativeInitFrame, to: controller)
+
+        let a = try await controller.sendUserMessage("A", configuration: proof, delivery: .standard)
+        let b = try await controller.sendUserMessage("B", configuration: proof, delivery: .cooperativeNext)
+
+        // Healthy concatenated frames with no gap preserve the hook witness and keep the controller healthy.
+        let startedData = try JSONSerialization.data(withJSONObject: [
+            "type": "command_lifecycle", "command_uuid": b.uuidString, "state": "started"
+        ])
+        let completedData = try JSONSerialization.data(withJSONObject: [
+            "type": "command_lifecycle", "command_uuid": b.uuidString, "state": "completed"
+        ])
+        let hookBlockedData = try JSONSerialization.data(withJSONObject: hookBlockedFrame(reason: "Clean concatenated hook block", content: "Clean hook warning"))
+        var concatenated = Data()
+        concatenated.append(startedData)
+        concatenated.append(completedData)
+        concatenated.append(hookBlockedData)
+
+        await controller.test_receiveConfigurationResponseLine(concatenated)
+        try await feed(result([a], text: "A still succeeds"), to: controller)
+
+        let events = await finish(controller)
+        let answers = completions(events)
+        XCTAssertEqual(answers.map(\.0), [[b], [a]])
+        if case .failed = answers.first?.1 {} else { XCTFail("Hook-blocked B must fail") }
+        if case .completed = answers.last?.1 {} else { XCTFail("A must complete cleanly on the healthy controller") }
+        XCTAssertTrue(events.contains {
+            if case let .stream(item) = $0 { return item.type == "system" && item.text == "Clean hook warning" }
+            return false
+        })
+    }
+
+    func testSameChunkFramerOverflowInvalidatesHookRejectionWitnessInStreamOrder() async throws {
+        let controller = await controller()
+        addTeardownBlock { await controller.shutdown() }
+        let application = try await controller.applyModelAndEffortWithProof(model: nil, effortLevel: nil)
+        guard case let .applied(proof) = application else { return XCTFail("Expected configuration proof") }
+        try await feed(cooperativeInitFrame, to: controller)
+
+        let a = try await controller.sendUserMessage("A", configuration: proof, delivery: .standard)
+        let b = try await controller.sendUserMessage("B", configuration: proof, delivery: .cooperativeNext)
+
+        // Single stdout chunk containing started(B)\ncompleted(B)\n followed by an >8 MB unterminated
+        // overflow whose 128 KB retained tail is pure ASCII spaces. The overflow diagnostic must run
+        // AFTER started(B) and completed(B) in true stream order so the witness is invalidated before
+        // the next chunk's hook-block frame arrives.
+        let startedData = try JSONSerialization.data(withJSONObject: [
+            "type": "command_lifecycle", "command_uuid": b.uuidString, "state": "started"
+        ])
+        let completedData = try JSONSerialization.data(withJSONObject: [
+            "type": "command_lifecycle", "command_uuid": b.uuidString, "state": "completed"
+        ])
+        let overflowPrefix = Data(repeating: 0x78, count: LineFramer.Limits.default.maxLineBytes + 1)
+        let retainedWhitespaceTail = Data(repeating: 0x20, count: LineFramer.Limits.default.tailRetainBytes)
+
+        var firstChunk = Data()
+        firstChunk.append(startedData)
+        firstChunk.append(0x0A)
+        firstChunk.append(completedData)
+        firstChunk.append(0x0A)
+        firstChunk.append(overflowPrefix)
+        firstChunk.append(retainedWhitespaceTail)
+
+        var secondChunk = Data([0x0A])
+        try secondChunk.append(JSONSerialization.data(withJSONObject: hookBlockedFrame(reason: "After same-chunk overflow")))
+        secondChunk.append(0x0A)
+
+        await controller.test_handleConfigurationStdoutChunk(firstChunk)
+        await controller.test_handleConfigurationStdoutChunk(secondChunk)
+
+        let events = await failureEvents(controller)
+        let answers = completions(events)
+        let completedIDs = answers.flatMap(\.0)
+        XCTAssertEqual(completedIDs.count, 2, "Each outstanding turn must complete exactly once")
+        XCTAssertEqual(Set(completedIDs), [a, b], "Same-chunk framer overflow must invalidate the witness in stream order and retire protocol")
+        for answer in answers {
+            if case .failed = answer.1 {} else { XCTFail("Protocol retirement must fail every outstanding turn") }
         }
     }
 }
