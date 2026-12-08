@@ -1912,6 +1912,70 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
         let failedIDs = Set(completions(events).flatMap(\.0))
         XCTAssertEqual(failedIDs, [a, b], "A skipped segment in concatenated recovery must invalidate the witness and retire protocol")
     }
+
+    func testConcatenatedRecoveryInterveningGarbageInvalidatesHookRejectionWitness() async throws {
+        let controller = await controller()
+        addTeardownBlock { await controller.shutdown() }
+        let application = try await controller.applyModelAndEffortWithProof(model: nil, effortLevel: nil)
+        guard case let .applied(proof) = application else { return XCTFail("Expected configuration proof") }
+        try await feed(cooperativeInitFrame, to: controller)
+
+        let a = try await controller.sendUserMessage("A", configuration: proof, delivery: .standard)
+        let b = try await controller.sendUserMessage("B", configuration: proof, delivery: .cooperativeNext)
+
+        // Intervening non-object bytes between recovered lifecycle frames and recovered hook-block frame.
+        let startedData = try JSONSerialization.data(withJSONObject: [
+            "type": "command_lifecycle", "command_uuid": b.uuidString, "state": "started"
+        ])
+        let completedData = try JSONSerialization.data(withJSONObject: [
+            "type": "command_lifecycle", "command_uuid": b.uuidString, "state": "completed"
+        ])
+        let hookBlockedData = try JSONSerialization.data(withJSONObject: hookBlockedFrame(reason: "Across intervening garbage"))
+        var concatenated = Data()
+        concatenated.append(startedData)
+        concatenated.append(completedData)
+        concatenated.append(Data("GARBAGE".utf8))
+        concatenated.append(hookBlockedData)
+
+        await controller.test_receiveConfigurationResponseLine(concatenated)
+        let events = await failureEvents(controller)
+        let failedIDs = Set(completions(events).flatMap(\.0))
+        XCTAssertEqual(failedIDs, [a, b], "Intervening non-object bytes in concatenated recovery must invalidate the witness and retire protocol")
+    }
+
+    func testConcatenatedRecoveryTrailingGarbageOrUnclosedObjectInvalidatesHookRejectionWitness() async throws {
+        let trailingCases: [(label: String, bytes: Data)] = [
+            ("trailing-garbage", Data("GARBAGE".utf8)),
+            ("unclosed-object", Data("{\"broken".utf8))
+        ]
+        for entry in trailingCases {
+            let controller = await controller()
+            addTeardownBlock { await controller.shutdown() }
+            let application = try await controller.applyModelAndEffortWithProof(model: nil, effortLevel: nil)
+            guard case let .applied(proof) = application else { return XCTFail("Expected configuration proof") }
+            try await feed(cooperativeInitFrame, to: controller)
+
+            let a = try await controller.sendUserMessage("A", configuration: proof, delivery: .standard)
+            let b = try await controller.sendUserMessage("B", configuration: proof, delivery: .cooperativeNext)
+
+            let startedData = try JSONSerialization.data(withJSONObject: [
+                "type": "command_lifecycle", "command_uuid": b.uuidString, "state": "started"
+            ])
+            let completedData = try JSONSerialization.data(withJSONObject: [
+                "type": "command_lifecycle", "command_uuid": b.uuidString, "state": "completed"
+            ])
+            var concatenated = Data()
+            concatenated.append(startedData)
+            concatenated.append(completedData)
+            concatenated.append(entry.bytes)
+
+            await controller.test_receiveConfigurationResponseLine(concatenated)
+            try await feed(hookBlockedFrame(reason: "After \(entry.label)"), to: controller)
+            let events = await failureEvents(controller)
+            let failedIDs = Set(completions(events).flatMap(\.0))
+            XCTAssertEqual(failedIDs, [a, b], "Trailing \(entry.label) after recovered lifecycle frames must invalidate the witness before the next hook-block frame")
+        }
+    }
 }
 
 private final class OwnerWrittenLines: @unchecked Sendable {

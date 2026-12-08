@@ -1496,29 +1496,38 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
             ])
             return false
         }
-        let segments = Self.splitConcatenatedJSONObjectPayloads(lineData)
-        guard segments.count > 1 else { return false }
+        let tokens = Self.splitConcatenatedJSONObjectPayloads(lineData)
+        let payloadCount = tokens.count {
+            if case .payload = $0 { return true }
+            return false
+        }
+        guard payloadCount > 1 else { return false }
 
         var recoveredCount = 0
-        for segment in segments {
-            do {
-                guard let inbound = try ClaudeSDKProtocolCodec.decodeLine(segment) else { continue }
-                recoveredCount += 1
-                writeRawEventLogRecord(kind: "protocol.inbound.recoveredSegment", payload: lineRecordPayload(from: segment))
-                routeInboundMessage(inbound)
-            } catch {
+        for token in tokens {
+            switch token {
+            case .gap:
                 hookRejectionWitness = nil
-                let preview = String(data: segment.prefix(256), encoding: .utf8) ?? "<non-utf8>"
-                writeRawEventLogRecord(kind: "protocol.decode.recoveredSegmentSkipped", payload: [
-                    "preview": preview,
-                    "error": error.localizedDescription
-                ])
+            case let .payload(segment):
+                do {
+                    guard let inbound = try ClaudeSDKProtocolCodec.decodeLine(segment) else { continue }
+                    recoveredCount += 1
+                    writeRawEventLogRecord(kind: "protocol.inbound.recoveredSegment", payload: lineRecordPayload(from: segment))
+                    routeInboundMessage(inbound)
+                } catch {
+                    hookRejectionWitness = nil
+                    let preview = String(data: segment.prefix(256), encoding: .utf8) ?? "<non-utf8>"
+                    writeRawEventLogRecord(kind: "protocol.decode.recoveredSegmentSkipped", payload: [
+                        "preview": preview,
+                        "error": error.localizedDescription
+                    ])
+                }
             }
         }
 
         if recoveredCount > 0 {
             writeRawEventLogRecord(kind: "protocol.decode.recovered", payload: [
-                "segments": segments.count,
+                "segments": payloadCount,
                 "recoveredSegments": recoveredCount
             ])
             return true
@@ -1689,23 +1698,35 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         return text
     }
 
-    private static func splitConcatenatedJSONObjectPayloads(_ data: Data) -> [Data] {
+    private enum ConcatenatedRecoveryToken {
+        case payload(Data)
+        case gap
+    }
+
+    private static func splitConcatenatedJSONObjectPayloads(_ data: Data) -> [ConcatenatedRecoveryToken] {
         guard let text = String(data: data, encoding: .utf8), !text.isEmpty else { return [] }
-        var results: [Data] = []
+        var results: [ConcatenatedRecoveryToken] = []
         var start: String.Index?
         var depth = 0
         var inString = false
         var escaping = false
+        var sawGap = false
 
         var index = text.startIndex
         while index < text.endIndex {
             let character = text[index]
             if start == nil {
                 if character == "{" {
+                    if sawGap {
+                        results.append(.gap)
+                        sawGap = false
+                    }
                     start = index
                     depth = 1
                     inString = false
                     escaping = false
+                } else if !character.isWhitespace {
+                    sawGap = true
                 }
                 index = text.index(after: index)
                 continue
@@ -1730,13 +1751,16 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
                         let segmentEnd = text.index(after: index)
                         let segment = String(text[segmentStart ..< segmentEnd])
                         if let segmentData = segment.data(using: .utf8), !segmentData.isEmpty {
-                            results.append(segmentData)
+                            results.append(.payload(segmentData))
                         }
                         start = nil
                     }
                 }
             }
             index = text.index(after: index)
+        }
+        if start != nil || sawGap {
+            results.append(.gap)
         }
         return results
     }
