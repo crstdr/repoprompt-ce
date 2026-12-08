@@ -152,6 +152,7 @@ final class AgentSessionRunContinuationRuntime {
             if owner.sessions[session.tabID] === session, !owner.isRetiring,
                !owner.hasReleasedWriterClaims, stopFence.permitsStart(of: session)
             {
+                outcome.dispatchObservation = owner.turnTiming.materializedFollowUpDispatchObservation(for: session, instruction: instruction)
                 await launch?.start(session, instruction.retainingStopFence(stopFence), outcome)
             }
             guard let settled = session.scheduledACPFollowUp, settled.id == scheduled.id else {

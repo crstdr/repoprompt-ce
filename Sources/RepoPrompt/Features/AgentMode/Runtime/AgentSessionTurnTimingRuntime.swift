@@ -161,10 +161,50 @@ final class AgentSessionTurnTimingRuntime {
         let delivered = session.pendingTurnRuntimeAnchors.filter { deliveredIDs.contains($0.userItemID) }
         session.pendingTurnRuntimeAnchors.removeAll { deliveredIDs.contains($0.userItemID) }
         session.pendingTurnRuntimeAnchors.append(contentsOf: delivered.map { anchor in
-            var anchor = anchor
-            anchor.responseSequenceFloor = boundary - 1
-            return anchor
+            anchorAtDeliveryBoundary(anchor, boundary: boundary)
         })
+    }
+
+    private func anchorAtDeliveryBoundary(_ anchor: TabSession.AgentTurnRuntimeAnchor, boundary: Int) -> TabSession.AgentTurnRuntimeAnchor {
+        var anchor = anchor
+        anchor.responseSequenceFloor = boundary - 1
+        return anchor
+    }
+
+    /// Typed follow-ups start after the preceding run's terminal settlement. Establish the
+    /// exact materialized anchor's response boundary before provider events can arrive, and
+    /// restore only its own unchanged boundary if the transport proves no write occurred.
+    func materializedFollowUpDispatchObservation(
+        for session: TabSession, instruction: AgentRunPendingInstruction
+    ) -> AgentRunDispatchObservation? {
+        let deliveredIDs = Set(instruction.materializedUserItemIDs)
+        guard !deliveredIDs.isEmpty else { return nil }
+        let binding = session.persistentSessionBindingIdentity
+        var attemptOwner: AgentRunOwnership?
+        var changes: [(original: TabSession.AgentTurnRuntimeAnchor, replacement: TabSession.AgentTurnRuntimeAnchor)] = []
+        return AgentRunDispatchObservation(
+            onBeginAttempt: { [weak self, weak session] in
+                guard let self, let session, session.persistentSessionBindingIdentity == binding else { return }
+                attemptOwner = session.activeRunOwnership
+                let boundary = session.nextSequenceIndex
+                for index in session.pendingTurnRuntimeAnchors.indices {
+                    let original = session.pendingTurnRuntimeAnchors[index]
+                    guard deliveredIDs.contains(original.userItemID) else { continue }
+                    let replacement = anchorAtDeliveryBoundary(original, boundary: boundary)
+                    changes.append((original, replacement))
+                    session.pendingTurnRuntimeAnchors[index] = replacement
+                }
+            },
+            onConfirmNotAttempted: { [weak session] in
+                guard let session, session.persistentSessionBindingIdentity == binding,
+                      session.activeRunOwnership == attemptOwner
+                else { return }
+                for change in changes.reversed() {
+                    guard let index = session.pendingTurnRuntimeAnchors.firstIndex(of: change.replacement) else { continue }
+                    session.pendingTurnRuntimeAnchors[index] = change.original
+                }
+            }
+        )
     }
 
     func completeNextAgentTurnRuntimeFooterIfNeeded(

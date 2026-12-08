@@ -309,6 +309,43 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         XCTAssertNil(session.agentMessageRuntimeFootersByItemID[priorReply.id])
     }
 
+    func testUnwrittenMaterializedFollowUpDoesNotAdvanceTiming() async throws {
+        let (fixture, _, ordinary) = try await makeMixedPromotedACPFollowUps()
+        let session = fixture.session
+        let before = session.pendingTurnRuntimeAnchors
+        let earlier = AgentChatItem(kind: .assistant, text: "Prior output", sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(earlier)
+        let observation = try XCTUnwrap(fixture.viewModel.runtimeSessionStore.turnTiming.materializedFollowUpDispatchObservation(
+            for: session, instruction: ordinary
+        ))
+        observation.beginAttempt()
+        XCTAssertEqual(session.pendingTurnRuntimeAnchors.first?.responseSequenceFloor, earlier.sequenceIndex)
+        observation.confirmNotAttempted()
+        XCTAssertEqual(session.pendingTurnRuntimeAnchors, before)
+        XCTAssertNil(session.agentMessageRuntimeFootersByItemID[earlier.id])
+    }
+
+    func testMaterializedTypedFollowUpWithoutResponsePreservesPriorFooter() async throws {
+        let (fixture, _, ordinary) = try await makeMixedPromotedACPFollowUps()
+        let vm = fixture.viewModel
+        let session = fixture.session
+        let b = try XCTUnwrap(session.items.first { $0.kind == .user })
+        let aDelivery = try await vm.waitForNextUserInstruction(tabID: session.tabID)
+        XCTAssertTrue(aDelivery.text?.contains("Promoted A") == true)
+        let a = try XCTUnwrap(session.items.first { $0.kind == .user })
+        let aReply = AgentChatItem(kind: .assistant, text: "A reply", sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(aReply)
+        session.isMCPInstructionDispatchInProgress = false
+        await vm.runService.test_publishNaturalCompletion(session, supportsFollowUp: true)
+        try await AsyncTestWait.waitUntil("materialized ACP follow-up completed", timeout: 10) {
+            fixture.provider.promptedMessages.count == 1 && !session.runState.isActive && session.pendingInstructions.isEmpty
+        }
+        XCTAssertEqual(fixture.provider.promptedMessages.map(\.userMessage), [ordinary.providerText])
+        XCTAssertTrue(session.pendingTurnRuntimeAnchors.isEmpty)
+        XCTAssertEqual(session.agentMessageRuntimeFootersByItemID[aReply.id]?.anchorDate, a.timestamp)
+        XCTAssertNotEqual(session.agentMessageRuntimeFootersByItemID[aReply.id]?.anchorDate, b.timestamp)
+    }
+
     func testMixedPromotedAndOrdinaryACPStaleBatchDoesNotReplayPromotedInput() async throws {
         let (fixture, promoted, ordinary) = try await makeMixedPromotedACPFollowUps()
         let vm = fixture.viewModel
