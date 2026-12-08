@@ -230,17 +230,29 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
     }
 
     func testReclaimedRequestDoesNotConsumeLaterPendingTimingAnchor() async throws {
-        let (fixture, promoted, _) = try await makeMixedPromotedACPFollowUps()
+        let (fixture, promoted, ordinary) = try await makeMixedPromotedACPFollowUps()
+        let vm = fixture.viewModel
         let session = fixture.session
         let later = try XCTUnwrap(session.items.first { $0.kind == .user })
         let reclaimedSequence = try XCTUnwrap(promoted.deferredProviderInput?.originalUserSequenceIndex)
         XCTAssertLessThan(reclaimedSequence, later.sequenceIndex)
         XCTAssertEqual(session.pendingTurnRuntimeAnchors.map(\.userItemID), [later.id])
-        let request = AgentChatItem(kind: .user, text: "Promoted A", sequenceIndex: session.sequenceIndexForDeferredUserItem(original: reclaimedSequence))
+        let firstDelivery = try await vm.waitForNextUserInstruction(tabID: session.tabID)
+        XCTAssertTrue(firstDelivery.text?.contains("Promoted A") == true)
+        let request = try XCTUnwrap(session.items.first { $0.kind == .user })
         XCTAssertEqual(request.sequenceIndex, reclaimedSequence)
-        let rollback = fixture.viewModel.runtimeSessionStore.turnTiming.recordAgentTurnUserAnchor(for: session, userItem: request)
-        XCTAssertTrue(rollback.completedFooters.isEmpty)
         XCTAssertEqual(session.pendingTurnRuntimeAnchors.map(\.userItemID), [request.id, later.id])
+        let promotedReply = AgentChatItem(kind: .assistant, text: "Promoted reply", sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(promotedReply)
+        let secondDelivery = try await vm.waitForNextUserInstruction(tabID: session.tabID)
+        XCTAssertTrue(secondDelivery.text?.contains(ordinary.providerText) == true)
+        XCTAssertEqual(session.pendingTurnRuntimeAnchors.map(\.userItemID), [later.id])
+        let reply = AgentChatItem(kind: .assistant, text: "Ordinary reply", sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(reply)
+        session.runState = .completed
+        XCTAssertTrue(session.pendingTurnRuntimeAnchors.isEmpty)
+        XCTAssertEqual(session.agentMessageRuntimeFootersByItemID[promotedReply.id]?.anchorDate, request.timestamp)
+        XCTAssertEqual(session.agentMessageRuntimeFootersByItemID[reply.id]?.anchorDate, later.timestamp)
     }
 
     func testMixedPromotedAndOrdinaryACPStaleBatchDoesNotReplayPromotedInput() async throws {

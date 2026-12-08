@@ -18588,6 +18588,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                     originalUserSequenceIndex: queuedInstruction.deferredProviderInput?.originalUserSequenceIndex
                 )
                 session.settleLocalComposerOrigin(accepted.localComposerCandidate, disposition: .retained)
+            } else if session.runState.isActive {
+                runtimeSessionStore.turnTiming.advanceMaterializedInstructionDelivery(
+                    for: session, userItemIDs: queuedInstruction.materializedUserItemIDs, deliveredAt: Date()
+                )
             }
             let response = UserInstructionResponse(text: released.text(text), timedOut: false, elapsedSeconds: 0)
             linkExecutionRuntime.acceptAgentSessionLinkPromptClaim(released.claim)

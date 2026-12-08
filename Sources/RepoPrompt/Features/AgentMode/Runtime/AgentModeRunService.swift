@@ -1229,7 +1229,8 @@ final class AgentModeRunService {
             providerText: providerText,
             localDraftText: localDrafts.isEmpty ? nil : localDrafts.joined(separator: "\n"),
             stopFence: stopFence,
-            skipsSlashExpansion: current.contains(where: \.skipsSlashExpansion)
+            skipsSlashExpansion: current.contains(where: \.skipsSlashExpansion),
+            materializedUserItemIDs: current.compactMap(\.optimisticUserItemID)
         )
         current.forEach { $0.managed?.sink.resolve(.delivered(.queuedFollowUp)) }
         if session.runState == .completed, session.acpController != nil {

@@ -93,6 +93,8 @@ struct AgentRunPendingInstruction: Equatable, Identifiable, ExpressibleByStringL
     }
 
     let deferredProviderInput: PreparedProviderInput?
+    /// Existing request rows represented by a converted ACP steering batch.
+    let materializedUserItemIDs: [UUID]
     /// Retains the producer's original Stop generation across terminal follow-up handoffs.
     let stopFence: AgentRunStartStopFence?
 
@@ -144,12 +146,14 @@ struct AgentRunPendingInstruction: Equatable, Identifiable, ExpressibleByStringL
         id: UUID = UUID(),
         payload: Payload,
         stopFence: AgentRunStartStopFence? = nil,
-        deferredProviderInput: PreparedProviderInput? = nil
+        deferredProviderInput: PreparedProviderInput? = nil,
+        materializedUserItemIDs: [UUID] = []
     ) {
         self.id = id
         self.payload = payload
         self.stopFence = stopFence
         self.deferredProviderInput = deferredProviderInput
+        self.materializedUserItemIDs = materializedUserItemIDs
     }
 
     init(
@@ -161,6 +165,7 @@ struct AgentRunPendingInstruction: Equatable, Identifiable, ExpressibleByStringL
         payload = .deferredLocalComposer(deferredTurn)
         self.stopFence = stopFence
         deferredProviderInput = nil
+        materializedUserItemIDs = []
     }
 
     init(
@@ -168,7 +173,8 @@ struct AgentRunPendingInstruction: Equatable, Identifiable, ExpressibleByStringL
         providerText: String,
         localDraftText: String?,
         stopFence: AgentRunStartStopFence? = nil,
-        skipsSlashExpansion: Bool = false
+        skipsSlashExpansion: Bool = false,
+        materializedUserItemIDs: [UUID] = []
     ) {
         self.id = id
         payload = .materialized(
@@ -178,6 +184,7 @@ struct AgentRunPendingInstruction: Equatable, Identifiable, ExpressibleByStringL
         )
         self.stopFence = stopFence
         deferredProviderInput = nil
+        self.materializedUserItemIDs = materializedUserItemIDs
     }
 
     static func deferredLocalComposer(
@@ -189,7 +196,7 @@ struct AgentRunPendingInstruction: Equatable, Identifiable, ExpressibleByStringL
     }
 
     func retainingStopFence(_ fence: AgentRunStartStopFence) -> Self {
-        Self(id: id, payload: payload, stopFence: fence, deferredProviderInput: deferredProviderInput)
+        Self(id: id, payload: payload, stopFence: fence, deferredProviderInput: deferredProviderInput, materializedUserItemIDs: materializedUserItemIDs)
     }
 
     init(stringLiteral value: String) {

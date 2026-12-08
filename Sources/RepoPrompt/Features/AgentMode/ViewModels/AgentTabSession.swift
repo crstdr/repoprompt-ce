@@ -395,6 +395,8 @@ final class AgentTabSession: ObservableObject {
         let userItemID: UUID
         let userSequenceIndex: Int
         let startedAt: Date
+        /// Materialized requests can be delivered after their source row was inserted.
+        var responseSequenceFloor: Int?
     }
 
     var runningStatusSource: RunningStatusSource?

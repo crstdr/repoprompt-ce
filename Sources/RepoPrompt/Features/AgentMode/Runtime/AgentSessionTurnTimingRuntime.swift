@@ -143,6 +143,22 @@ final class AgentSessionTurnTimingRuntime {
         presentation.requestUIRefresh(for: session, urgent: true)
     }
 
+    /// An immediate delivery of an already-materialized request advances the physical turn boundary.
+    /// Only the exact converted batch can claim this transition; other queued work remains pending.
+    func advanceMaterializedInstructionDelivery(for session: TabSession, userItemIDs: [UUID], deliveredAt: Date) {
+        guard !userItemIDs.isEmpty,
+              let index = session.pendingTurnRuntimeAnchors.lastIndex(where: { userItemIDs.contains($0.userItemID) })
+        else { return }
+        let boundary = session.nextSequenceIndex
+        for offset in 0 ..< index {
+            _ = completeNextAgentTurnRuntimeFooterIfNeeded(
+                for: session, endedAt: deliveredAt,
+                maxSequenceIndexExclusive: offset == index - 1 ? boundary : nil
+            )
+        }
+        session.pendingTurnRuntimeAnchors[0].responseSequenceFloor = boundary - 1
+    }
+
     func completeNextAgentTurnRuntimeFooterIfNeeded(
         for session: TabSession,
         endedAt: Date,
@@ -153,10 +169,11 @@ final class AgentSessionTurnTimingRuntime {
               explicitMaxSequenceIndexExclusive.map({ first.userSequenceIndex < $0 }) ?? true
         else { return nil }
         let anchor = session.pendingTurnRuntimeAnchors.removeFirst()
+        let responseFloor = anchor.responseSequenceFloor ?? anchor.userSequenceIndex
         let nextAnchorUpperBound = session.pendingTurnRuntimeAnchors.first?.userSequenceIndex
-        let upperBound = explicitMaxSequenceIndexExclusive ?? nextAnchorUpperBound
+        let upperBound = explicitMaxSequenceIndexExclusive ?? nextAnchorUpperBound.flatMap { $0 > responseFloor ? $0 : nil }
         guard let target = session.items.last(where: { item in
-            guard item.sequenceIndex > anchor.userSequenceIndex else { return false }
+            guard item.sequenceIndex > responseFloor else { return false }
             if let upperBound, item.sequenceIndex >= upperBound {
                 return false
             }
