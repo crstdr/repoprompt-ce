@@ -1204,7 +1204,8 @@ final class AgentModeRunService {
             return
         }
         let steering = session.pendingClaudeSteeringInstructions[steeringIndex]
-        guard steering.targetRunID == runID,
+        guard !steering.isCooperative,
+              steering.targetRunID == runID,
               steering.targetRunAttemptID == runAttemptID
         else {
             return
@@ -1292,10 +1293,12 @@ final class AgentModeRunService {
               let ownership = session.activeRunOwnership else { return false }
         let runAttemptID = ownership.attemptID
 
-        if let firstQueuedSteeringID = session.pendingClaudeSteeringInstructions.first?.id {
+        if let firstQueuedSteering = session.pendingClaudeSteeringInstructions.first,
+           !firstQueuedSteering.isCooperative
+        {
             protectCurrentClaudeTurnForAcceptedSteeringIfNeeded(
                 session: session,
-                steeringID: firstQueuedSteeringID
+                steeringID: firstQueuedSteering.id
             )
         }
 
@@ -1352,10 +1355,12 @@ final class AgentModeRunService {
                     continue
                 }
 
-                if let firstQueuedSteeringID = session.pendingClaudeSteeringInstructions.first?.id {
+                if let firstQueuedSteering = session.pendingClaudeSteeringInstructions.first,
+                   !firstQueuedSteering.isCooperative
+                {
                     protectCurrentClaudeTurnForAcceptedSteeringIfNeeded(
                         session: session,
-                        steeringID: firstQueuedSteeringID
+                        steeringID: firstQueuedSteering.id
                     )
                 }
 
@@ -1452,7 +1457,17 @@ final class AgentModeRunService {
                     guard !session.pendingNonCodexUserInputTokenQueue.isEmpty else { return nil }
                     return session.pendingNonCodexUserInputTokenQueue.removeFirst()
                 }()
-                steeringDebugLog("[AgentRunSteeringWake] Claude flush sending native interrupt id=\(steering.id) tab=\(tabID) runID=\(runID) attempt=\(runAttemptID)")
+                let cooperativeSteering: ClaudeAgentModeCoordinator.CooperativeSteeringContext? = switch steering.deliveryMode {
+                case .legacyInterrupt:
+                    nil
+                case let .cooperativeNext(expectedControllerID):
+                    .init(
+                        expectedControllerID: expectedControllerID,
+                        holdID: steering.id,
+                        attemptID: runAttemptID
+                    )
+                }
+                steeringDebugLog("[AgentRunSteeringWake] Claude flush sending native \(cooperativeSteering != nil ? "cooperative" : "interrupt") id=\(steering.id) tab=\(tabID) runID=\(runID) attempt=\(runAttemptID)")
                 var inputWasAttempted = false
                 let sendOutcome = await dependencies.claudeCoordinator.sendClaudeNativeMessage(
                     session: session,
@@ -1462,6 +1477,7 @@ final class AgentModeRunService {
                     // The active runner owns the current controller's event stream. Replacing it
                     // here would strand the runner, so steering must keep failing closed.
                     allowsCatalogRouteControllerRecovery: false,
+                    cooperativeSteering: cooperativeSteering,
                     inputAttemptChanged: { inputWasAttempted = $0 },
                     providerLaunchInput: augmentedSteeringText.providerLaunchInput,
                     inputResourcesAreCurrent: {
@@ -1501,9 +1517,22 @@ final class AgentModeRunService {
                         if dequeuedUserInputTokens != nil, !session.pendingNonCodexUserInputTokenQueue.isEmpty { session.pendingNonCodexUserInputTokenQueue.removeFirst() }
                         continue
                     }
-                    restoreAllQueuedClaudeSteeringDrafts(tabID: tabID, session: session, strategy: .prependAlways)
+                    restoreAllQueuedClaudeSteeringDrafts(
+                        tabID: tabID,
+                        session: session,
+                        strategy: .prependAlways,
+                        preservingCooperativeHoldIDs: inputWasAttempted ? [steering.id] : []
+                    )
                     return
                 case .superseded:
+                    if let cooperativeSteering,
+                       session.releaseClaudeCooperativeSettlementHold(
+                           id: cooperativeSteering.holdID,
+                           attemptID: cooperativeSteering.attemptID
+                       )
+                    {
+                        dependencies.claudeCoordinator.recheckSteeringSettlement(session: session)
+                    }
                     return
                 }
             }
@@ -1529,6 +1558,7 @@ final class AgentModeRunService {
         tabID: UUID,
         session: AgentTabSession,
         strategy: DraftRestorationStrategy,
+        preservingCooperativeHoldIDs: Set<UUID> = [],
         matching shouldRestore: (AgentTabSession.ClaudeSteeringInstruction) -> Bool
     ) {
         let instructions = session.pendingClaudeSteeringInstructions.filter(shouldRestore)
@@ -1537,6 +1567,11 @@ final class AgentModeRunService {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         releaseUnconsumedClaudeSupersedingProtection(for: instructions, session: session)
+        releaseCooperativeSettlementHolds(
+            for: instructions,
+            excluding: preservingCooperativeHoldIDs,
+            session: session
+        )
         session.pendingClaudeSteeringInstructions.removeAll(where: shouldRestore)
         restoreClaudeSteeringDrafts(drafts, session: session, strategy: strategy)
     }
@@ -1556,7 +1591,25 @@ final class AgentModeRunService {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         releaseUnconsumedClaudeSupersedingProtection(for: instructions, session: session)
+        releaseCooperativeSettlementHolds(for: instructions, session: session)
         restoreClaudeSteeringDrafts(drafts, session: session, strategy: strategy)
+    }
+
+    private func releaseCooperativeSettlementHolds(
+        for instructions: [AgentTabSession.ClaudeSteeringInstruction],
+        excluding excludedIDs: Set<UUID> = [],
+        session: AgentTabSession
+    ) {
+        var releasedAny = false
+        for instruction in instructions where instruction.isCooperative && !excludedIDs.contains(instruction.id) {
+            guard let attemptID = instruction.targetRunAttemptID else { continue }
+            if session.releaseClaudeCooperativeSettlementHold(id: instruction.id, attemptID: attemptID) {
+                releasedAny = true
+            }
+        }
+        if releasedAny {
+            dependencies.claudeCoordinator.recheckSteeringSettlement(session: session)
+        }
     }
 
     private func restoreClaudeSteeringDrafts(
@@ -1589,12 +1642,14 @@ final class AgentModeRunService {
     private func restoreAllQueuedClaudeSteeringDrafts(
         tabID: UUID,
         session: AgentTabSession,
-        strategy: DraftRestorationStrategy
+        strategy: DraftRestorationStrategy,
+        preservingCooperativeHoldIDs: Set<UUID> = []
     ) {
         restoreQueuedClaudeSteeringDrafts(
             tabID: tabID,
             session: session,
             strategy: strategy,
+            preservingCooperativeHoldIDs: preservingCooperativeHoldIDs,
             matching: { _ in true }
         )
     }
@@ -1659,6 +1714,7 @@ final class AgentModeRunService {
         session.pendingSupersedingTurnCompletions = 0
         session.claudeSupersedingProtectedTurnIDs.removeAll()
         session.claudeExpectedTurnIDs.removeAll()
+        session.clearClaudeCooperativeSettlementHolds()
         session.isDirty = true
     }
 
@@ -1789,6 +1845,7 @@ final class AgentModeRunService {
         session.pendingSupersedingTurnCompletions = 0
         session.claudeSupersedingProtectedTurnIDs.removeAll()
         session.claudeExpectedTurnIDs.removeAll()
+        session.clearClaudeCooperativeSettlementHolds()
         if hadPendingTokenQueue || hadActiveTurnAccumulator || hadPendingInstructions {
             session.isDirty = true
         }

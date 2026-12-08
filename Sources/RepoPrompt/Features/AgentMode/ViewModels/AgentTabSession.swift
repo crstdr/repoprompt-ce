@@ -348,10 +348,15 @@ final class AgentTabSession: ObservableObject {
     var claudeLiveSuccessorTurnIDs: Set<UUID> = []
     /// Host inputs accepted by Claude for this attempt, regardless of later steer protection.
     var claudeAcceptedHostTurnIDs: Set<UUID> = []
+    /// Non-cooperative host inputs accepted by Claude for this attempt.
+    /// Only legacy superseding inputs reset accumulated predecessor outcomes and live provider successors.
+    var claudeLegacyHostTurnIDs: Set<UUID> = []
 
-    func acceptClaudeHostTurn(_ turnID: UUID) {
+    func acceptClaudeHostTurn(_ turnID: UUID, isCooperative: Bool = false) {
         claudeExpectedTurnIDs.insert(turnID)
         claudeAcceptedHostTurnIDs.insert(turnID)
+        guard !isCooperative else { return }
+        claudeLegacyHostTurnIDs.insert(turnID)
         let supersededProviderIDs = claudeLiveSuccessorTurnIDs
         for index in pendingClaudeSteeringInstructions.indices
             where pendingClaudeSteeringInstructions[index].targetRunAttemptID == activeRunAttemptID
@@ -728,6 +733,11 @@ final class AgentTabSession: ObservableObject {
 
     let codexSteerAckTracker = CodexSteerAckTracker()
 
+    enum ClaudeSteeringDeliveryMode: Equatable {
+        case legacyInterrupt
+        case cooperativeNext(controllerID: ObjectIdentifier)
+    }
+
     /// Claude-only steering queue — carries draft text for restoration on cancel/failure
     struct ClaudeSteeringInstruction: Equatable, Identifiable {
         let id: UUID
@@ -735,6 +745,8 @@ final class AgentTabSession: ObservableObject {
         let targetRunID: UUID?
         /// The Claude runner attempt this steering message was queued against.
         let targetRunAttemptID: UUID?
+        /// Delivery mode chosen at queue admission, scoped to the originating controller/run/attempt.
+        var deliveryMode: ClaudeSteeringDeliveryMode = .legacyInterrupt
         /// The text we actually send to the provider (may include workflow wrapping, etc.)
         let providerText: String
         let attachments: [AgentFileAttachment]
@@ -751,6 +763,61 @@ final class AgentTabSession: ObservableObject {
         var providerTaggedFileAttachments: [AgentTaggedFileAttachment]?
         /// Managed input keeps the exact admitted writer/resource generation until its write.
         var runtimeInputAdmission: AgentSessionProviderInputRuntime.Admission?
+
+        var isCooperative: Bool {
+            if case .cooperativeNext = deliveryMode { return true }
+            return false
+        }
+    }
+
+    /// Attempt-owned cooperative steering settlement holds, keyed by steering instruction ID.
+    /// Held from queue acceptance across preparation/dequeue/write until either the cooperative
+    /// turn UUID is registered in `claudeExpectedTurnIDs` (inside inbox input handoff) or the
+    /// instruction/attempt is retired.
+    private(set) var claudeCooperativeSettlementHolds: (attemptID: UUID, holdIDs: Set<UUID>)?
+
+    func acquireClaudeCooperativeSettlementHold(id: UUID, attemptID: UUID) {
+        guard activeRunAttemptID == attemptID else { return }
+        if var current = claudeCooperativeSettlementHolds, current.attemptID == attemptID {
+            current.holdIDs.insert(id)
+            claudeCooperativeSettlementHolds = current
+        } else {
+            claudeCooperativeSettlementHolds = (attemptID, [id])
+        }
+    }
+
+    @discardableResult
+    func releaseClaudeCooperativeSettlementHold(id: UUID, attemptID: UUID) -> Bool {
+        guard var current = claudeCooperativeSettlementHolds, current.attemptID == attemptID else {
+            return false
+        }
+        let removed = current.holdIDs.remove(id) != nil
+        if current.holdIDs.isEmpty {
+            claudeCooperativeSettlementHolds = nil
+        } else {
+            claudeCooperativeSettlementHolds = current
+        }
+        return removed
+    }
+
+    func clearClaudeCooperativeSettlementHolds(for attemptID: UUID? = nil) {
+        if let attemptID {
+            if claudeCooperativeSettlementHolds?.attemptID == attemptID {
+                claudeCooperativeSettlementHolds = nil
+            }
+        } else {
+            claudeCooperativeSettlementHolds = nil
+        }
+    }
+
+    func hasActiveClaudeCooperativeSettlementHolds(for attemptID: UUID? = nil) -> Bool {
+        guard let targetAttemptID = attemptID ?? activeRunAttemptID,
+              let current = claudeCooperativeSettlementHolds,
+              current.attemptID == targetAttemptID
+        else {
+            return false
+        }
+        return !current.holdIDs.isEmpty
     }
 
     var pendingClaudeSteeringInstructions: [ClaudeSteeringInstruction] = [] {
@@ -1683,9 +1750,18 @@ final class AgentTabSession: ObservableObject {
         pendingCodexComputerUseActivation != nil
     }
 
+    /// Exact controller instance that negotiated cooperative mid-turn steering (`msg_lifecycle_v1` + CLI >= 2.1.322).
+    var claudeCooperativeSteeringControllerID: ObjectIdentifier?
+
+    var supportsClaudeCooperativeSteeringForCurrentController: Bool {
+        guard let controller = claudeController else { return false }
+        return claudeCooperativeSteeringControllerID == ObjectIdentifier(controller as AnyObject)
+    }
+
     var claudeController: (any NativeAgentRuntimeControlling)? {
         didSet {
             if oldValue.map({ ObjectIdentifier($0 as AnyObject) }) != claudeController.map({ ObjectIdentifier($0 as AnyObject) }) {
+                claudeCooperativeSteeringControllerID = nil
                 invalidateClaudeWakeUsage(includingWindow: true)
             }
         }
@@ -2537,6 +2613,8 @@ final class AgentTabSession: ObservableObject {
         claudeProviderOutputBoundary = nil
         claudeLiveSuccessorTurnIDs.removeAll()
         claudeAcceptedHostTurnIDs.removeAll()
+        claudeLegacyHostTurnIDs.removeAll()
+        claudeCooperativeSettlementHolds = nil
         let baseline = currentQuietBaseline()
         // Host-specific responsibilities stay here: Codex routing resets and
         // exactly-once MCP prepared-epoch consumption. The neutral attempt
