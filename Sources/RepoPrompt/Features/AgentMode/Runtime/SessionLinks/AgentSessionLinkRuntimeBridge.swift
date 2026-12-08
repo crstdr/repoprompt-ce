@@ -48,7 +48,7 @@ extension AgentSessionLinkEndpointHost {
     func agentSessionLinkIsExcludedFromOverseerMessages(
         for _: DomainAgentSessionLinkEndpointIdentity
     ) -> Bool {
-        false
+        true
     }
 
     var preparedSessionRuntimes: (any PreparedAgentSessionRuntimeRegistry)? {
@@ -201,6 +201,13 @@ extension PreparedAgentSessionRuntimeRegistry {
 protocol AgentSessionLinkEndpointHost: AnyObject {
     /// Exact bounded retained-input lookup. Metadata-only lifecycle calls never copy text.
     func agentSessionLinkLocalInputSnapshot(for endpoint: DomainAgentSessionLinkEndpointIdentity, includeRecords: Bool) -> AgentSessionLinkRetainedLocalInputIndex.Snapshot?
+
+    /// Returns whether the observer endpoint is excluded from overseer message disclosure (e.g.
+    /// Computer Use armed or active). Fail-closed (`true`) by default when a host does not
+    /// explicitly establish eligibility.
+    func agentSessionLinkIsExcludedFromOverseerMessages(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity
+    ) -> Bool
 
     var preparedSessionRuntimes: (any PreparedAgentSessionRuntimeRegistry)? { get }
     /// All live compose-tab/session bindings across every non-closing window.

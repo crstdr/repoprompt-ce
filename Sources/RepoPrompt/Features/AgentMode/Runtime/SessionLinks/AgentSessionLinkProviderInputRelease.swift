@@ -103,7 +103,7 @@ enum AgentSessionLinkProviderInputRelease {
     static func prove(
         _ claim: AgentSessionLinkOutboundPromptClaim?,
         managedProof: (DomainAgentSessionLinkEndpointIdentity, [DomainAgentSessionManagedObservationRequirement]) async -> [DomainAgentSessionLinkCommitAuthorization]? = { _, _ in nil },
-        overseerMessageProof: (AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent) async -> Bool = { _ in true },
+        overseerMessageProof: (AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent) async -> Bool = { _ in false },
         readProof: (AgentSessionLinkLocalInputDecoration) async -> Bool
     ) async -> Proof {
         var managedAuthorizations: [DomainAgentSessionManagedObservationRequirement: DomainAgentSessionLinkCommitAuthorization]?
@@ -139,14 +139,16 @@ enum AgentSessionLinkProviderInputRelease {
     static func handoffAcceptedReplay(
         _ claim: AgentSessionLinkOutboundPromptClaim?, proof: Proof?, isCurrent: Bool,
         requiresLaneBatch: Bool,
-        allowsOverseerMessages: Bool = true,
-        isOverseerMessageStillAuthorized: (AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent) -> Bool = { _ in true }
+        allowsOverseerMessages: Bool = false,
+        isOverseerMessageStillAuthorized: (AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent) -> Bool = { _ in false },
+        wakeClaimSupportsAdmission: (AgentSessionLinkOutboundPromptClaim) -> Bool = { _ in false }
     ) -> ReleasedDispatchContext {
         guard let claim, isCurrent, claim.localInput == nil,
               claim.managedMetadataRequirements.isEmpty || proof?.permitsManagedMetadata(claim) == true
         else {
             return ReleasedDispatchContext(claim: nil, fragment: nil, mustAbortDispatch: requiresLaneBatch, disclosedLocalInputs: false)
         }
+        var releasedClaim: AgentSessionLinkOutboundPromptClaim? = claim
         if let message = claim.overseerMessage {
             let permitted = allowsOverseerMessages
                 && (proof?.permitsOverseerMessage(claim, allowsOverseerMessages: allowsOverseerMessages) ?? false)
@@ -155,16 +157,23 @@ enum AgentSessionLinkProviderInputRelease {
                 let stripped = claim.strippingOverseerMessage
                 if requiresLaneBatch {
                     guard let stripped, stripped.passive != nil,
-                          stripped.managedMetadataRequirements.isEmpty || proof?.permitsManagedMetadata(stripped) == true
+                          stripped.managedMetadataRequirements.isEmpty || proof?.permitsManagedMetadata(stripped) == true,
+                          wakeClaimSupportsAdmission(stripped)
                     else {
                         return ReleasedDispatchContext(claim: nil, fragment: nil, mustAbortDispatch: true, disclosedLocalInputs: false)
                     }
                     return ReleasedDispatchContext(claim: stripped, fragment: stripped.fragment, mustAbortDispatch: false, disclosedLocalInputs: false)
                 }
-                return ReleasedDispatchContext(claim: stripped, fragment: stripped?.fragment, mustAbortDispatch: false, disclosedLocalInputs: false)
+                releasedClaim = stripped
             }
         }
-        return ReleasedDispatchContext(claim: claim, fragment: claim.fragment, mustAbortDispatch: false, disclosedLocalInputs: false)
+        if requiresLaneBatch {
+            guard let finalClaim = releasedClaim, wakeClaimSupportsAdmission(finalClaim) else {
+                return ReleasedDispatchContext(claim: nil, fragment: nil, mustAbortDispatch: true, disclosedLocalInputs: false)
+            }
+            return ReleasedDispatchContext(claim: finalClaim, fragment: finalClaim.fragment, mustAbortDispatch: false, disclosedLocalInputs: false)
+        }
+        return ReleasedDispatchContext(claim: releasedClaim, fragment: releasedClaim?.fragment, mustAbortDispatch: false, disclosedLocalInputs: false)
     }
 
     /// All synchronous checks and consumption happen in this same MainActor turn. Failed optional
@@ -172,8 +181,9 @@ enum AgentSessionLinkProviderInputRelease {
     static func handoff(
         original: AgentSessionLinkOutboundPromptClaim?,
         proof: Proof,
-        allowsOverseerMessages: Bool = true,
-        isOverseerMessageStillAuthorized: (AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent) -> Bool = { _ in true },
+        allowsOverseerMessages: Bool = false,
+        isOverseerMessageStillAuthorized: (AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent) -> Bool = { _ in false },
+        wakeClaimSupportsAdmission: (AgentSessionLinkOutboundPromptClaim) -> Bool = { _ in false },
         current: () -> AgentSessionLinkPromptClaimOutcome,
         isPending: (AgentSessionLinkOutboundPromptClaim) -> Bool,
         consume: (AgentSessionLinkLocalInputDecoration) -> Bool
@@ -207,11 +217,21 @@ enum AgentSessionLinkProviderInputRelease {
                 && isOverseerMessageStillAuthorized(message)
             if !permitted {
                 let stripped = candidate.strippingOverseerMessage
-                if original.dispatchID.isAutoWakeFamily, stripped?.passive == nil {
-                    return ReleasedDispatchContext(claim: nil, fragment: nil, mustAbortDispatch: true, disclosedLocalInputs: false)
+                if original.dispatchID.isAutoWakeFamily {
+                    guard let stripped, stripped.passive != nil,
+                          wakeClaimSupportsAdmission(stripped)
+                    else {
+                        return ReleasedDispatchContext(claim: nil, fragment: nil, mustAbortDispatch: true, disclosedLocalInputs: false)
+                    }
                 }
                 chosen = stripped
             }
+        }
+        if original.dispatchID.isAutoWakeFamily, let candidate = chosen,
+           original.overseerMessage != nil || candidate.overseerMessage != nil,
+           !wakeClaimSupportsAdmission(candidate)
+        {
+            return ReleasedDispatchContext(claim: nil, fragment: nil, mustAbortDispatch: true, disclosedLocalInputs: false)
         }
         guard let decoration = original.localInput else {
             return ReleasedDispatchContext(claim: chosen, fragment: chosen?.fragment, mustAbortDispatch: false, disclosedLocalInputs: false, routineQuietMode: chosen?.routineQuietMode)

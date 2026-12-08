@@ -46,7 +46,12 @@ extension AgentSessionLinkExecutionRuntime {
         let computerUseArmed = session.isCodexComputerUseArmed
         let catalogWindow = providerSwitchCatalogWindow(agent: agent, model: model)
         let historyAllowed = providerSwitchHistoryToolAllowed(session)
-        let instructions = providerSwitchInstructionStrings(session, includeSupplement: !inputAlreadyIncludesSupplement)
+        let requiredMessageOccurrence = requiredOverseerMessageOccurrence(for: session, autoWakeID: autoWakeID)
+        let instructions = providerSwitchInstructionStrings(
+            session,
+            includeSupplement: !inputAlreadyIncludesSupplement,
+            requiredOverseerMessageOccurrence: requiredMessageOccurrence
+        )
         let composerAttemptID = session.activeComposerSubmitAttempt?.id
         let stopFence = AgentRunStartStopFence(session: session)
         var inputSources: [AgentSessionProviderInputRuntime.WorkspaceSource] = []
@@ -107,7 +112,10 @@ extension AgentSessionLinkExecutionRuntime {
         var budgetInstructions = instructions
         if let supplementalInput, let current = budgetInstructions.last,
            supplementalInput.utf8.count > current.utf8.count { budgetInstructions[budgetInstructions.count - 1] = supplementalInput }
-        let pendingMessageBytes = pendingOverseerMessageRenderedBytes(for: session)
+        let pendingMessageBytes = pendingOverseerMessageRenderedBytes(
+            for: session,
+            requiredOccurrence: requiredMessageOccurrence
+        )
         let budget = AgentProviderHandover.Budget(
             catalogWindow: catalogWindow,
             instructions: budgetInstructions, composedInput: "\n\n" + initial, isPreview: false,
@@ -132,7 +140,8 @@ extension AgentSessionLinkExecutionRuntime {
             inputAlreadyIncludesSupplement: inputAlreadyIncludesSupplement,
             historyToolAllowed: historyAllowed, computerUseArmed: computerUseArmed,
             catalogWindow: catalogWindow, composerAttemptID: composerAttemptID, autoWakeID: autoWakeID, stopFence: stopFence,
-            taggedFileFailures: taggedFileFailures, inputSources: inputSources
+            taggedFileFailures: taggedFileFailures, inputSources: inputSources,
+            pendingOverseerMessageBytes: pendingMessageBytes
         ))
     }
 
@@ -144,7 +153,13 @@ extension AgentSessionLinkExecutionRuntime {
         return AgentModel.resolvedModel(forRaw: model, agentKind: agent)?.contextWindowTokens
     }
 
-    func providerSwitchInstructionStrings(_ session: TabSession, includeSupplement: Bool = true, destination: AgentProviderKind? = nil, includeOwedContent: Bool = true) -> [String] {
+    func providerSwitchInstructionStrings(
+        _ session: TabSession,
+        includeSupplement: Bool = true,
+        destination: AgentProviderKind? = nil,
+        includeOwedContent: Bool = true,
+        requiredOverseerMessageOccurrence: AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity? = nil
+    ) -> [String] {
         let agent = destination ?? session.selectedAgent
         let prompt = SystemPromptService.agentModePrompt(
             agentKind: agent, taskLabelKind: session.mcpControlContext?.taskLabelKind,
@@ -156,10 +171,32 @@ extension AgentSessionLinkExecutionRuntime {
         if includeOwedContent, let note = session.selfCompactState.parkedNote { strings.append(note.frame) }
         var supplement = ""
         if includeSupplement, let context = agentSessionLinkPromptContext(for: session), context.epoch.allowsSupplement {
+            let offeredPassive: AgentSessionLinkPassiveStatusNotices.Snapshot? = if includeOwedContent, let passive = context.passiveNotices {
+                session.isExcludedFromOverseerMessages
+                    ? AgentSessionLinkPassiveStatusNotices.Snapshot(
+                        observerEndpoint: passive.observerEndpoint,
+                        queueEpoch: passive.queueEpoch,
+                        queueRevision: passive.queueRevision,
+                        linkSetRevision: passive.linkSetRevision,
+                        isEnabled: passive.isEnabled,
+                        isDeliverable: passive.isDeliverable,
+                        entries: passive.entries,
+                        attentionRequests: passive.attentionRequests,
+                        overseerMessages: [],
+                        unacknowledgedOverflowCount: passive.unacknowledgedOverflowCount,
+                        overflowProduced: passive.overflowProduced,
+                        autoWakeLanes: passive.autoWakeLanes
+                    )
+                    : passive
+            } else {
+                nil
+            }
             let baseline = AgentSessionLinkPrompts.rendered(.init(
                 membershipKind: context.inventory.isEmpty ? nil : .inventory,
-                inventory: context.inventory, passiveNotices: includeOwedContent ? context.passiveNotices : nil,
-                toolReference: context.epoch.toolReference
+                inventory: context.inventory,
+                passiveNotices: offeredPassive,
+                toolReference: context.epoch.toolReference,
+                requiredOverseerMessageOccurrence: requiredOverseerMessageOccurrence
             ))
             supplement = includeOwedContent ? (AgentSessionLinkRuntimeBridge.shared.localInputDecoration(
                 observer: context.epoch.endpoint, inventory: context.inventory, baseline: baseline
@@ -228,7 +265,15 @@ extension AgentSessionLinkExecutionRuntime {
               session.isCodexComputerUseArmed == preparation.computerUseArmed,
               providerSwitchCatalogWindow(agent: preparation.agent, model: preparation.model) == preparation.catalogWindow,
               providerSwitchHistoryToolAllowed(session) == preparation.historyToolAllowed,
-              providerSwitchInstructionStrings(session, includeSupplement: !preparation.inputAlreadyIncludesSupplement) == preparation.instructions
+              providerSwitchInstructionStrings(
+                  session,
+                  includeSupplement: !preparation.inputAlreadyIncludesSupplement,
+                  requiredOverseerMessageOccurrence: requiredOverseerMessageOccurrence(for: session, autoWakeID: preparation.autoWakeID)
+              ) == preparation.instructions,
+              pendingOverseerMessageRenderedBytes(
+                  for: session,
+                  requiredOccurrence: requiredOverseerMessageOccurrence(for: session, autoWakeID: preparation.autoWakeID)
+              ) == preparation.pendingOverseerMessageBytes
         else {
             // Only this runtime path proves the runner has not been invoked. An unacknowledged ready
             // re-save restores sending; controller-specific failures never enter this path.
@@ -250,7 +295,15 @@ extension AgentSessionLinkExecutionRuntime {
             && providerSwitchHistoryToolAllowed(session) == preparation.historyToolAllowed
             && session.isCodexComputerUseArmed == preparation.computerUseArmed
             && !Self.providerSwitchNeedsReview(session, excluding: preparation.acceptedInputID)
-            && providerSwitchInstructionStrings(session, includeSupplement: !preparation.inputAlreadyIncludesSupplement) == preparation.instructions
+            && providerSwitchInstructionStrings(
+                session,
+                includeSupplement: !preparation.inputAlreadyIncludesSupplement,
+                requiredOverseerMessageOccurrence: requiredOverseerMessageOccurrence(for: session, autoWakeID: preparation.autoWakeID)
+            ) == preparation.instructions
+            && pendingOverseerMessageRenderedBytes(
+                for: session,
+                requiredOccurrence: requiredOverseerMessageOccurrence(for: session, autoWakeID: preparation.autoWakeID)
+            ) == preparation.pendingOverseerMessageBytes
     }
 
     private func providerSwitchRestoreReadyBeforeDispatch(

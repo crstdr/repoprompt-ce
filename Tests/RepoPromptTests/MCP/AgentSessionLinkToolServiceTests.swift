@@ -2374,6 +2374,19 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
             "accepted": .bool(false)
         ])
 
+        // Computer Use wall on observer denies enqueue
+        fixture.host.excludedObserverEndpoints.insert(fixture.observer.domainEndpoint)
+        do {
+            _ = try await targetService.execute(args: [
+                "op": .string("message_overseer"),
+                "message": .string("Blocked while Computer Use armed")
+            ])
+            XCTFail("Expected Computer Use exclusion to deny message_overseer")
+        } catch let error as MCPError {
+            XCTAssertEqual(error, AgentSessionLinkMCPToolService.messageOverseerDeniedError)
+        }
+        fixture.host.excludedObserverEndpoints.remove(fixture.observer.domainEndpoint)
+
         // Unlinked caller receives uniform denial
         let stranger = makeCandidate(windowID: 99, displayName: "Stranger")
         fixture.host.candidates.append(stranger)
@@ -4174,7 +4187,15 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         }
 
         var candidates: [AgentSessionLinkEndpointCandidate] = []
+        var excludedObserverEndpoints: Set<DomainAgentSessionLinkEndpointIdentity> = []
         var activations: [DomainAgentSessionLinkEndpointIdentity: AgentSessionOverseerActivation] = [:]
+
+        func agentSessionLinkIsExcludedFromOverseerMessages(
+            for endpoint: DomainAgentSessionLinkEndpointIdentity
+        ) -> Bool {
+            excludedObserverEndpoints.contains(endpoint)
+        }
+
         var bootstrapProvider: AgentProviderKind = .claudeCode
         var duringAdvertisementInvalidation: (@MainActor (UUID) async -> Void)?
         var duringLaneCreation: (@MainActor (DomainAgentSessionLinkEndpointIdentity) async -> Void)?

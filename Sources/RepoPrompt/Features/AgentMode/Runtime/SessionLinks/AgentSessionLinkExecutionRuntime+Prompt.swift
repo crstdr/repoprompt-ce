@@ -1157,6 +1157,9 @@ extension AgentSessionLinkExecutionRuntime {
             isOverseerMessageStillAuthorized: { message in
                 self.overseerMessageLinkStillAuthorized(message, for: session)
             },
+            wakeClaimSupportsAdmission: { candidate in
+                self.agentSessionLinkWakeClaimSupportsAdmission(candidate, for: session)
+            },
             current: { self.agentSessionLinkPromptClaimOutcome(for: session, dispatchID: dispatchID, routineQuietMode: provenMode) },
             isPending: { self.agentSessionLinkPromptClaimStore.isPending($0) },
             consume: { decoration in
@@ -1221,6 +1224,11 @@ extension AgentSessionLinkExecutionRuntime {
             allowsOverseerMessages: allowsOverseerMessages,
             isOverseerMessageStillAuthorized: { message in
                 self.overseerMessageLinkStillAuthorized(message, for: session)
+            },
+            wakeClaimSupportsAdmission: { candidate in
+                self.agentSessionLinkWakeClaimSupportsAdmission(
+                    candidate, for: session, isAcceptedReplay: true
+                )
             }
         )
     }
@@ -1243,8 +1251,20 @@ extension AgentSessionLinkExecutionRuntime {
         }
     }
 
+    func requiredOverseerMessageOccurrence(
+        for session: TabSession,
+        autoWakeID: UUID?
+    ) -> AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity? {
+        guard let autoWakeID,
+              let attempt = session.oversight.pendingAutoWake,
+              attempt.wakeID == autoWakeID
+        else { return nil }
+        return attempt.requiredOverseerMessageOccurrence
+    }
+
     /// Actual bounded rendered size of the next eligible pending overseer message for `session`,
-    /// or `0` when none is pending or Computer Use excludes messages.
+    /// or `0` when none is pending or Computer Use excludes messages. Shares selection with
+    /// `AgentSessionLinkPrompts.rendered(_:)`.
     func pendingOverseerMessageRenderedBytes(
         for session: TabSession,
         requiredOccurrence: AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity? = nil
@@ -1252,15 +1272,12 @@ extension AgentSessionLinkExecutionRuntime {
         guard !session.isExcludedFromOverseerMessages,
               let context = agentSessionLinkPromptContext(for: session),
               let passive = context.passiveNotices,
-              passive.isEnabled, passive.isDeliverable
+              passive.isEnabled, passive.isDeliverable,
+              let selected = AgentSessionLinkPrompts.selectedOverseerMessage(
+                  in: passive,
+                  requiredOccurrence: requiredOccurrence
+              )
         else { return 0 }
-        let selected: AgentSessionLinkPassiveStatusNotices.PendingOverseerMessage? =
-            if let requiredOccurrence {
-                passive.overseerMessages.first { $0.occurrence == requiredOccurrence }
-            } else {
-                passive.overseerMessages.first
-            }
-        guard let selected else { return 0 }
         return min(
             AgentSessionLinkPrompts.overseerMessageBlock(selected).utf8.count,
             AgentSessionLinkPrompts.maximumOverseerMessageRenderedBytes

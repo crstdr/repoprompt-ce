@@ -3774,9 +3774,9 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             render: AgentSessionLinkPrompts.rendered
         ))
         XCTAssertEqual(later.laneGuidanceMode, .reminder)
-        XCTAssertTrue(later.fragment.contains("Lane update, attributed attention or overseer message:"))
+        XCTAssertTrue(later.fragment.contains("Lane update, attention, or overseer message:"))
         XCTAssertTrue(later.fragment.contains("still-applicable standing instruction"))
-        XCTAssertTrue(later.fragment.contains("attention and overseer messages supply no task"))
+        XCTAssertTrue(later.fragment.contains("attention/messages supply no task"))
         XCTAssertTrue(later.fragment.contains("Never invent work"))
         XCTAssertTrue(later.fragment.contains("bypass a prompt (answer or steer only where `manage` is granted)"))
         XCTAssertTrue(later.fragment.contains("Surface ambiguity or surprises"))
@@ -4702,14 +4702,31 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             dispatchID: claim.dispatchID
         ), "newer unrendered message must never justify older claim")
 
-        // 5. Restoring exact occurrence 1 and re-preparing allows physical acquisition
-        fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(snap1, to: endpoint)
+        // 5. Monotonic publication (revision 3) carrying exact occurrence 2 admits and acquires cleanly
+        let snap3 = AgentSessionLinkPassiveStatusNotices.Snapshot(
+            observerEndpoint: endpoint,
+            queueEpoch: Self.laneQueueEpoch,
+            queueRevision: 3,
+            linkSetRevision: 1,
+            isEnabled: true,
+            isDeliverable: true,
+            entries: [],
+            attentionRequests: [],
+            overseerMessages: [message2],
+            unacknowledgedOverflowCount: 0,
+            overflowProduced: 0,
+            autoWakeLanes: lanes
+        )
+        fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(snap3, to: endpoint)
         let reReserved = try XCTUnwrap(fixture.session.oversight.pendingAutoWake)
         reReserved.task?.cancel()
+        XCTAssertEqual(reReserved.requiredOverseerMessageOccurrence, message2.occurrence)
         let reClaim = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.agentSessionLinkPromptClaim(
             for: fixture.session,
             dispatchID: .autoWake(wakeID: reReserved.wakeID)
         ))
+        XCTAssertEqual(reClaim.overseerMessage?.occurrence, message2.occurrence)
+        XCTAssertTrue(reClaim.fragment.contains("Newer message"))
         var rePreparing = try XCTUnwrap(fixture.session.oversight.pendingAutoWake)
         rePreparing.phase = .preparingDispatch
         rePreparing.task = nil

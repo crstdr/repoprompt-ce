@@ -781,6 +781,57 @@ extension AgentSessionLinkExecutionRuntime {
         return true
     }
 
+    /// Validates a released wake claim against its exact admission basis at provider handoff
+    /// (including accepted replay). Fails closed if the attempt's required occurrence was stripped
+    /// or is no longer supported by an independently admissible rendered basis.
+    func agentSessionLinkWakeClaimSupportsAdmission(
+        _ claim: AgentSessionLinkOutboundPromptClaim,
+        for session: TabSession,
+        isAcceptedReplay: Bool = false
+    ) -> Bool {
+        guard let wakeID = claim.dispatchID.autoWakeID,
+              let attempt = session.oversight.pendingAutoWake,
+              attempt.wakeID == wakeID
+        else {
+            return false
+        }
+        if attempt.isPeriodic {
+            return true
+        }
+        if isAcceptedReplay {
+            guard let passive = claim.passive,
+                  passive.observerEndpoint == attempt.observerEndpoint,
+                  passive.receipt.queueEpoch == attempt.queueEpoch
+            else {
+                return false
+            }
+            if let requiredMessage = attempt.requiredOverseerMessageOccurrence {
+                if !session.isExcludedFromOverseerMessages,
+                   passive.receipt.deliveredOverseerMessageOccurrences.contains(requiredMessage)
+                {
+                    return true
+                }
+                // Required message was stripped or excluded: only another independently admissible
+                // rendered basis may justify this replay.
+                return agentSessionLinkAutoWakeClaimSupportsPhysicalAcquisition(
+                    claim, attempt: attempt, session: session
+                )
+            }
+            if let requiredAttention = attempt.requiredAttentionOccurrence {
+                if passive.receipt.deliveredAttentionOccurrences.contains(requiredAttention) {
+                    return true
+                }
+                return agentSessionLinkAutoWakeClaimSupportsPhysicalAcquisition(
+                    claim, attempt: attempt, session: session
+                )
+            }
+            return true
+        }
+        return agentSessionLinkAutoWakeClaimSupportsPhysicalAcquisition(
+            claim, attempt: attempt, session: session
+        )
+    }
+
     /// Revalidates the purposeful-attention exception against the immutable rendered claim and the
     /// exact current grant at the physical transport boundary.
     ///
