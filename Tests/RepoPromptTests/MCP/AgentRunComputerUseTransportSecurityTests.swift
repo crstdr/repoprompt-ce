@@ -146,7 +146,7 @@ import XCTest
                 restricted.insert(MCPWindowToolName.agentRun)
                 let setup = try await self.installSession(
                     fixture,
-                    allowsAgentExternalControlTools: false,
+                    allowsAgentExternalControlTools: true,
                     restrictedTools: restricted,
                     clientPid: nil
                 )
@@ -159,22 +159,94 @@ import XCTest
                 }
 
                 await manager.debugSetObservedPeerPIDForTesting(Int(getpid()), connectionID: transport.connectionID)
+
+                // On the direct-socket transport path, pre-admission policy rejects restricted
+                // agent_run before provider activation or the Computer Use helper path is reached.
+                let providerActivations = InvocationCounter()
+                await AppDomainRuntimeComposition.shared.runtime.domainHost.debugSetBeforeProviderActivationForTesting { _, tool, _ in
+                    if tool == MCPWindowToolName.agentRun {
+                        await providerActivations.increment()
+                    }
+                }
                 let args: [String: Any] = [
                     "op": "start",
                     "computer_use": true,
                     "message": "Read the window title.",
                     "_rawJSON": true
                 ]
-
                 let response = try await transport.callTool(name: MCPWindowToolName.agentRun, arguments: args)
                 XCTAssertTrue(
-                    response.rawJSON.contains("\"isError\":true") || response.rawJSON.contains("\"error\""),
-                    "Missing agent_run grant must refuse Computer Use start: \(response.rawJSON)"
+                    response.rawJSON.contains("Tool 'agent_run' is disabled for this connection."),
+                    "Direct-socket pre-admission must reject restricted agent_run: \(response.rawJSON)"
                 )
-                XCTAssertFalse(
-                    response.rawJSON.contains(ComputerUseHelperCoordinator.exactParentMessage),
-                    "Missing agent_run grant must fail before the Computer Use helper path: \(response.rawJSON)"
+                let transportActivations = await providerActivations.count
+                XCTAssertEqual(transportActivations, 0, "Pre-admission denial must not reach provider activation")
+
+                // Isolate the domain-level protected-mutation authorization gate using the real
+                // verified, authoritatively routed security context that has no agent_run grant.
+                await AppDomainRuntimeComposition.shared.runtime.domainHost.debugSetBeforeProviderActivationForTesting(nil)
+                let security = await manager.debugDomainInvocationSecurityContextForTesting(
+                    connectionID: transport.connectionID,
+                    toolName: MCPWindowToolName.agentRun
                 )
+                XCTAssertEqual(security.principal.assurance, .verifiedProcess)
+                XCTAssertEqual(security.principal.processID, Int32(getpid()))
+                XCTAssertNotNil(security.principal.verifiedIdentityFingerprint)
+                XCTAssertTrue(security.hasAuthoritativeRoutingContext)
+                XCTAssertTrue(security.ephemeralGrantedToolNames.isEmpty)
+
+                let runtime = AppDomainRuntimeComposition.shared.runtime
+                let computerUseArgs: [String: Value] = [
+                    "op": .string("start"),
+                    "computer_use": .bool(true),
+                    "message": .string("Read the window title.")
+                ]
+                let resolution = try await runtime.domainHost.resolve(
+                    toolName: MCPWindowToolName.agentRun,
+                    scope: .window(id: window.windowID)
+                )
+                do {
+                    _ = try await runtime.domainHost.invoke(
+                        MCPDomainHostInvocation(
+                            invocationID: security.invocationID,
+                            connectionID: transport.connectionID,
+                            resolution: resolution,
+                            arguments: computerUseArgs,
+                            securityContext: security
+                        )
+                    )
+                    XCTFail("Expected DomainMutationPolicyError.grantMissing from registered agent_run binding")
+                } catch let error as DomainMutationPolicyError {
+                    XCTAssertEqual(error, .grantMissing)
+                    XCTAssertEqual(error.localizedDescription, DomainMutationPolicyError.grantMissing.localizedDescription)
+                }
+
+                // Confirm MCPDomainLongRunningToolProvider refuses with grantMissing before
+                // invoking the underlying provider / Computer Use helper binding.
+                let helperCalls = InvocationCounter()
+                let provider = MCPDomainLongRunningToolProvider(
+                    identity: runtime.identity,
+                    policyStore: runtime.mutationPolicyStore,
+                    interactionBroker: runtime.interactionBroker,
+                    activityCenter: runtime.activityCenter
+                )
+                let wrapped = provider.wrapping(
+                    MCPDomainToolBinding(definition: resolution.definition) { _ in
+                        await helperCalls.increment()
+                        return .object([:])
+                    }
+                )
+                do {
+                    _ = try await MCPDomainInvocationSecurityContext.currentTaskLocal.withValue(security) {
+                        try await wrapped(computerUseArgs)
+                    }
+                    XCTFail("Expected DomainMutationPolicyError.grantMissing from long-running provider")
+                } catch let error as DomainMutationPolicyError {
+                    XCTAssertEqual(error, .grantMissing)
+                    XCTAssertEqual(error.localizedDescription, DomainMutationPolicyError.grantMissing.localizedDescription)
+                }
+                let executedHelperCalls = await helperCalls.count
+                XCTAssertEqual(executedHelperCalls, 0, "grantMissing must refuse before the Computer Use helper binding runs")
 
                 await manager.cleanupRunRoutingState(for: runID, windowID: window.windowID)
             }
@@ -332,6 +404,14 @@ import XCTest
 
         func reset() {
             context = nil
+        }
+    }
+
+    private actor InvocationCounter {
+        private(set) var count = 0
+
+        func increment() {
+            count += 1
         }
     }
 #endif
