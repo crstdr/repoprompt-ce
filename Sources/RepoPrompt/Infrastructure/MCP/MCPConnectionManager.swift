@@ -5446,6 +5446,13 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         )
     }
 
+    nonisolated static func usesReducedModelInvocationSecurityContext(
+        toolName: String,
+        arguments: [String: Value]
+    ) -> Bool {
+        isMemoryOnlyModelCall(toolName: toolName, arguments: arguments)
+    }
+
     nonisolated static let modelRouteUnavailableMessage =
         "set_model requires an already-installed current Agent Mode run route. No state was repaired or changed. Retry once; if unavailable, ask the user to restart this Agent Mode run."
 
@@ -15356,7 +15363,11 @@ actor ServerNetworkManager: MCPServerConnectionHost {
             } catch {
                 return Self.toolErrorResult(rawJSON: capturedRawJSON, message: error.localizedDescription)
             }
-            let isMemoryOnlyModelCall = isComputerUseStart || Self.isMemoryOnlyModelCall(toolName: toolName, arguments: cleanedArguments)
+            let usesReducedModelSecurityContext = Self.usesReducedModelInvocationSecurityContext(
+                toolName: toolName,
+                arguments: cleanedArguments
+            )
+            let isMemoryOnlyModelCall = isComputerUseStart || usesReducedModelSecurityContext
             let memoryRouteUnavailableMessage = if isComputerUseStart {
                 ComputerUseHelperCoordinator.exactParentMessage
             } else if toolName == MCPWindowToolName.becomeOverseer {
@@ -16566,7 +16577,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                                     endPermitPreDispatchEnvelopeIfNeeded()
 
                                     let invocationSecurityContext: DomainToolInvocationSecurityContext
-                                    if isMemoryOnlyModelCall {
+                                    if usesReducedModelSecurityContext {
                                         guard let context = try? await self.modelInvocationSecurityContext(
                                             connectionID: connectionID, invocationID: invocationID, expectedRoute: modelRouteToken
                                         ) else {
