@@ -316,16 +316,21 @@ struct ToolCardContainer<Content: View>: View {
 
 /// Container for tool cards that don't need expansion (e.g., tool calls in progress)
 struct StaticToolCardContainer<Content: View>: View {
+    enum HeaderInteraction {
+        case none
+        case tap(() -> Void)
+        case subtitleAccessory(AnyView)
+    }
+
     let iconName: String
     let iconColor: Color
     let title: String
     let subtitle: String?
-    let subtitleAccessory: AnyView?
     let status: ToolCardStatus
     let timestamp: Date?
     let showsTimestamp: Bool
     let headerTrailingView: AnyView?
-    let onTap: (() -> Void)?
+    private let headerInteraction: HeaderInteraction
     @ViewBuilder let content: () -> Content
 
     @Environment(\.colorScheme) private var colorScheme
@@ -335,36 +340,35 @@ struct StaticToolCardContainer<Content: View>: View {
         iconColor: Color = .orange,
         title: String,
         subtitle: String? = nil,
-        subtitleAccessory: AnyView? = nil,
         status: ToolCardStatus = .neutral,
         timestamp: Date? = nil,
         showsTimestamp: Bool = true,
         headerTrailingView: AnyView? = nil,
-        onTap: (() -> Void)? = nil,
+        headerInteraction: HeaderInteraction = .none,
         @ViewBuilder content: @escaping () -> Content
     ) {
         self.iconName = iconName
         self.iconColor = iconColor
         self.title = title
         self.subtitle = subtitle
-        self.subtitleAccessory = subtitleAccessory
         self.status = status
         self.timestamp = timestamp
         self.showsTimestamp = showsTimestamp
         self.headerTrailingView = headerTrailingView
-        self.onTap = onTap
+        self.headerInteraction = headerInteraction
         self.content = content
     }
 
     var body: some View {
-        if let onTap, headerTrailingView == nil, subtitleAccessory == nil {
+        switch headerInteraction {
+        case let .tap(onTap) where headerTrailingView == nil:
             Button(action: onTap) {
                 cardBody
             }
             .buttonStyle(.plain)
-        } else if let onTap {
+        case let .tap(onTap):
             cardBodyWithLeadingTap(onTap)
-        } else {
+        case .none, .subtitleAccessory:
             cardBody
         }
     }
@@ -407,33 +411,13 @@ struct StaticToolCardContainer<Content: View>: View {
     private func standardHeaderRow(tappableLeadingAction: (() -> Void)?) -> some View {
         HStack(spacing: 6) {
             if let tappableLeadingAction {
-                if let subtitleAccessory {
-                    HStack(spacing: 4) {
-                        Button(action: tappableLeadingAction) {
-                            headerLeadingContent
-                        }
-                        .buttonStyle(.plain)
-
-                        subtitleAccessory
-
-                        Button(action: tappableLeadingAction) {
-                            Color.clear
-                                .frame(maxWidth: .infinity)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityHidden(true)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                } else {
-                    HStack(spacing: 6) {
-                        headerLeadingContent
-                        Spacer()
-                    }
-                    .contentShape(Rectangle())
-                    .onTapGesture(perform: tappableLeadingAction)
+                HStack(spacing: 6) {
+                    headerLeadingContent
+                    Spacer()
                 }
-            } else if let subtitleAccessory {
+                .contentShape(Rectangle())
+                .onTapGesture(perform: tappableLeadingAction)
+            } else if case let .subtitleAccessory(subtitleAccessory) = headerInteraction {
                 HStack(spacing: 4) {
                     headerLeadingContent
                     subtitleAccessory

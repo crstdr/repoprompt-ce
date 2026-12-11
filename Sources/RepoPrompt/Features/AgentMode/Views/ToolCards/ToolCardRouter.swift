@@ -851,18 +851,24 @@ struct ToolCallCard: View {
         return AnyView(ToolCardCancelButton(action: cancelActiveToolsAction))
     }
 
+    private var headerInteraction: StaticToolCardContainer<EmptyView>.HeaderInteraction {
+        if let subtitleAccessory { return .subtitleAccessory(subtitleAccessory) }
+        let userInfo = oracleToolCallPopoverUserInfo(item: item, openContext: oracleOpenContext)
+        if let action = agentOraclePopoverAction(userInfo: userInfo) { return .tap(action) }
+        return .none
+    }
+
     var body: some View {
         StaticToolCardContainer(
             iconName: toolIcon(for: item.toolName),
             iconColor: ToolCardAccentResolver.color(for: item.toolName),
             title: title,
             subtitle: subtitle,
-            subtitleAccessory: subtitleAccessory,
             status: status,
             timestamp: item.timestamp,
             showsTimestamp: !showsCancelButton,
             headerTrailingView: headerTrailingView,
-            onTap: agentOraclePopoverAction(userInfo: oracleToolCallPopoverUserInfo(item: item, openContext: oracleOpenContext))
+            headerInteraction: headerInteraction
         ) {
             // Tool calls in progress don't show args by default
             EmptyView()

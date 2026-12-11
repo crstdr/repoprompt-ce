@@ -1,5 +1,7 @@
+import AppKit
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
+import SwiftUI
 import XCTest
 
 final class AgentControlToolCardPresentationTests: XCTestCase {
@@ -310,5 +312,77 @@ final class AgentSessionLinkToolCardPresentationTests: XCTestCase {
 
         XCTAssertEqual(segments.link?.label, label)
         XCTAssertEqual(presentation.subtitle(displayName: label), "send · \(label)")
+    }
+}
+
+@MainActor
+final class AgentSessionLinkToolCardActivationTests: XCTestCase {
+    private final class ActivationRecorder {
+        var press: (() -> Void)?
+        var navigatedIDs: [UUID] = []
+    }
+
+    private struct ActivationStyle: PrimitiveButtonStyle {
+        let recorder: ActivationRecorder
+        let mounted: XCTestExpectation
+
+        func makeBody(configuration: Configuration) -> some View {
+            PlainButtonStyle().makeBody(configuration: configuration)
+                .onAppear {
+                    recorder.press = { configuration.trigger() }
+                    mounted.fulfill()
+                }
+        }
+    }
+
+    func testPendingCardNameActivationNavigatesToExplicitTargetOnce() async throws {
+        let target = UUID()
+        let item = AgentChatItem.toolCall(name: "agent_session_link", argsJSON: #"{"op":"send","session_id":"\#(target)"}"#)
+        try await assertNameActivation(item, target: target)
+    }
+
+    func testCompletedCardNameActivationNavigatesWithoutTogglingDisclosure() async throws {
+        let target = UUID()
+        let item = AgentChatItem.toolResult(
+            name: "agent_session_link",
+            argsJSON: #"{"op":"send","session_id":"\#(target)"}"#,
+            resultJSON: #"{"session_id":"\#(UUID())"}"#,
+            isError: false
+        )
+        try await assertNameActivation(item, target: target)
+    }
+
+    private func assertNameActivation(_ item: AgentChatItem, target: UUID) async throws {
+        let recorder = ActivationRecorder()
+        let mounted = expectation(description: "Session name Button mounted in the routed card")
+        let navigated = expectation(description: "Session name Button requested navigation")
+        let scope = AgentTranscriptDisclosureScope(store: AgentTranscriptUIStore(), workspaceID: nil, tabID: UUID(), itemID: item.id)
+        let card = item.kind == .toolCall ? ToolCardRouter.callView(for: item) : ToolCardRouter.resultView(for: item)
+        let host = NSHostingView(
+            rootView: card
+                .environment(\.agentSessionLinkButtonStyle, ActivationStyle(recorder: recorder, mounted: mounted))
+                .environment(\.navigateToLoadedAgentSession) { id in
+                    recorder.navigatedIDs.append(id)
+                    navigated.fulfill()
+                }
+                .environment(\.agentTranscriptDisclosureScope, scope)
+                .frame(width: 640, alignment: .leading)
+        )
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 640, height: 200), styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer {
+            recorder.press = nil
+            window.contentView = nil
+            window.close()
+        }
+        host.layoutSubtreeIfNeeded()
+        await fulfillment(of: [mounted], timeout: 3)
+        let press = try XCTUnwrap(recorder.press)
+        XCTAssertFalse(scope.hasChoice(for: "UnknownToolResultCard"))
+        press()
+        await fulfillment(of: [navigated], timeout: 3)
+        XCTAssertEqual(recorder.navigatedIDs, [target])
+        XCTAssertFalse(scope.hasChoice(for: "UnknownToolResultCard"), "Name activation must not toggle disclosure")
     }
 }

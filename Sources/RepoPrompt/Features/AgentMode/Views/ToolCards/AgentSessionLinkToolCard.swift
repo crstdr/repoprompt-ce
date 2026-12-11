@@ -178,6 +178,8 @@ struct AgentSessionLinkCardPresentation: Equatable {
 
 extension EnvironmentValues {
     @Entry var agentSessionLinkPresentationVM: AgentModeViewModel? = nil
+    /// Allows hosted clients to activate the real Button without a window-server click.
+    @Entry var agentSessionLinkButtonStyle: (any PrimitiveButtonStyle)? = nil
 }
 
 struct AgentSessionLinkToolCard: View {
@@ -261,11 +263,12 @@ struct AgentSessionLinkToolCard: View {
 struct AgentSessionLinkJumpButton: View {
     let link: AgentSessionLinkCardPresentation.SubtitleSegments.Link
     @Environment(\.navigateToLoadedAgentSession) private var navigateToLoadedAgentSession
+    @Environment(\.agentSessionLinkButtonStyle) private var buttonStyle
     @State private var isOpening = false
     @State private var isHovering = false
 
     var body: some View {
-        Button {
+        let button = Button {
             guard !isOpening else { return }
             isOpening = true
             Task {
@@ -281,7 +284,13 @@ struct AgentSessionLinkJumpButton: View {
                 .truncationMode(.middle)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        Group {
+            if let buttonStyle {
+                styled(button, with: buttonStyle)
+            } else {
+                button.buttonStyle(.plain)
+            }
+        }
         .onHover { hovering in
             isHovering = hovering
             (hovering ? NSCursor.pointingHand : NSCursor.arrow).set()
@@ -295,5 +304,9 @@ struct AgentSessionLinkJumpButton: View {
         .accessibilityLabel(Text(verbatim: link.accessibilityLabel))
         .accessibilityValue(Text(verbatim: link.accessibilityValue))
         .disabled(isOpening)
+    }
+
+    private func styled(_ button: some View, with style: some PrimitiveButtonStyle) -> AnyView {
+        AnyView(button.buttonStyle(style))
     }
 }
