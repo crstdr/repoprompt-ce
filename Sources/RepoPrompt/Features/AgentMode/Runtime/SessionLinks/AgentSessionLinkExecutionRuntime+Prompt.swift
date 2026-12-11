@@ -310,6 +310,7 @@ extension AgentSessionLinkExecutionRuntime {
            passive.observerEndpoint != endpoint
         {
             agentSessionLinkPassiveNoticesBySessionID.removeValue(forKey: endpoint.sessionID)
+            sessions[endpoint.tabID]?.oversight.reconcileOverseerMessageSuppression(pending: [])
         }
     }
 
@@ -479,6 +480,7 @@ extension AgentSessionLinkExecutionRuntime {
             return
         }
         agentSessionLinkPassiveNoticesBySessionID[endpoint.sessionID] = snapshot
+        sessions[endpoint.tabID]?.oversight.reconcileOverseerMessageSuppression(pending: snapshot.overseerMessages.map(\.occurrence))
         // This is also the auto-wake scheduling hint. Deliberately the same endpoint-addressed hook
         // rather than a second channel: whatever publishes deliverable content is exactly what a wake
         // would be scheduled against, and whatever clears it is exactly what cancels one.
@@ -631,6 +633,10 @@ extension AgentSessionLinkExecutionRuntime {
             where agentSessionLinkObserverEndpoint(tabID: passive.observerEndpoint.tabID) != passive.observerEndpoint
         {
             agentSessionLinkPassiveNoticesBySessionID.removeValue(forKey: sessionID)
+            let tabID = passive.observerEndpoint.tabID
+            if agentSessionLinkObserverEndpoint(tabID: tabID).flatMap(agentSessionLinkCurrentPassiveSnapshot(for:)) == nil {
+                sessions[tabID]?.oversight.reconcileOverseerMessageSuppression(pending: [])
+            }
         }
         // An endpoint that disappeared or rebound must not keep a reservation: the replacement
         // incarnation starts fresh, and a task still waiting on the dead one would otherwise hold

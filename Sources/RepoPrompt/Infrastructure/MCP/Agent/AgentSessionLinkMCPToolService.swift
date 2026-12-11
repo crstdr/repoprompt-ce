@@ -393,14 +393,11 @@ struct AgentSessionLinkMCPToolService {
     }
 
     static func parseOverseerMessage(_ value: Value?) throws -> String {
-        guard case let .string(raw)? = value else {
-            throw MCPError.invalidParams("agent_session_link message_overseer requires a non-empty message.")
-        }
         let normalized = AgentSessionLinkMessageEnvelope
-            .sanitizedBody(raw)
+            .sanitizedBody(value?.stringValue ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalized.isEmpty else {
-            throw MCPError.invalidParams("agent_session_link message_overseer message must not be empty.")
+            throw MCPError.invalidParams("agent_session_link message_overseer requires a non-empty message.")
         }
         guard normalized.utf8.count <= DomainAgentSessionLinkTextBudget.messageMaxBytes else {
             throw MCPError.invalidParams(

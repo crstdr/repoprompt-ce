@@ -278,7 +278,7 @@ extension AgentSessionLinkExecutionRuntime {
               attempt.observerEndpoint == endpoint
         else { return }
         if let fingerprint = attempt.wakeFingerprint {
-            session.oversight.suppressWake(fingerprint, producerWakeID: attempt.wakeID)
+            agentSessionLinkSuppressWake(fingerprint, attempt: attempt, session: session)
         }
         cancelAgentSessionLinkAutoWake(for: endpoint, reason: .userStop)
     }
@@ -983,11 +983,7 @@ extension AgentSessionLinkExecutionRuntime {
         // is not armed and it was not already parked in failure suppression. A newer unrendered
         // message is absent from the receipt and therefore cannot justify an older dispatch.
         if !session.isExcludedFromOverseerMessages {
-            let unsuppressedMessageOccurrences = Set(
-                currentAdmission.unsuppressedAdmittingOverseerMessageOccurrences(
-                    suppressed: session.oversight.suppressedWakeFingerprint
-                )
-            )
+            let unsuppressedMessageOccurrences = Set(currentAdmission.admittingOverseerMessageOccurrences)
             if passive.receipt.deliveredOverseerMessageOccurrences.contains(where: { occurrence in
                 unsuppressedMessageOccurrences.contains(occurrence)
                     && agentSessionLinkOverseerMessageOccurrenceIsLive(
@@ -1287,6 +1283,20 @@ extension AgentSessionLinkExecutionRuntime {
         }
     }
 
+    private func agentSessionLinkSuppressWake(
+        _ fingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint?,
+        attempt: AgentSessionLinkAutoWakeAttempt,
+        session: TabSession
+    ) {
+        guard let fingerprint else { return }
+        session.oversight.suppressWake(fingerprint, producerWakeID: attempt.wakeID)
+        guard !fingerprint.overseerMessageOccurrences.isEmpty else { return }
+        let pending = agentSessionLinkCurrentPassiveSnapshot(for: attempt.observerEndpoint)?.overseerMessages ?? []
+        session.oversight.reconcileOverseerMessageSuppression(
+            pending: pending.map(\.occurrence), suppressing: fingerprint.overseerMessageOccurrences
+        )
+    }
+
     private func agentSessionLinkSettleAmbiguousAutoWake(
         _ attempt: AgentSessionLinkAutoWakeAttempt,
         session: TabSession
@@ -1298,7 +1308,7 @@ extension AgentSessionLinkExecutionRuntime {
         // owed, and there is no session state an ambiguous outcome could truthfully write.
         // A manual retry bypasses automatic suppression without replacing that policy state.
         if !attempt.isPeriodic, !attempt.isManual {
-            session.oversight.suppressWake(attempt.attemptedFingerprint, producerWakeID: attempt.wakeID)
+            agentSessionLinkSuppressWake(attempt.attemptedFingerprint, attempt: attempt, session: session)
         }
         session.noteMonitorObservationInputsChanged()
         requestUIRefresh(tabID: session.tabID)

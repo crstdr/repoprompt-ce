@@ -817,7 +817,7 @@ extension AgentSessionLinkExecutionRuntime {
         ) -> Bool {
             addsRoutineContent(fingerprint, after: suppressed)
                 || !unsuppressedAdmittingAttentionOccurrences(suppressed: suppressed).isEmpty
-                || !unsuppressedAdmittingOverseerMessageOccurrences(suppressed: suppressed).isEmpty
+                || !admittingOverseerMessageOccurrences.isEmpty
         }
 
         func unsuppressedAdmittingAttentionOccurrences(
@@ -826,16 +826,6 @@ extension AgentSessionLinkExecutionRuntime {
             guard !isManual, let suppressed else { return admittingAttentionOccurrences }
             let suppressedOccurrences = Set(suppressed.attentionOccurrences)
             return admittingAttentionOccurrences.filter {
-                !suppressedOccurrences.contains($0)
-            }
-        }
-
-        func unsuppressedAdmittingOverseerMessageOccurrences(
-            suppressed: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint?
-        ) -> [AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity] {
-            guard !isManual, let suppressed else { return admittingOverseerMessageOccurrences }
-            let suppressedOccurrences = Set(suppressed.overseerMessageOccurrences)
-            return admittingOverseerMessageOccurrences.filter {
                 !suppressedOccurrences.contains($0)
             }
         }
@@ -871,25 +861,11 @@ extension AgentSessionLinkExecutionRuntime {
             fingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint,
             suppressed: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint?
         ) -> AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity? {
-            guard let first = admittingOverseerMessageOccurrences.first else { return nil }
-            let newlyAdmitting = unsuppressedAdmittingOverseerMessageOccurrences(
-                suppressed: suppressed
-            )
-            if !hasOrdinaryAdmissionBasis {
-                if let newlyAdmitting = newlyAdmitting.first {
-                    return newlyAdmitting
-                }
-                guard let suppressed else { return first }
-                guard addsRoutineContent(fingerprint, after: suppressed)
-                    || !unsuppressedAdmittingAttentionOccurrences(suppressed: suppressed).isEmpty
-                else { return nil }
-                return first
-            }
-            guard ordinaryAdmissionBasisIsSuppressed(
+            guard !hasOrdinaryAdmissionBasis || ordinaryAdmissionBasisIsSuppressed(
                 fingerprint: fingerprint,
                 suppressed: suppressed
             ) else { return nil }
-            return newlyAdmitting.first
+            return admittingOverseerMessageOccurrences.first
         }
 
         /// Attention is required when no ordinary basis admits, or when attention is the only thing
@@ -949,11 +925,13 @@ extension AgentSessionLinkExecutionRuntime {
             session.isExcludedFromOverseerMessages
                 ? []
                 : snapshot.overseerMessages.compactMap { message in
-                    guard agentSessionLinkOverseerMessageMatchesExactCurrentLane(
-                        message,
-                        snapshot: snapshot,
-                        lanesByReference: lanesByReference
-                    ) else {
+                    guard isManual || !session.oversight.suppressedOverseerMessageOccurrences.contains(message.occurrence),
+                          agentSessionLinkOverseerMessageMatchesExactCurrentLane(
+                              message,
+                              snapshot: snapshot,
+                              lanesByReference: lanesByReference
+                          )
+                    else {
                         return nil
                     }
                     return message.occurrence
