@@ -4809,11 +4809,19 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         runtime.cancelAgentSessionLinkAutoWake(for: endpoint, reason: .eligibilityLost)
         fixture.session.runState = .idle
         XCTAssertEqual(runtime.agentSessionLinkRequestManualWakeNow(for: endpoint), .scheduled)
-        XCTAssertTrue(try XCTUnwrap(fixture.session.oversight.pendingAutoWake).isManual)
-        runtime.cancelAgentSessionLinkAutoWake(for: endpoint, reason: .eligibilityLost)
-
+        let manual = try XCTUnwrap(fixture.session.oversight.pendingAutoWake)
+        XCTAssertTrue(manual.isManual)
+        XCTAssertTrue(try driveToPhysicalDispatch(fixture, wakeID: manual.wakeID))
+        runtime.agentSessionLinkRecordPhysicalDispatchFailure(for: fixture.session, dispatchID: .autoWake(wakeID: manual.wakeID))
+        XCTAssertNil(fixture.session.oversight.pendingAutoWake)
         XCTAssertEqual(fixture.session.oversight.suppressedOverseerMessageOccurrences, Set(messages.map(\.occurrence)))
-        publish(4, pending: [messages[1]])
+
+        // Cycling routine Auto-wake clears the structural failure, not exact pending messages.
+        XCTAssertTrue(fixture.viewModel.agentSessionLinkSetAutoWakeOnUpdatesEnabled(true, for: endpoint))
+        XCTAssertNil(fixture.session.oversight.suppressedWakeFingerprint)
+        publish(4, pending: messages)
+        XCTAssertNil(fixture.session.oversight.pendingAutoWake)
+        publish(5, pending: [messages[1]])
         XCTAssertEqual(fixture.session.oversight.suppressedOverseerMessageOccurrences, [messages[1].occurrence])
         XCTAssertNil(fixture.session.oversight.pendingAutoWake)
     }
