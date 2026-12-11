@@ -2707,7 +2707,9 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
 
     private func makeFixture(
         root suppliedRoot: URL? = nil, workspace suppliedWorkspace: WorkspaceModel? = nil,
-        computerUsePreflight: (() async -> String?)? = nil, withOracle: Bool = false, windowID: Int = 1
+        computerUsePreflight: (() async -> String?)? = nil,
+        computerUseHelperPreflight: (() async -> String?)? = { nil },
+        withOracle: Bool = false, windowID: Int = 1
     ) async throws -> Fixture {
         let root = try suppliedRoot ?? makeRoot()
         let workspace = suppliedWorkspace ?? makeWorkspace(root: root)
@@ -2745,6 +2747,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
             },
             connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
             mcpServerEnabler: { false }, testOracleViewModel: oracle, testCodexComputerUseRuntimePreflight: computerUsePreflight,
+            testCodexComputerUseHelperRuntimePreflight: computerUseHelperPreflight,
             testCodexComputerUseCompanionReady: { computerUsePreflight != nil }, testCodexComputerUseReservedEntryExists: { false }
         )
         vm.workspaceManager = manager

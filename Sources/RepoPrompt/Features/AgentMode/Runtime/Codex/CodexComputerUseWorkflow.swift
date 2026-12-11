@@ -145,17 +145,39 @@ enum CodexComputerUseWorkflow {
     static let ineligibleMessage = "Computer Use requires a top-level native Codex session with its own tab, the feature enabled, and an available companion. Enable it locally in that tab."
 
     static let runtimeRequirementMessage = "Computer Use requires an OpenAI-signed Codex runtime in RepoPrompt. The selected executable could not be verified as OpenAI-signed. Companion authentication failures have been reported with re-signed runtimes. Select an OpenAI-signed local Codex executable in Settings → Codex CLI → Advanced, restart RepoPrompt CE, then arm /computer-use again."
+    static let helperRuntimeRequirementMessage = "Computer Use helper cannot start because this build's bundled Codex runtime is not the verified OpenAI-signed runtime."
+    static let helperRuntimeLaunchSnapshot = CodexRuntimeAuthority.LaunchSnapshot(selection: .bundled)
 
     /// Issue #1423 correlates companion authentication failures with re-signing, but
     /// the runtime versions also differed. Conservatively require the upstream signer;
     /// this does not establish the companion's private authentication policy.
     static let openAISigningRequirement = "anchor apple generic and certificate leaf[subject.OU] = \"2DC432GLL2\""
 
+    static func isVerifiedHelperRuntime(_ runtime: CodexRuntimeAuthority.Runtime) -> Bool {
+        if case .bundled = runtime.source {
+            runtime.version == .init(major: 0, minor: 170, patch: 0)
+        } else {
+            false
+        }
+    }
+
     static func runtimeUnavailableMessage(
+        executableURL: URL,
+        failureMessage: String = runtimeRequirementMessage,
+        signatureValidator: (URL, String) -> Bool = { RuntimeCodeSigningDetector.validatesStaticCode(at: $0, requirementSource: $1) }
+    ) -> String? {
+        signatureValidator(executableURL, openAISigningRequirement) ? nil : failureMessage
+    }
+
+    static func helperRuntimeUnavailableMessage(
         executableURL: URL,
         signatureValidator: (URL, String) -> Bool = { RuntimeCodeSigningDetector.validatesStaticCode(at: $0, requirementSource: $1) }
     ) -> String? {
-        signatureValidator(executableURL, openAISigningRequirement) ? nil : runtimeRequirementMessage
+        runtimeUnavailableMessage(
+            executableURL: executableURL,
+            failureMessage: helperRuntimeRequirementMessage,
+            signatureValidator: signatureValidator
+        )
     }
 
     static let checkingRuntimeMessage = "Checking the Codex runtime for Computer Use. Wait for the check to finish, then retry."
@@ -172,7 +194,17 @@ enum CodexComputerUseWorkflow {
     }
 
     @MainActor
+    static func checkHelperRuntimeRequirement() async -> String? {
+        await helperAdmissionPreflight.check()
+    }
+
+    @MainActor
     private static let admissionPreflight = RuntimeAdmissionPreflight()
+
+    @MainActor
+    private static let helperAdmissionPreflight = RuntimeAdmissionPreflight(load: {
+        await CodexComputerUseWorkflow.preflightHelperRuntimeRequirement()
+    })
 
     /// Match the app-server's captured launch environment, not the GUI process PATH.
     /// Both the bounded version probe and full static-code verification run off-main.
@@ -191,6 +223,34 @@ enum CodexComputerUseWorkflow {
         return await Task.detached(priority: .utility) {
             signatureProbe(runtime.executableURL.resolvingSymlinksInPath())
         }.value
+    }
+
+    static func helperRuntimeAdmissionMessage(
+        for runtime: CodexRuntimeAuthority.Runtime,
+        signatureProbe: @escaping @Sendable (URL) -> String? = {
+            CodexComputerUseWorkflow.helperRuntimeUnavailableMessage(executableURL: $0)
+        }
+    ) async -> String? {
+        guard isVerifiedHelperRuntime(runtime) else { return helperRuntimeRequirementMessage }
+        return await Task.detached(priority: .utility) {
+            signatureProbe(runtime.executableURL.resolvingSymlinksInPath())
+        }.value
+    }
+
+    static func preflightHelperRuntimeRequirement(
+        inheritedEnvironment: [String: String] = ProcessInfo.processInfo.environment,
+        shellEnvironmentProvider: ProcessEnvironmentBuilder.ShellEnvironmentProvider? = nil,
+        signatureProbe: @escaping @Sendable (URL) -> String? = {
+            CodexComputerUseWorkflow.helperRuntimeUnavailableMessage(executableURL: $0)
+        }
+    ) async -> String? {
+        let resolution = await CodexProviderHelpers.preflightCodexExecutable(
+            inheritedEnvironment: inheritedEnvironment,
+            shellEnvironmentProvider: shellEnvironmentProvider,
+            launchSnapshot: helperRuntimeLaunchSnapshot
+        )
+        guard let runtime = resolution.runtime else { return resolution.userMessage }
+        return await helperRuntimeAdmissionMessage(for: runtime, signatureProbe: signatureProbe)
     }
 
     /// Cache successful admission for the immutable launch selection. Failed checks

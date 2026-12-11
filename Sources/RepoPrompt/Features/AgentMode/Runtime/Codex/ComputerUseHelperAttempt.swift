@@ -111,15 +111,40 @@ final class ComputerUseHelperAttempt: Equatable {
         }
     }
 
+    typealias HelperRuntimeUnavailableProbe = @Sendable (URL) -> String?
+
+    struct AppServerClientConfiguration {
+        let launchSnapshot: CodexRuntimeAuthority.LaunchSnapshot
+        let unavailableMessage: HelperRuntimeUnavailableProbe
+    }
+
+    nonisolated static func makeAppServerClientConfiguration() -> AppServerClientConfiguration {
+        .init(
+            launchSnapshot: CodexComputerUseWorkflow.helperRuntimeLaunchSnapshot,
+            unavailableMessage: { CodexComputerUseWorkflow.helperRuntimeUnavailableMessage(executableURL: $0) }
+        )
+    }
+
+    nonisolated static func makeAppServerClient(
+        factory: (AppServerClientConfiguration) -> CodexAppServerClient = { configuration in
+            CodexAppServerClient(
+                computerUseRuntimeUnavailableMessage: configuration.unavailableMessage,
+                launchSnapshot: configuration.launchSnapshot,
+                provisionsRepoPromptMCPOnStart: false,
+                singleProcessGeneration: true,
+                expectedAgentPIDRegistrar: .init(register: { _, _, _ in }, clear: { _, _, _ in })
+            )
+        }
+    ) -> CodexAppServerClient {
+        factory(makeAppServerClientConfiguration())
+    }
+
     func makeNativeController(
         session: AgentTabSession, runID: UUID, windowID: Int,
         workspacePaths: CodexRuntimeWorkspacePaths
     ) -> CodexNativeSessionController? {
         guard permitsExecution(on: session), client == nil else { return nil }
-        let client = CodexAppServerClient(
-            provisionsRepoPromptMCPOnStart: false, singleProcessGeneration: true,
-            expectedAgentPIDRegistrar: .init(register: { _, _, _ in }, clear: { _, _, _ in })
-        )
+        let client = Self.makeAppServerClient()
         self.client = client
         var options = CodexNativeSessionController.Options.agentModeDefault(
             approvalPolicyProvider: { .onRequest }, sandboxModeProvider: { .readOnly }, approvalReviewerProvider: { .user },

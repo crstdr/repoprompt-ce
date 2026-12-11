@@ -166,7 +166,12 @@ enum AgentSessionHydrationRuntime {
             guard settings.computerUseHelperPolicy.enabled, let consent = persisted.computerUseHelperConsentID,
                   consent == settings.computerUseHelperConsentID else { return nil }
         }
-        var passed = await codex.computerUseRuntimeRequirementMessage() == nil
+        var passed: Bool = switch intent {
+        case .codexPromptingOnly:
+            await codex.computerUseRuntimeRequirementMessage() == nil
+        case .helperPromptingOnly:
+            await codex.computerUseHelperRuntimeRequirementMessage() == nil
+        }
         if passed, intent == .helperPromptingOnly, !Task.isCancelled {
             passed = await AgentSessionDataService.shared.prepareRestrictedChildLookup(for: workspace)
         }

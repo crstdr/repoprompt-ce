@@ -944,6 +944,190 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
         XCTAssertFalse(ordinary.keys.contains { $0.contains("computer-use") })
     }
 
+    func testHelperRuntimeSealRequiresBundledProvenanceAndExactPinnedVersion() {
+        let executable = URL(fileURLWithPath: "/tmp/helper-seal-codex")
+        let statePaths = CodexRuntimeAuthority.StatePaths(codexHome: executable, sqliteHome: executable)
+        func runtime(_ source: CodexRuntimeAuthority.Source, _ version: CodexProviderRuntime.Version) -> CodexRuntimeAuthority.Runtime {
+            .init(executableURL: executable, version: version, source: source, statePaths: statePaths)
+        }
+
+        XCTAssertTrue(CodexComputerUseWorkflow.isVerifiedHelperRuntime(
+            runtime(.bundled(target: "aarch64-apple-darwin"), .init(major: 0, minor: 170, patch: 0))
+        ))
+        XCTAssertFalse(CodexComputerUseWorkflow.isVerifiedHelperRuntime(
+            runtime(.externalOverride, .init(major: 0, minor: 170, patch: 0))
+        ))
+        XCTAssertFalse(CodexComputerUseWorkflow.isVerifiedHelperRuntime(
+            runtime(.bundled(target: "aarch64-apple-darwin"), .init(major: 0, minor: 171, patch: 0))
+        ))
+    }
+
+    func testHelperRuntimeAdmissionChecksExactSealBeforeSignatureProbe() async {
+        let executable = URL(fileURLWithPath: "/tmp/helper-external-codex")
+        let runtime = CodexRuntimeAuthority.Runtime(
+            executableURL: executable,
+            version: .init(major: 0, minor: 170, patch: 0),
+            source: .externalOverride,
+            statePaths: .init(codexHome: executable, sqliteHome: executable)
+        )
+        var signatureProbeCalls = 0
+        let message = await CodexComputerUseWorkflow.helperRuntimeAdmissionMessage(for: runtime) { _ in
+            signatureProbeCalls += 1
+            return nil
+        }
+
+        XCTAssertEqual(message, CodexComputerUseWorkflow.helperRuntimeRequirementMessage)
+        XCTAssertEqual(signatureProbeCalls, 0, "External provenance must fail the exact helper seal before any signature probe")
+    }
+
+    func testHelperRuntimeAdmissionUsesHelperRefusalForSignatureFailure() async {
+        let executable = URL(fileURLWithPath: "/tmp/helper-bundled-codex")
+        let runtime = CodexRuntimeAuthority.Runtime(
+            executableURL: executable,
+            version: .init(major: 0, minor: 170, patch: 0),
+            source: .bundled(target: "aarch64-apple-darwin"),
+            statePaths: .init(codexHome: executable, sqliteHome: executable)
+        )
+
+        let message = await CodexComputerUseWorkflow.helperRuntimeAdmissionMessage(for: runtime) { _ in
+            CodexComputerUseWorkflow.helperRuntimeRequirementMessage
+        }
+
+        XCTAssertEqual(message, CodexComputerUseWorkflow.helperRuntimeRequirementMessage)
+        XCTAssertNotEqual(message, CodexComputerUseWorkflow.runtimeRequirementMessage)
+        XCTAssertEqual(
+            CodexComputerUseWorkflow.helperRuntimeRequirementMessage,
+            "Computer Use helper cannot start because this build's bundled Codex runtime is not the verified OpenAI-signed runtime."
+        )
+    }
+
+    func testHelperRuntimePreflightFailsClosedWithoutPATHFallbackWhenBundledPackageIsMissing() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let bin = root.appendingPathComponent("bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pathExecutable = bin.appendingPathComponent("codex")
+        try "#!/bin/sh\necho 'codex 0.170.0'\n".write(to: pathExecutable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: pathExecutable.path)
+        var environment = ["HOME": root.path, "PATH": bin.path]
+        environment[CodexRuntimeAuthority.externalExecutableOverrideEnvironmentKey] = pathExecutable.path
+        var signatureProbeCalls = 0
+
+        let message = await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
+            await CodexComputerUseWorkflow.preflightHelperRuntimeRequirement(
+                inheritedEnvironment: environment,
+                shellEnvironmentProvider: { _, _ in
+                    CLIEnvironmentSnapshot(environment: environment, source: .capturedLoginShell)
+                },
+                signatureProbe: { _ in
+                    signatureProbeCalls += 1
+                    return nil
+                }
+            )
+        }
+
+        let target = try XCTUnwrap(CodexRuntimeAuthority.currentArchitectureTarget)
+        XCTAssertEqual(
+            message,
+            CodexRuntimeAuthority.Failure.bundledPackageMissing(target: target).localizedDescription
+        )
+        XCTAssertEqual(signatureProbeCalls, 0, "A missing bundled package must fail closed before signature verification")
+    }
+
+    func testHelperAppServerClientConstructionForcesBundledRuntimeAndHelperRefusal() {
+        var captured: ComputerUseHelperAttempt.AppServerClientConfiguration?
+        _ = ComputerUseHelperAttempt.makeAppServerClient { configuration in
+            captured = configuration
+            return CodexAppServerClient()
+        }
+
+        let configuration = captured
+        XCTAssertEqual(configuration?.launchSnapshot.selection, .bundled)
+        let message = configuration?.unavailableMessage(URL(fileURLWithPath: "/bin/sh"))
+        XCTAssertEqual(message, CodexComputerUseWorkflow.helperRuntimeRequirementMessage)
+        XCTAssertNotEqual(message, CodexComputerUseWorkflow.runtimeRequirementMessage)
+    }
+
+    func testCoordinatorDirectAndHelperRuntimePreflightsAreIndependent() async {
+        for directMessage in [nil, "direct runtime unavailable"] {
+            for helperMessage in [nil, "helper runtime unavailable"] {
+                let coordinator = CodexAgentModeCoordinator(
+                    windowID: 1,
+                    runtimeWorkspacePathsProvider: { _ in .uniform(nil) },
+                    codexControllerFactory: { _, _, _, _, _, _, _, _, _ in
+                        fatalError("Runtime preflight must not create a controller")
+                    },
+                    connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
+                    shouldManageCodexTooling: false,
+                    computerUseRuntimeUnavailableMessage: { nil },
+                    computerUseRuntimePreflight: { directMessage },
+                    computerUseHelperRuntimePreflight: { helperMessage },
+                    computerUseCompanionReady: { true },
+                    computerUseReservedEntryExists: { false },
+                    codexHookApprovalSettings: GlobalSettingsStore.shared
+                )
+
+                let directResult = await coordinator.computerUseRuntimeRequirementMessage()
+                let helperResult = await coordinator.computerUseHelperRuntimeRequirementMessage()
+                XCTAssertEqual(directResult, directMessage)
+                XCTAssertEqual(helperResult, helperMessage)
+            }
+        }
+    }
+
+    func testHelperNativeStartRejectsExternalRuntimeBeforeSpawnEvenAtPinnedVersion() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executable = root.appendingPathComponent("mock-codex")
+        let marker = root.appendingPathComponent("spawned")
+        let script = "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'codex 0.170.0'; exit 0; fi\nprintf spawned > '\(marker.path)'\nexit 42\n"
+        try script.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        let environment = ["HOME": root.path, "PATH": "/usr/bin:/bin"]
+        let client = CodexAppServerClient(
+            computerUseRuntimeUnavailableMessage: { _ in nil },
+            processEnvironmentBuilder: { _ in
+                ProcessEnvironmentResult(environment: environment, launchContext: .detect(from: environment), shellEnvironmentSource: .capturedLoginShell)
+            },
+            runtimeStatePreparer: { _ in },
+            launchSnapshot: .init(selection: .external(path: executable.path)),
+            provisionsRepoPromptMCPOnStart: false
+        )
+        var options = CodexNativeSessionController.Options.agentModeDefault()
+        options.computerUseHelperProfile = .init(model: "gpt-5.5", effort: "high")
+        let controller = CodexNativeSessionController(
+            client: client,
+            runID: UUID(),
+            tabID: UUID(),
+            windowID: 1,
+            workspacePaths: .uniform(nil),
+            options: options,
+            expectedMCPClientName: nil,
+            requestExecutor: { _, _, _ in
+                XCTFail("The exact-runtime guard must reject before any app-server request")
+                throw CodexAppServerClient.ClientError.invalidResponse
+            }
+        )
+
+        do {
+            try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
+                _ = try await controller.startOrResume(
+                    existing: nil,
+                    baseInstructions: "helper runtime provenance test",
+                    model: "gpt-5.5",
+                    reasoningEffort: "high",
+                    serviceTier: nil
+                )
+            }
+            XCTFail("An external runtime reporting the pinned version must not satisfy helper provenance")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, ComputerUseHelperCoordinator.unavailableMessage)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+        await controller.shutdown()
+    }
+
     private func makeController(options: CodexNativeSessionController.Options, requestExecutor: (@Sendable (String, [String: Any]?, TimeInterval?) async throws -> [String: Any])? = nil) -> CodexNativeSessionController {
         CodexNativeSessionController(client: CodexAppServerClient(), runID: UUID(), tabID: UUID(), windowID: 1, workspacePaths: .uniform(nil), options: options, requestExecutor: requestExecutor)
     }
