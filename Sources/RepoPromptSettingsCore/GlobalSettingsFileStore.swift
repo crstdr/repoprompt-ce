@@ -172,7 +172,7 @@ package final class GlobalSettingsFileStore: GlobalSettingsFileStoring {
                 }
                 requiresReload = false
                 observedGeneration = .missing
-                let document = defaultDocument()
+                let document = defaultDocument(freshProfile: true)
                 try saveLocked(document)
                 return document
             }
@@ -284,7 +284,7 @@ package final class GlobalSettingsFileStore: GlobalSettingsFileStoring {
                         throw GlobalSettingsFileStoreError.reloadRequired
                     }
                     observedGeneration = .missing
-                    let document = defaultDocument()
+                    let document = defaultDocument(freshProfile: true)
                     try saveLocked(document)
                     return document
                 }
@@ -874,12 +874,20 @@ package final class GlobalSettingsFileStore: GlobalSettingsFileStoring {
         }
     }
 
-    private func defaultDocument() -> GlobalSettingsDocument {
-        GlobalSettingsDocument(
+    private func defaultDocument(freshProfile: Bool = false) -> GlobalSettingsDocument {
+        var preferences = GlobalScalarPreferences()
+        if freshProfile {
+            var ui = GlobalScalarPreferences.UISettings()
+            for button in OptionalToolbarButton.allCases {
+                ui[keyPath: button.preference] = false
+            }
+            preferences.ui = ui
+        }
+        return GlobalSettingsDocument(
             schemaVersion: GlobalSettingsDocument.baselineSchemaVersion,
             updatedAt: now(),
             globalDefaults: GlobalDefaults(discoverAgentRaw: nil, discoverModelsByAgent: nil),
-            scalarPreferences: GlobalScalarPreferences()
+            scalarPreferences: preferences
         )
     }
 
