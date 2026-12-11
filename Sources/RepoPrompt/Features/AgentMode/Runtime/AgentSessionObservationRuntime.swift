@@ -130,7 +130,12 @@ final class AgentSessionObservationRuntime {
             scheduleOversightPresentation(for: session)
         }
         session.onBindingTransitionSettled = { [self] session in
+            AgentPeerMessageMCPToolService.pruneLiveQueues()
             scheduleOversightPresentation(for: session)
+        }
+        session.onPeerComputerUseEligibilityChanged = { [weak self, weak session] in
+            guard let session, self?.scope?.sessions[session.tabID] === session else { return }
+            AgentPeerMessageMCPToolService.computerUseExclusionDidChange()
         }
         session.onRunStateChanged = { [self] session in
             guard let scope else { return }

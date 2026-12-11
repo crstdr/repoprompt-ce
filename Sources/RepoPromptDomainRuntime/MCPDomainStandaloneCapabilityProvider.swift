@@ -322,6 +322,9 @@ package enum MCPDomainStandaloneToolInstaller {
             binding(MCPWindowToolName.agentRun, backends.agent.run),
             binding(MCPWindowToolName.agentManage, backends.agent.manage),
             binding(MCPWindowToolName.agentSessionLink, backends.agent.monitorSessionLink),
+            binding(MCPWindowToolName.agentMessage) { _ in
+                throw MCPDomainCallPolicyDenial.missingAdditionalGrant(toolName: MCPWindowToolName.agentMessage)
+            },
             binding(MCPWindowToolName.sessionAdmin) { _ in
                 throw MCPError.invalidParams("session_admin is not available for this session.")
             },

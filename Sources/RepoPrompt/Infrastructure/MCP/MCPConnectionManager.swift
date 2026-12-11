@@ -3095,7 +3095,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     ) -> ToolPolicyAdmissionSnapshot? {
         let policy = effectivePolicyState(for: connectionID)
         let requiresPolicyFence = switch MCPDomainToolCatalog.entry(named: toolName)?.capability {
-        case .agentSessionAdmin, .agentExternalControl, .agentExploreControl,
+        case .agentSessionAdmin, .agentPeerMessaging, .agentExternalControl, .agentExploreControl,
              .agentSessionLinkControl, .worktreeManage:
             true
         default:
@@ -3177,6 +3177,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         /// Catalog reachability only; every scope operation re-authorizes at execution.
         var isSessionAdminEligible = false
         var canConfigureOwnWake = false
+        var canUsePeerMessaging = false
         /// Activation admission: the session is eligible to activate right now.
         let canBecomeOverseer: Bool
         /// Catalog listing and early call admission. Wider than `canBecomeOverseer`: a session
@@ -3202,6 +3203,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
             if canConfigureOwnWake {
                 grants.insert(MCPWindowToolName.selfConfigureWake)
             }
+            if canUsePeerMessaging { grants.insert(MCPWindowToolName.agentMessage) }
             return grants
         }
 
@@ -3272,7 +3274,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         // One immutable, request-local sample from the owning actor; never a capability cache.
         // Scope discovery is read-only. Collecting it alongside the other role facts removes
         // an intermediate route fence, not the final fence after all owner reads below.
-        let (bootstrapState, transientRefusal, oversightEnabled, globalOverseer, holdsLiveScope, canConfigureOwnWake) = await MainActor.run {
+        let (bootstrapState, transientRefusal, oversightEnabled, globalOverseer, holdsLiveScope, canConfigureOwnWake, peerEligible) = await MainActor.run {
             let endpoint = routeToken.observerEndpoint
             let bridge = AgentSessionLinkRuntimeBridge.shared
             let canConfigureOwnWake: Bool = if !bridge.isFrozenForShutdown,
@@ -3291,7 +3293,9 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                 ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.agentSessionLink),
                 OverseerAuthorizationEngine.current.listsFullOversightSurface,
                 bridge.delegationScopes.hasLiveScopeForCatalog(grantedTo: routeToken.observerEndpoint.sessionID),
-                canConfigureOwnWake
+                canConfigureOwnWake,
+                !bridge.isFrozenForShutdown && GlobalSettingsStore.shared.agentMessagingEnabled()
+                    && AgentPeerMessageMCPToolService.endpointIsEligible(endpoint)
             )
         }
         // Still qualify the complete sample against the exact current run/endpoint and bootstrap
@@ -3329,6 +3333,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         // authority. Keep durable scope eligibility independent of activation retirement.
         snapshot.canListBecomeOverseer = isEnabledState && oversightEnabled && (eligible || transientlyIneligible)
         snapshot.canConfigureOwnWake = canConfigureOwnWake
+        snapshot.canUsePeerMessaging = isEnabledState && runState.taskLabelKind != .explore && peerEligible
         // Every session that can become an overseer also sees session_admin from its first turn,
         // so it can request a scope without waiting for a catalog refresh some providers (Codex)
         // never perform mid-thread. Listing grants nothing: each op re-authorizes at execution.
@@ -5440,7 +5445,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     }
 
     nonisolated static func isMemoryOnlyModelCall(toolName: String, arguments: [String: Value]) -> Bool {
-        toolName == MCPWindowToolName.becomeOverseer || (
+        toolName == MCPWindowToolName.agentMessage || toolName == MCPWindowToolName.becomeOverseer || (
             toolName == MCPWindowToolName.agentSessionLink
                 && AgentMCPToolHelpers.normalizedString(arguments["op"])?.lowercased() == "set_model"
         )
@@ -15368,7 +15373,9 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                 arguments: cleanedArguments
             )
             let isMemoryOnlyModelCall = isComputerUseStart || usesReducedModelSecurityContext
-            let memoryRouteUnavailableMessage = if isComputerUseStart {
+            let memoryRouteUnavailableMessage = if toolName == MCPWindowToolName.agentMessage {
+                AgentPeerMessageMCPToolService.unavailable
+            } else if isComputerUseStart {
                 ComputerUseHelperCoordinator.exactParentMessage
             } else if toolName == MCPWindowToolName.becomeOverseer {
                 "Tool 'become_overseer' is not available for this session."
@@ -15496,6 +15503,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                         || toolName == MCPWindowToolName.sessionAdmin
                         || toolName == MCPWindowToolName.selfNoop
                         || toolName == MCPWindowToolName.selfConfigureWake
+                        || toolName == MCPWindowToolName.agentMessage
                 )
                     ? await liveSessionLinkGrantSnapshot(connectionID: connectionID, modelOnly: isMemoryOnlyModelCall)
                     : nil
@@ -15526,6 +15534,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                     where toolName == MCPWindowToolName.agentSessionLink
                     || toolName == MCPWindowToolName.becomeOverseer
                     || toolName == MCPWindowToolName.sessionAdmin
+                    || toolName == MCPWindowToolName.agentMessage
                 {
                     #if DEBUG
                         await debugPolicyDiagnostic("toolsCallRejected", connectionID: connectionID, policy: effectivePolicy, extra: [
@@ -15606,6 +15615,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                         || toolName == MCPWindowToolName.sessionAdmin
                         || toolName == MCPWindowToolName.selfNoop
                         || toolName == MCPWindowToolName.selfConfigureWake
+                        || toolName == MCPWindowToolName.agentMessage
                 )
                     ? await liveSessionLinkGrantSnapshot(connectionID: connectionID, modelOnly: isMemoryOnlyModelCall)
                     : nil
@@ -15633,7 +15643,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
             } catch MCPDomainCallPolicyDenial.restricted {
                 log.notice("Connection \(connectionID) attempted to call restricted tool \(toolName)")
                 return Self.toolErrorResult(rawJSON: capturedRawJSON, message: "Tool '\(toolName)' is disabled for this connection.")
-            } catch MCPDomainCallPolicyDenial.roleUnavailable where toolName == MCPWindowToolName.sessionAdmin {
+            } catch MCPDomainCallPolicyDenial.roleUnavailable where toolName == MCPWindowToolName.sessionAdmin || toolName == MCPWindowToolName.agentMessage {
                 // Same uniform text as an ungranted call, so the role gate reveals nothing more.
                 return Self.toolErrorResult(rawJSON: capturedRawJSON, message: "Tool '\(toolName)' is not available for this session.")
             } catch MCPDomainCallPolicyDenial.roleUnavailable {

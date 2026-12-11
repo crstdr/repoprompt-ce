@@ -554,6 +554,7 @@ extension AgentSessionLinkExecutionRuntime {
     /// A re-opened session reusing the same UUID is a new incarnation: it must start from "never
     /// acknowledged" so it is taught oversight again rather than inheriting a stale acknowledgement.
     func agentSessionLinkPrunePromptState(liveSessionIDs: Set<UUID>) {
+        prunePeerMessages()
         for (sessionID, published) in agentSessionLinkPromptInventoryBySessionID
             where agentSessionLinkObserverEndpoint(tabID: published.endpoint.tabID) != published.endpoint
         {

@@ -1424,6 +1424,16 @@ final class MCPServerViewModel: ObservableObject {
                 guard let self else { throw MCPError.internalError("Window deallocated while executing agent_manage") }
                 return try await agentManageToolService(route: routeResources).execute(args: args)
             },
+            executeAgentMessage: { [weak self] args in
+                guard let self else { throw MCPError.internalError("Window deallocated while executing agent_message") }
+                let metadata = await captureRequestMetadata()
+                let invocation = try service.captureInvocationContext(toolName: MCPWindowToolName.agentMessage, expectedWindowID: windowID)
+                let sender = await resolveAgentSessionLinkModelObserverEndpoint(
+                    route: routeResources, metadata: metadata,
+                    modelRouteToken: invocation.dispatchAuthorization?.windowIdentity?.modelRouteToken
+                )
+                return try await AgentPeerMessageMCPToolService.execute(args, sender: sender)
+            },
             executeAgentSessionLink: { [weak self] args in
                 guard let self else {
                     throw MCPError.internalError("Window deallocated while executing agent_session_link")
@@ -3599,7 +3609,12 @@ final class MCPServerViewModel: ObservableObject {
                       hint: metadata.tabContextHint,
                       modelRouteToken: invocationContext.dispatchAuthorization?.windowIdentity?.modelRouteToken
                   ) != nil
-            else { throw MCPError.invalidParams(ServerNetworkManager.modelRouteUnavailableMessage) }
+            else {
+                throw MCPError.invalidParams(
+                    name == MCPWindowToolName.agentMessage
+                        ? AgentPeerMessageMCPToolService.unavailable : ServerNetworkManager.modelRouteUnavailableMessage
+                )
+            }
             modelRoute = route
         } else {
             modelRoute = nil

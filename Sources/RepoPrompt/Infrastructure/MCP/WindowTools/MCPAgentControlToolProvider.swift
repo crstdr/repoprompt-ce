@@ -24,8 +24,20 @@ final class MCPAgentControlToolProvider: MCPAppToolProviding {
             agentRunTool(),
             agentManageTool(),
             agentSessionLinkTool(),
+            agentMessageTool(),
             becomeOverseerTool()
         ]
+    }
+
+    private func agentMessageTool() -> Tool {
+        let definition = MCPDomainCanonicalToolDefinitions.definition(named: MCPWindowToolName.agentMessage)!
+        let schema = try! JSONDecoder().decode(JSONSchema.self, from: JSONEncoder().encode(definition.inputSchema))
+        return runtime.tool(
+            name: definition.name, freshnessPolicy: .none, description: definition.description,
+            annotations: definition.annotations.mcpAnnotations, inputSchema: schema
+        ) { [dependencies] _, args in
+            try await dependencies.executeAgentMessage(args)
+        }
     }
 
     private func becomeOverseerTool() -> Tool {

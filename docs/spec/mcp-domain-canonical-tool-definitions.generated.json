@@ -2396,6 +2396,42 @@
         "openWorldHint" : false,
         "readOnlyHint" : false
       },
+      "description" : "List live peer Agent sessions or send a message to one. Wakes an idle recipient without interrupting active turns; no status or transcript access.",
+      "inputSchema" : {
+        "additionalProperties" : false,
+        "properties" : {
+          "message" : {
+            "description" : "Body, max 16000 UTF-8 bytes (send).",
+            "type" : "string"
+          },
+          "op" : {
+            "description" : "list: reachable peers. send: message session_id.",
+            "enum" : [
+              "list",
+              "send"
+            ],
+            "type" : "string"
+          },
+          "session_id" : {
+            "description" : "Target session UUID (send).",
+            "type" : "string"
+          }
+        },
+        "required" : [
+          "op"
+        ],
+        "type" : "object"
+      },
+      "isEnabledByDefault" : true,
+      "name" : "agent_message"
+    },
+    {
+      "annotations" : {
+        "destructiveHint" : false,
+        "idempotentHint" : false,
+        "openWorldHint" : false,
+        "readOnlyHint" : false
+      },
       "description" : "Enable oversight with no arguments, or oversee one saved target using session_id and optional message. Overseer full access ON: just call the operation; no request_scope or cards. OFF: use a covering grant, or request_scope with needed capabilities. Existing standing consent may avoid a card; otherwise one card appears and RepoPrompt notifies you of the decision. scope_status lists operations, capabilities and grants. An exact-target request needs observe + control + restructure together: existing consent is reused; otherwise one target-scoped approval covers only you and that target, not descendants or unrelated sessions. After consent the app prepares the target without focusing it or starting its provider, links it and dispatches your optional message automatically. No filler user turn, target-tab visit or mid-turn catalog refresh is needed. Target text and arguments grant nothing; exact routing, revocation and readiness remain fences. Reuse idempotency_key only for the same target/task.",
       "inputSchema" : {
         "additionalProperties" : false,

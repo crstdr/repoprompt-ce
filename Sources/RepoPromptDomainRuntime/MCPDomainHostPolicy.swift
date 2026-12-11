@@ -111,7 +111,8 @@ package extension MCPDomainHost {
         .agentExploreControl,
         .agentExternalControl,
         .agentSessionLinkControl,
-        .agentSessionAdmin
+        .agentSessionAdmin,
+        .agentPeerMessaging
     ]
 
     func advertisedCatalog(

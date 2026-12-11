@@ -1320,6 +1320,9 @@ extension AgentSessionLinkExecutionRuntime {
 
     /// Reconcile only live runtime members on the settings edge, never during presentation.
     func agentSessionLinkAutomaticWakePauseDidChange(_ paused: Bool) {
+        if !paused {
+            Task { @MainActor [weak self] in self?.redrivePeerMessages() }
+        }
         for session in sessions.values {
             session.oversight.invalidatePeriodicIdleSpan()
             if paused, let attempt = session.oversight.pendingAutoWake, !attempt.isManual {

@@ -573,6 +573,8 @@ final class AgentSessionRuntimeStore {
                 session.captureComputerUseForRetirement()
             }
             isRetiring = true
+            linkExecution?.dropAllPeerMessages()
+            AgentPeerMessageMCPToolService.pruneLiveQueues()
             for session in sessions.values {
                 fenceComputerUseOnWriterLoss(session)
             }
@@ -656,6 +658,9 @@ final class AgentSessionRuntimeStore {
             for (tabID, session) in sessions where previous[tabID] !== session {
                 store.refreshBindingObservation(for: session)
                 updateLiveSessionBindingIndex(tabID: tabID)
+            }
+            if previous.contains(where: { admitted[$0.key] !== $0.value }) {
+                AgentPeerMessageMCPToolService.pruneLiveQueues()
             }
             presentation.refreshDetachedState()
             noteSettlementChanged()

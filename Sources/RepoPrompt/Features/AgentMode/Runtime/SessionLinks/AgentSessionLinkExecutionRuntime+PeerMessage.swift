@@ -1,0 +1,215 @@
+import Combine
+import Foundation
+import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
+
+struct AgentPeerMessageEntry {
+    let id = UUID()
+    let sender: DomainAgentSessionLinkEndpointIdentity
+    let recipient: DomainAgentSessionLinkEndpointIdentity
+    let metadata: AgentExternalInputMetadata
+    let body: String
+}
+
+struct AgentPeerTurnBudget {
+    static let limit = 8
+    private var epoch: UInt64 = 0
+    private var count = 0
+
+    func count(currentEpoch: UInt64) -> Int {
+        epoch == currentEpoch ? count : 0
+    }
+
+    mutating func reserve(currentEpoch: UInt64) -> Bool {
+        guard count(currentEpoch: currentEpoch) < Self.limit else { return false }
+        if epoch != currentEpoch {
+            epoch = currentEpoch
+            count = 0
+        }
+        count += 1
+        return true
+    }
+
+    mutating func refund(reservationEpoch: UInt64, currentEpoch: UInt64) {
+        guard epoch == reservationEpoch, epoch == currentEpoch, count > 0 else { return }
+        count -= 1
+    }
+}
+
+enum AgentPeerMessageOutcome: Equatable {
+    enum Refusal: String {
+        case messagePending = "message_pending"
+        case messageQueueFull = "message_queue_full"
+        case turnBudgetExhausted = "turn_budget_exhausted"
+    }
+
+    case sent, queued(paused: Bool), refused(Refusal), unavailable, notConfirmed, recordedNotStarted, notDelivered
+}
+
+extension AgentSessionLinkExecutionRuntime {
+    @MainActor
+    private final class PeerEffectResult {
+        var outcome: AgentPeerMessageOutcome = .notDelivered
+    }
+
+    private func peerTurnCount(_ endpoint: DomainAgentSessionLinkEndpointIdentity, session: AgentTabSession) -> Int {
+        peerTurnBudgets[endpoint]?.count(currentEpoch: session.peerTurnBudgetEpoch) ?? 0
+    }
+
+    func submitPeerMessage(_ entry: AgentPeerMessageEntry) async -> AgentPeerMessageOutcome {
+        guard GlobalSettingsStore.shared.agentMessagingEnabled(),
+              peerEndpointIsEligible(entry.sender),
+              peerEndpointIsEligible(entry.recipient),
+              let session = admit(endpoint: entry.recipient)?.writer.session
+        else { return .unavailable }
+        if peerTurnCount(entry.recipient, session: session) >= AgentPeerTurnBudget.limit {
+            return .refused(.turnBudgetExhausted)
+        }
+        let queue = peerMessages[entry.recipient, default: []]
+        guard !queue.contains(where: { $0.sender.sessionID == entry.sender.sessionID }) else { return .refused(.messagePending) }
+        guard queue.count < AgentSessionLinkPassiveStatusNotices.maximumPendingOverseerMessageCount else { return .refused(.messageQueueFull) }
+        peerMessages[entry.recipient, default: []].append(entry)
+        if let (id, task, result) = admitPeerMessage(for: entry.recipient), id == entry.id {
+            await task.value
+            return result.outcome
+        }
+        return .queued(paused: GlobalSettingsStore.shared.automaticWakesPaused())
+    }
+
+    /// The only budget reservation point; no suspension occurs before the composer claim and charge.
+    @discardableResult
+    private func admitPeerMessage(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> (UUID, Task<Void, Never>, PeerEffectResult)? {
+        guard !peerInFlight.contains(endpoint) else { return nil }
+        guard GlobalSettingsStore.shared.agentMessagingEnabled(),
+              peerEndpointIsEligible(endpoint),
+              let session = admit(endpoint: endpoint)?.writer.session,
+              peerTurnCount(endpoint, session: session) < AgentPeerTurnBudget.limit
+        else {
+            dropPeerQueue(endpoint)
+            return nil
+        }
+        peerMessages[endpoint]?.removeAll { !self.peerEndpointIsEligible($0.sender) }
+        guard let entry = peerMessages[endpoint]?.first else {
+            dropPeerQueue(endpoint)
+            return nil
+        }
+        guard !GlobalSettingsStore.shared.automaticWakesPaused(),
+              Self.agentSessionLinkPeriodicWakeSessionIsIdle(session),
+              !session.claudeContextBlocksAutoWake,
+              let target = makeComposerSubmitTarget(tabID: session.tabID, session: session),
+              let claim = claimComposerSubmitAttempt(.init(id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: ""))
+        else {
+            observePeerReadiness(endpoint, session: session)
+            return nil
+        }
+        let epoch = session.peerTurnBudgetEpoch
+        guard peerTurnBudgets[endpoint, default: AgentPeerTurnBudget()].reserve(currentEpoch: epoch) else {
+            releaseComposerSubmitClaim(claim)
+            dropPeerQueue(endpoint)
+            return nil
+        }
+        let queuedAtExhaustion = peerTurnCount(endpoint, session: session) == AgentPeerTurnBudget.limit
+            ? Set(peerMessages[endpoint, default: []].dropFirst().map(\.id)) : []
+        peerInFlight.insert(endpoint)
+        let stopFence = AgentRunStartStopFence(session: session)
+        let result = PeerEffectResult()
+        let task = Task { @MainActor in
+            var leaveQueued = false
+            var keptCharge = false
+            defer {
+                pendingSendEffects.removeValue(forKey: entry.id)
+                peerInFlight.remove(endpoint)
+                if !leaveQueued { peerMessages[endpoint]?.removeAll { $0.id == entry.id } }
+                // These entries were waiting when the last slot was consumed. Do not let a
+                // later composer settlement resurrect them or discard its newly queued peers.
+                if keptCharge { peerMessages[endpoint]?.removeAll { queuedAtExhaustion.contains($0.id) } }
+                if peerMessages[endpoint]?.isEmpty != false {
+                    dropPeerQueue(endpoint)
+                }
+                scope?.noteSettlementChanged()
+                Task { @MainActor [weak self] in
+                    _ = self?.admitPeerMessage(for: endpoint)
+                }
+            }
+            guard let envelope = AgentPeerMessageEnvelope.render(metadata: entry.metadata, timestamp: Date(), body: entry.body) else {
+                releaseComposerSubmitClaim(claim)
+                refundPeerTurn(endpoint, epoch: epoch, session: session)
+                return
+            }
+            let entryIsCurrent: @MainActor () -> Bool = {
+                GlobalSettingsStore.shared.agentMessagingEnabled()
+                    && self.peerMessages[endpoint]?.contains(where: { $0.id == entry.id }) == true
+                    && self.scope?.isRetiring == false
+                    && stopFence.permitsStart(of: session)
+                    && self.peerEndpointIsEligible(entry.sender)
+                    && self.peerEndpointIsEligible(endpoint)
+            }
+            let fence: @MainActor () -> Bool = {
+                !GlobalSettingsStore.shared.automaticWakesPaused() && entryIsCurrent()
+            }
+            let outcome = await persistAndStartNoncomposerTurn(
+                session: session, tabID: endpoint.tabID, workspaceID: endpoint.workspaceID,
+                claim: claim, displayText: entry.body, providerMessage: envelope,
+                workflow: nil, attribution: nil, externalInputMetadata: entry.metadata,
+                stopFence: stopFence, prePersistIsCurrent: fence, dispatchIsCurrent: fence
+            )
+            switch outcome {
+            case let .delivered(delivery):
+                keptCharge = true
+                result.outcome = delivery.deliveryState == .runStarted && delivery.physicalDispatch == .dispatched
+                    ? .sent : .recordedNotStarted
+            case .blocked(.persistenceIndeterminate):
+                keptCharge = true
+                result.outcome = .notConfirmed
+            case .blocked(.persistenceFailed):
+                refundPeerTurn(endpoint, epoch: epoch, session: session)
+                result.outcome = .notDelivered
+            case .blocked:
+                refundPeerTurn(endpoint, epoch: epoch, session: session)
+                leaveQueued = GlobalSettingsStore.shared.automaticWakesPaused() && entryIsCurrent()
+                result.outcome = leaveQueued ? .queued(paused: true) : .unavailable
+            }
+        }
+        pendingSendEffects[entry.id] = PendingSendEffect(sessionIdentity: ObjectIdentifier(session), task: task)
+        return (entry.id, task, result)
+    }
+
+    private func refundPeerTurn(_ endpoint: DomainAgentSessionLinkEndpointIdentity, epoch: UInt64, session: AgentTabSession) {
+        peerTurnBudgets[endpoint]?.refund(reservationEpoch: epoch, currentEpoch: session.peerTurnBudgetEpoch)
+    }
+
+    private func observePeerReadiness(_ endpoint: DomainAgentSessionLinkEndpointIdentity, session: AgentTabSession) {
+        guard peerReadinessObservations[endpoint] == nil else { return }
+        peerReadinessObservations[endpoint] = session.monitorReadinessChangePublisher.sink { [weak self] _ in
+            Task { @MainActor in _ = self?.admitPeerMessage(for: endpoint) }
+        }
+    }
+
+    func redrivePeerMessages() {
+        for endpoint in Array(peerMessages.keys) {
+            admitPeerMessage(for: endpoint)
+        }
+    }
+
+    private func dropPeerQueue(_ endpoint: DomainAgentSessionLinkEndpointIdentity) {
+        peerMessages.removeValue(forKey: endpoint)
+        peerReadinessObservations.removeValue(forKey: endpoint)
+    }
+
+    func dropAllPeerMessages() {
+        peerMessages.removeAll()
+        peerReadinessObservations.removeAll()
+    }
+
+    func prunePeerMessages() {
+        for endpoint in Array(peerMessages.keys) {
+            if !peerEndpointIsEligible(endpoint) {
+                dropPeerQueue(endpoint)
+            } else {
+                peerMessages[endpoint]?.removeAll { !self.peerEndpointIsEligible($0.sender) }
+                if peerMessages[endpoint]?.isEmpty != false { dropPeerQueue(endpoint) }
+            }
+        }
+        peerTurnBudgets = peerTurnBudgets.filter { agentSessionLinkObserverEndpoint(tabID: $0.key.tabID) == $0.key }
+    }
+}

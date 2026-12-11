@@ -880,6 +880,97 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         await model.runService.cancelRun(tabID: fixture.tabID, session: fixture.session, completion: .terminalTeardownCompleted)
     }
 
+    func testPeerQueueCapacityAndPausedBudgetRefusalDoNotPersistRows() async throws {
+        let fixture = try makeFixture()
+        let runtime = fixture.viewModel.linkExecutionRuntime
+        let recipient = try XCTUnwrap(runtime.agentSessionLinkObserverEndpoint(tabID: fixture.tabID))
+        let settings = GlobalSettingsStore.shared
+        let wasPaused = settings.automaticWakesPaused()
+        let wasEnabled = settings.agentMessagingEnabled()
+        settings.setAgentMessagingEnabled(true)
+        settings.setAutomaticWakesPaused(true, commit: false)
+        defer {
+            runtime.dropAllPeerMessages()
+            settings.setAgentMessagingEnabled(wasEnabled)
+            settings.setAutomaticWakesPaused(wasPaused, commit: false)
+        }
+        runtime.peerEndpointIsEligible = { _ in true }
+        func makeEntry() -> AgentPeerMessageEntry {
+            let sender = DomainAgentSessionLinkEndpointIdentity(
+                windowID: recipient.windowID + 1, workspaceID: recipient.workspaceID,
+                tabID: UUID(), sessionID: UUID(), persistentBindingGeneration: recipient.persistentBindingGeneration,
+                bindingTransitionGeneration: recipient.bindingTransitionGeneration
+            )
+            return .init(sender: sender, recipient: recipient, metadata: .init(origin: .peerAgent, sourceSessionID: sender.sessionID), body: "Peer input")
+        }
+        let first = makeEntry()
+        let queued = await runtime.submitPeerMessage(first)
+        XCTAssertEqual(queued, .queued(paused: true))
+        let duplicate = await runtime.submitPeerMessage(first)
+        XCTAssertEqual(duplicate, .refused(.messagePending))
+        for _ in 1 ..< 8 {
+            let outcome = await runtime.submitPeerMessage(makeEntry())
+            XCTAssertEqual(outcome, .queued(paused: true))
+        }
+        let overCapacity = await runtime.submitPeerMessage(makeEntry())
+        XCTAssertEqual(overCapacity, .refused(.messageQueueFull))
+        for _ in 0 ..< 8 {
+            XCTAssertTrue(runtime.peerTurnBudgets[recipient, default: AgentPeerTurnBudget()].reserve(currentEpoch: fixture.session.peerTurnBudgetEpoch))
+        }
+        let exhausted = await runtime.submitPeerMessage(makeEntry())
+        XCTAssertEqual(exhausted, .refused(.turnBudgetExhausted))
+        settings.setAgentMessagingEnabled(false)
+        XCTAssertTrue(runtime.peerMessages.isEmpty)
+        XCTAssertFalse(fixture.session.items.contains { $0.kind == .user })
+    }
+
+    func testPeerPersistenceFenceRetainsEighthRowWhenPolicyChangesDuringFlush() async throws {
+        enum Drift: CaseIterable { case pause, disable, senderComputerUse, recipientComputerUse }
+        let settings = GlobalSettingsStore.shared
+        let wasPaused = settings.automaticWakesPaused()
+        let wasEnabled = settings.agentMessagingEnabled()
+        defer {
+            settings.setAgentMessagingEnabled(wasEnabled)
+            settings.setAutomaticWakesPaused(wasPaused, commit: false)
+        }
+        for drift in Drift.allCases {
+            settings.setAgentMessagingEnabled(true)
+            settings.setAutomaticWakesPaused(false, commit: false)
+            let fixture = try makeFixture()
+            let runtime = fixture.viewModel.linkExecutionRuntime
+            let recipient = try XCTUnwrap(runtime.agentSessionLinkObserverEndpoint(tabID: fixture.tabID))
+            let sender = Self.observerEndpoint
+            var senderIsEligible = true
+            runtime.peerEndpointIsEligible = { endpoint in
+                endpoint == sender ? senderIsEligible : !fixture.session.isExcludedFromOverseerMessages
+            }
+            defer { runtime.peerEndpointIsEligible = { _ in false } }
+            fixture.driftHook.duringDeliveryFlush = {
+                switch drift {
+                case .pause: settings.setAutomaticWakesPaused(true, commit: false)
+                case .disable: settings.setAgentMessagingEnabled(false)
+                case .senderComputerUse: senderIsEligible = false
+                case .recipientComputerUse: fixture.session.codexComputerUseArmingRequestID = UUID()
+                }
+            }
+            let epoch = fixture.session.peerTurnBudgetEpoch
+            for _ in 0 ..< 7 {
+                XCTAssertTrue(runtime.peerTurnBudgets[recipient, default: AgentPeerTurnBudget()].reserve(currentEpoch: epoch))
+            }
+            let metadata = AgentExternalInputMetadata(origin: .peerAgent, sourceSessionID: sender.sessionID)
+            let outcome = await runtime.submitPeerMessage(.init(sender: sender, recipient: recipient, metadata: metadata, body: "Peer input"))
+            XCTAssertEqual(outcome, .recordedNotStarted, "\(drift)")
+            XCTAssertTrue(fixture.events.contains(.save))
+            XCTAssertFalse(fixture.events.contains(.providerControllerCreated))
+            XCTAssertEqual(runtime.peerTurnBudgets[recipient]?.count(currentEpoch: epoch), 8)
+            let rows = fixture.session.items.filter { $0.kind == .user }
+            XCTAssertEqual(rows.count, 1)
+            XCTAssertEqual(rows.first?.externalInputMetadata, metadata)
+            XCTAssertNil(rows.first?.userInputOrigin)
+            fixture.driftHook.duringDeliveryFlush = nil
+        }
+    }
+
     func testDirectManagedHostPersistenceBoundarySurvivesRollbackAndCannotReopenSealedOwner() async throws {
         for afterSeal in [false, true] {
             let f = try makeFixture(saverBehavior: .failFirst)
@@ -1616,6 +1707,83 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         XCTAssertFalse(fixture.events.contains(.save))
         XCTAssertFalse(fixture.events.contains(.providerControllerCreated))
         XCTAssertNil(fixture.session.activeComposerSubmitAttempt)
+    }
+}
+
+final class AgentPeerMessageTests: XCTestCase {
+    func testRecipientBudgetStopsPingPongRingsAndFanIn() {
+        for route in [[0, 1], [0, 1, 2], [0]] {
+            var budgets = Array(repeating: AgentPeerTurnBudget(), count: route.count)
+            var accepted = 0
+            for index in 0 ..< 100 {
+                let recipient = route[index % route.count]
+                guard budgets[recipient].reserve(currentEpoch: 0) else { break }
+                accepted += 1
+            }
+            XCTAssertEqual(accepted, route.count * 8)
+            for budget in budgets {
+                XCTAssertEqual(budget.count(currentEpoch: 0), 8)
+            }
+        }
+    }
+
+    func testLateRefundCannotSpendASubsequentHumanEpoch() {
+        var budget = AgentPeerTurnBudget()
+        for _ in 0 ..< 8 {
+            XCTAssertTrue(budget.reserve(currentEpoch: 0))
+        }
+        XCTAssertFalse(budget.reserve(currentEpoch: 0))
+        budget.refund(reservationEpoch: 0, currentEpoch: 0)
+        XCTAssertTrue(budget.reserve(currentEpoch: 0))
+        XCTAssertTrue(budget.reserve(currentEpoch: 1))
+        budget.refund(reservationEpoch: 0, currentEpoch: 1)
+        XCTAssertEqual(budget.count(currentEpoch: 1), 1)
+    }
+
+    @MainActor
+    func testDiscoveryUsesOneCensusPerWindowAtScaleAndExcludesAmbiguousIDs() throws {
+        enum CensusError: Error { case ambiguous }
+        let ids = (0 ..< 300).map { _ in UUID() }
+        var windows = Array(repeating: [UUID: Result<Int?, Error>](), count: 35)
+        for (index, id) in ids.enumerated() {
+            windows[index % windows.count][id] = .success(index)
+        }
+        windows[1][ids[0]] = .success(300)
+        windows[2][ids[1]] = .failure(CensusError.ambiguous)
+        var censuses = 0
+        var rowsVisited = 0
+        let matches = AgentPeerMessageMCPToolService.uniqueLiveCandidates(in: Array(windows.indices)) { index in
+            censuses += 1
+            rowsVisited += windows[index].count
+            return windows[index]
+        }
+        XCTAssertEqual(censuses, 35)
+        XCTAssertEqual(rowsVisited, 302)
+        XCTAssertEqual(matches.count, 298)
+        XCTAssertNil(matches[ids[0]])
+        XCTAssertNil(matches[ids[1]])
+        XCTAssertEqual(try XCTUnwrap(matches[ids[299]]).1, 299)
+    }
+
+    func testOlderOriginDecoderRetainsNonHumanProvenance() throws {
+        // Model the previous release's tolerant origin decoder without loading an older app.
+        struct OlderMetadata: Decodable {
+            enum Origin: String, Decodable { case externalClient, agentsMap, mcpResident, unknownExternal }
+            enum CodingKeys: String, CodingKey { case origin, clientLabel }
+            let origin: Origin
+            let clientLabel: String?
+
+            init(from decoder: any Decoder) throws {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                origin = (try? container.decode(Origin.self, forKey: .origin)) ?? .unknownExternal
+                clientLabel = try? container.decode(String.self, forKey: .clientLabel)
+            }
+        }
+        let metadata = AgentExternalInputMetadata(origin: .peerAgent, clientLabel: "Planning", sourceSessionID: UUID())
+        let encoded = try JSONEncoder().encode(metadata)
+        let restored = try JSONDecoder().decode(OlderMetadata.self, from: encoded)
+        XCTAssertEqual(restored.origin, .unknownExternal)
+        XCTAssertEqual(restored.clientLabel, "Planning")
     }
 }
 
