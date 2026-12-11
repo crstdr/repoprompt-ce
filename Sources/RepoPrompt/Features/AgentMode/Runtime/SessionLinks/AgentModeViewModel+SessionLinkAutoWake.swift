@@ -85,12 +85,9 @@ struct AgentSessionLinkAutoWakeAttempt {
     var admissionBasis: AgentSessionLinkWakeAdmissionDecision.Basis
     /// Original idle-route candidacy, not catalog proof. Can upgrade only before acquisition.
     var routineQuietCandidate = false
-    /// Frozen only at the physical boundary, so a later edge can never be suppressed as though it
-    /// had been included in already-immutable provider text.
+    /// Acquisition freezes status and attention. Overlapping handoffs can add released messages,
+    /// but cannot retract evidence from an earlier provider call.
     var attemptedFingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint?
-    /// Acquisition is provisional until the first handoff. Overlapping ACP steers can then add
-    /// released messages, but cannot retract evidence from an earlier provider call.
-    var hasHandedOffProviderInput = false
     var physicalOutcome: AgentSessionLinkPhysicalDispatchOutcome
     var phase: Phase
     var task: Task<Void, Never>?

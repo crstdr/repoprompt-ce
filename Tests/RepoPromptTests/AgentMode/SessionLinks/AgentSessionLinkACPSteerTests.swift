@@ -2158,8 +2158,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         }
     }
 
-    func testOverlappingAntigravitySteerCannotEraseReleasedWakeMessageOnFailure() async throws {
-        let fixture = try await makeRealFixture(providerID: .antigravity)
+    private func makeWakeSnapshot(_ fixture: RealFixture, body: String) throws -> AgentSessionLinkPassiveStatusNotices.Snapshot {
         let vm = fixture.viewModel
         let session = fixture.session
         let runtime = vm.linkExecutionRuntime
@@ -2183,11 +2182,61 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
             samples: [.init(reference: ref, targetEndpoint: peer, targetSessionID: peer.sessionID, displayName: "Worker", status: .idle, idleForSend: true)],
             linkSetRevision: 1, deliverable: true
         )
-        let body = "Released on first prompt only"
         XCTAssertEqual(reducer.enqueueOverseerMessage(reference: ref, sourceEndpoint: peer, linkSetRevision: 1, body: body), .accepted)
-        let message = try XCTUnwrap(reducer.snapshot.overseerMessages.first)
+        return reducer.snapshot
+    }
+
+    func testParkedNoteRefusalAfterAcquisitionDoesNotSuppressUnsentWakeMessage() async throws {
+        let fixture = try await makeRealFixture(providerID: .antigravity)
+        let session = fixture.session
+        let runtime = fixture.viewModel.linkExecutionRuntime
+        let snapshot = try makeWakeSnapshot(fixture, body: "Still awaiting handoff")
+        let endpoint = snapshot.observerEndpoint
+        let message = try XCTUnwrap(snapshot.overseerMessages.first)
+        let owner = try AgentSelfCompactOwner(
+            windowID: endpoint.windowID, workspaceID: endpoint.workspaceID, tabID: endpoint.tabID,
+            sessionID: endpoint.sessionID, persistentBindingGeneration: XCTUnwrap(endpoint.persistentBindingGeneration),
+            bindingTransitionGeneration: endpoint.bindingTransitionGeneration,
+            runID: XCTUnwrap(session.runID), runAttemptID: UUID()
+        )
+        var state = AgentSelfCompactState()
+        _ = state.reserve(note: "continue safely", idempotencyKey: "parked-wake", maximumNoteUTF8Bytes: 1024, owner: owner)
+        state.active?.compactTurnSucceeded = true
+        state.active?.phase = .parked
+        session.selfCompactState = state
+        session.selfCompactVerifiedWakeRequestID = try XCTUnwrap(state.active?.id)
+
+        // Reject only this carry at the runner's final note-owner fence, not the wake itself.
+        var refusedAfterAcquisition = false
+        session.selfCompactNoteOwnerIsCurrent = { [weak session] in
+            guard let session, session.oversight.pendingAutoWake?.phase == .dispatching, !refusedAfterAcquisition else { return true }
+            refusedAfterAcquisition = true
+            return false
+        }
         runtime.test_agentSessionLinkOverseerMessageProof = { _ in true }
-        runtime.agentSessionLinkPublishPassiveStatusNotices(reducer.snapshot, to: endpoint)
+        runtime.agentSessionLinkPublishPassiveStatusNotices(snapshot, to: endpoint)
+        let wakeID = try XCTUnwrap(session.oversight.pendingAutoWake?.wakeID)
+        try await AsyncTestWait.waitUntil("parked wake settled") { session.oversight.pendingAutoWake?.wakeID != wakeID }
+        XCTAssertTrue(refusedAfterAcquisition)
+        XCTAssertFalse(fixture.scheduler.hasPrompt(1))
+        XCTAssertEqual(session.oversight.suppressedWakeFingerprint?.overseerMessageOccurrences, [])
+        XCTAssertFalse(session.oversight.suppressedOverseerMessageOccurrences.contains(message.occurrence))
+
+        runtime.agentSessionLinkPublishPassiveStatusNotices(snapshot, to: endpoint)
+        XCTAssertEqual(session.oversight.pendingAutoWake?.requiredOverseerMessageOccurrence, message.occurrence)
+        runtime.cancelAgentSessionLinkAutoWake(for: endpoint, reason: .eligibilityLost)
+    }
+
+    func testOverlappingAntigravitySteerCannotEraseReleasedWakeMessageOnFailure() async throws {
+        let fixture = try await makeRealFixture(providerID: .antigravity)
+        let vm = fixture.viewModel
+        let session = fixture.session
+        let runtime = vm.linkExecutionRuntime
+        let body = "Released on first prompt only"
+        let snapshot = try makeWakeSnapshot(fixture, body: body)
+        let message = try XCTUnwrap(snapshot.overseerMessages.first)
+        runtime.test_agentSessionLinkOverseerMessageProof = { _ in true }
+        runtime.agentSessionLinkPublishPassiveStatusNotices(snapshot, to: snapshot.observerEndpoint)
         let wakeID = try XCTUnwrap(session.oversight.pendingAutoWake?.wakeID)
         let first = try await fixture.scheduler.waitForPrompt(1)
         XCTAssertTrue(first.text.contains(body))

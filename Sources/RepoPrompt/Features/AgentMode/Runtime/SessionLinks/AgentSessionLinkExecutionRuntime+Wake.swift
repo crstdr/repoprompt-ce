@@ -746,13 +746,12 @@ extension AgentSessionLinkExecutionRuntime {
             attempt.attemptedFingerprint = AgentSessionLinkPassiveStatusNotices
                 .WakeEligibilityFingerprint(
                     queueEpoch: fingerprint.queueEpoch,
-                    // Preserve the status-side behavior; purposeful occurrences are frozen
-                    // from the immutable claim rather than the offered queue.
+                    // Freeze status and claimed attention here. A parked note can still veto
+                    // the send, so only provider handoff records attempted messages.
                     edges: fingerprint.edges,
                     attentionOccurrences: claim.passive?.receipt
                         .deliveredAttentionOccurrences ?? [],
-                    overseerMessageOccurrences: claim.passive?.receipt
-                        .deliveredOverseerMessageOccurrences ?? [],
+                    overseerMessageOccurrences: [],
                     overflowProduced: fingerprint.overflowProduced
                 )
             attempt.physicalOutcome = .ambiguous

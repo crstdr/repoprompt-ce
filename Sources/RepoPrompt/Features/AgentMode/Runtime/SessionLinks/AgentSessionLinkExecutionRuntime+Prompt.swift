@@ -1182,13 +1182,12 @@ extension AgentSessionLinkExecutionRuntime {
            let finalized, finalized.dispatchID == effectiveID, finalized.observerEndpoint == attempt.observerEndpoint,
            let fingerprint = attempt.attemptedFingerprint
         {
-            var releasedOccurrences = attempt.hasHandedOffProviderInput ? fingerprint.overseerMessageOccurrences : []
+            var releasedOccurrences = fingerprint.overseerMessageOccurrences
             for occurrence in released.claim?.passive?.receipt.deliveredOverseerMessageOccurrences ?? []
                 where !releasedOccurrences.contains(occurrence)
             {
                 releasedOccurrences.append(occurrence)
             }
-            attempt.hasHandedOffProviderInput = true
             if fingerprint.overseerMessageOccurrences != releasedOccurrences {
                 attempt.attemptedFingerprint = .init(
                     queueEpoch: fingerprint.queueEpoch,
@@ -1197,8 +1196,8 @@ extension AgentSessionLinkExecutionRuntime {
                     overseerMessageOccurrences: releasedOccurrences,
                     overflowProduced: fingerprint.overflowProduced
                 )
+                session.oversight.pendingAutoWake = attempt
             }
-            session.oversight.pendingAutoWake = attempt
         }
         // Callers retain their transport fences around proof. Synchronous handoff may only
         // remove qualification, including qualification first gained by this proof.
