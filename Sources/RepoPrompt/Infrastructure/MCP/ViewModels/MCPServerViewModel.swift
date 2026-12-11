@@ -1106,6 +1106,17 @@ final class MCPServerViewModel: ObservableObject {
         )
     }
 
+    @MainActor
+    private func executePeerMessage(_ args: [String: Value], route: MCPHostRouteResources) async throws -> Value {
+        let metadata = await captureRequestMetadata()
+        let invocation = try service.captureInvocationContext(toolName: MCPWindowToolName.agentMessage, expectedWindowID: windowID)
+        let sender = await resolveAgentSessionLinkModelObserverEndpoint(
+            route: route, metadata: metadata,
+            modelRouteToken: invocation.dispatchAuthorization?.windowIdentity?.modelRouteToken
+        )
+        return try await AgentPeerMessageMCPToolService.execute(args, sender: sender)
+    }
+
     private func agentSessionLinkToolService(route routeResources: MCPHostRouteResources) -> AgentSessionLinkMCPToolService {
         makeAgentSessionLinkToolService(route: routeResources)
     }
@@ -1426,13 +1437,7 @@ final class MCPServerViewModel: ObservableObject {
             },
             executeAgentMessage: { [weak self] args in
                 guard let self else { throw MCPError.internalError("Window deallocated while executing agent_message") }
-                let metadata = await captureRequestMetadata()
-                let invocation = try service.captureInvocationContext(toolName: MCPWindowToolName.agentMessage, expectedWindowID: windowID)
-                let sender = await resolveAgentSessionLinkModelObserverEndpoint(
-                    route: routeResources, metadata: metadata,
-                    modelRouteToken: invocation.dispatchAuthorization?.windowIdentity?.modelRouteToken
-                )
-                return try await AgentPeerMessageMCPToolService.execute(args, sender: sender)
+                return try await executePeerMessage(args, route: routeResources)
             },
             executeAgentSessionLink: { [weak self] args in
                 guard let self else {
