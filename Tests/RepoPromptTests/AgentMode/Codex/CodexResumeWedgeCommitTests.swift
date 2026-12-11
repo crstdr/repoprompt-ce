@@ -34,6 +34,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         routeOwnerValidator: @escaping CodexAgentModeCoordinator.CodexRouteOwnerValidator = { _, _, _, _ in true },
         runtimeUnavailableMessage: @escaping () -> String? = { nil },
         runtimePreflight: (() async -> String?)? = nil,
+        helperRuntimePreflight: (() async -> String?)? = { nil },
         companionReady: @escaping () -> Bool = { true },
         freshSession: Bool = false,
         shouldManageCodexTooling: Bool = true,
@@ -55,6 +56,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             testCodexManagedAuthRecovery: authRecovery,
             testCodexComputerUseRuntimeUnavailableMessage: runtimeUnavailableMessage,
             testCodexComputerUseRuntimePreflight: runtimePreflight,
+            testCodexComputerUseHelperRuntimePreflight: helperRuntimePreflight,
             testCodexComputerUseCompanionReady: companionReady,
             testCodexComputerUseReservedEntryExists: { false },
             testCodexLeaseRoutingTimeoutMs: 5000,
@@ -884,6 +886,99 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         let detachedMessage = await vm.armComputerUseForLocalUser(session: detached)
         XCTAssertEqual(detachedMessage, CodexComputerUseWorkflow.ineligibleMessage)
         XCTAssertEqual(CodexComputerUseWorkflow.ineligibleMessage, "Computer Use requires a top-level native Codex session with its own tab, the feature enabled, and an available companion. Enable it locally in that tab.")
+    }
+
+    private func enableComputerUseHelperPolicyForTest() -> GlobalScalarPreferences {
+        let settings = GlobalSettingsStore.shared
+        let original = settings.scalarPreferences
+        settings.updateAgentModeScalar(commit: false) {
+            $0.computerUseMasterEnabled = true
+            $0.computerUseSubagentEnabled = true
+            $0.computerUseHelperConsentID = UUID()
+        }
+        return original
+    }
+
+    private func cleanUpComputerUseHelperFixture(_ fixture: Fixture) {
+        if let grant = fixture.session.computerUseParentGrant {
+            AppDomainRuntimeComposition.computerUseHelper.revoke(grant)
+            fixture.session.computerUseParentGrant = nil
+        }
+        fixture.session.saveDebounceTask?.cancel()
+    }
+
+    func testComputerUseHelperArmingUsesHelperRuntimePreflightDespiteDirectRuntimeRejection() async {
+        let settings = GlobalSettingsStore.shared
+        let original = enableComputerUseHelperPolicyForTest()
+        var directPreflightCalls = 0
+        var helperPreflightCalls = 0
+        let fixture = makeFixture(
+            restored: true,
+            [],
+            runtimePreflight: {
+                directPreflightCalls += 1
+                return "direct runtime unavailable"
+            },
+            helperRuntimePreflight: {
+                helperPreflightCalls += 1
+                return nil
+            },
+            freshSession: true,
+            shouldManageCodexTooling: false
+        )
+        defer {
+            settings.scalarPreferences = original
+            cleanUpComputerUseHelperFixture(fixture)
+        }
+        fixture.session.selectedAgent = .claudeCode
+        fixture.session.permissionProfile = .providerOverride(.codex(.autoReview))
+
+        let message = await fixture.viewModel.armComputerUseHelperForLocalUser(fixture.session, confirmOptIn: { true })
+
+        XCTAssertNil(message)
+        XCTAssertNotNil(fixture.session.computerUseParentGrant)
+        XCTAssertEqual(directPreflightCalls, 0, "Helper admission must not consult the direct configured-runtime preflight")
+        XCTAssertEqual(helperPreflightCalls, 1)
+    }
+
+    func testComputerUseHelperRuntimeRejectionPrecedesOptInAndGrant() async {
+        let settings = GlobalSettingsStore.shared
+        let original = enableComputerUseHelperPolicyForTest()
+        let helperMessage = CodexComputerUseWorkflow.helperRuntimeRequirementMessage
+        var directPreflightCalls = 0
+        var helperPreflightCalls = 0
+        var optInRequests = 0
+        let fixture = makeFixture(
+            restored: true,
+            [],
+            runtimePreflight: {
+                directPreflightCalls += 1
+                return nil
+            },
+            helperRuntimePreflight: {
+                helperPreflightCalls += 1
+                return helperMessage
+            },
+            freshSession: true,
+            shouldManageCodexTooling: false
+        )
+        defer {
+            settings.scalarPreferences = original
+            cleanUpComputerUseHelperFixture(fixture)
+        }
+        fixture.session.selectedAgent = .claudeCode
+        fixture.session.permissionProfile = .providerOverride(.codex(.autoReview))
+
+        let message = await fixture.viewModel.armComputerUseHelperForLocalUser(fixture.session, confirmOptIn: {
+            optInRequests += 1
+            return true
+        })
+
+        XCTAssertEqual(message, helperMessage)
+        XCTAssertNil(fixture.session.computerUseParentGrant)
+        XCTAssertEqual(optInRequests, 0, "Runtime rejection must happen before consent or opt-in UX")
+        XCTAssertEqual(directPreflightCalls, 0, "Helper rejection must come from the helper preflight, not the direct runtime")
+        XCTAssertEqual(helperPreflightCalls, 1)
     }
 
     func testLocalComputerUseComposerFirstSendArmsOnlyFreshDestinationAndStartsProvider() async throws {

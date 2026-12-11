@@ -2874,6 +2874,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             testCodexHookApprovalSettingsProvider: (any CodexHookApprovalSettingsProviding)? = nil,
             testCodexComputerUseRuntimeUnavailableMessage: @escaping () -> String? = { nil },
             testCodexComputerUseRuntimePreflight: (() async -> String?)? = nil,
+            testCodexComputerUseHelperRuntimePreflight: (() async -> String?)? = { nil },
             testCodexComputerUseCompanionReady: @escaping () -> Bool = { CodexNativeSessionController.computerUseClientPath() != nil },
             testCodexComputerUseReservedEntryExists: @escaping () -> Bool = { CodexNativeSessionController.hasReservedComputerUseEntry(MCPIntegrationHelper.codexMCPServerEntries()) },
             testCodexCapabilitiesForLaunch: @escaping (_ isMCPRelated: Bool) -> CodexCapabilitySettings = { _ in .disabled },
@@ -2951,6 +2952,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 codexCapabilitiesForLaunch: testCodexCapabilitiesForLaunch,
                 computerUseRuntimeUnavailableMessage: testCodexComputerUseRuntimeUnavailableMessage,
                 computerUseRuntimePreflight: testCodexComputerUseRuntimePreflight,
+                computerUseHelperRuntimePreflight: testCodexComputerUseHelperRuntimePreflight,
                 computerUseCompanionReady: testCodexComputerUseCompanionReady,
                 computerUseReservedEntryExists: testCodexComputerUseReservedEntryExists,
                 authRecovery: testCodexManagedAuthRecovery ?? CodexManagedAuthRecoveryService.shared,
@@ -3787,7 +3789,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 && session.computerUseParentIdentity == identity && session.computerUseParentRequestID == requestID
                 && session.operationAdmissionFailureMessage == nil
         }
-        let runtimeMessage = await codexCoordinator.computerUseRuntimeRequirementMessage()
+        let runtimeMessage = await codexCoordinator.computerUseHelperRuntimeRequirementMessage()
         guard current() else { return ComputerUseHelperCoordinator.withdrawnMessage }
         if let runtimeMessage { return runtimeMessage }
         let accepted = if let confirmOptIn { await confirmOptIn() } else { await presentComputerUseOptIn(forHelper: true) }

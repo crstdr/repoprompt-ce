@@ -2117,11 +2117,7 @@ final class CodexNativeSessionController {
                 #endif
                 throw error
             }
-            let hasVerifiedHelperRuntime: Bool = if case .bundled = runtime.source {
-                runtime.version == .init(major: 0, minor: 170, patch: 0)
-            } else {
-                false
-            }
+            let hasVerifiedHelperRuntime = CodexComputerUseWorkflow.isVerifiedHelperRuntime(runtime)
             // The helper's config/resume seal is verified only for the bundled runtime.
             guard options.computerUseHelperProfile == nil || hasVerifiedHelperRuntime else {
                 throw CodexAppServerClient.ClientError.executableUnavailable(ComputerUseHelperCoordinator.unavailableMessage)

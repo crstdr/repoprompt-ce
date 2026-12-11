@@ -75,6 +75,7 @@ final class AgentSessionPayloadWriterTests: XCTestCase {
             codexControllerFactory: { _, _, _, _, _, _, _, _, _ in fatalError("Restoring intent must not launch Codex") },
             connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
             shouldManageCodexTooling: false, computerUseRuntimeUnavailableMessage: { nil },
+            computerUseHelperRuntimePreflight: { nil },
             computerUseCompanionReady: { true }, computerUseReservedEntryExists: { false }, codexHookApprovalSettings: settings
         )
         for scenario in Scenario.allCases {
@@ -150,6 +151,68 @@ final class AgentSessionPayloadWriterTests: XCTestCase {
                 XCTAssertNil(session.computerUseParentGrant, "Readiness cannot replay a consumed intent")
             }
             session.saveDebounceTask?.cancel()
+        }
+    }
+
+    func testRememberedComputerUseRestorePreflightRoutesDirectAndHelperChecksIndependently() async throws {
+        let settings = GlobalSettingsStore.shared
+        let original = settings.scalarPreferences
+        defer { settings.scalarPreferences = original }
+        settings.updateAgentModeScalar(commit: false) {
+            $0.computerUseMasterEnabled = true
+            $0.codexComputerUseEnabled = true
+            $0.computerUseSubagentEnabled = true
+            $0.computerUseHelperConsentID = UUID()
+        }
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let directMessages: [String?] = [nil, "direct runtime unavailable"]
+        let helperMessages: [String?] = [nil, "helper runtime unavailable"]
+
+        for intent in [AgentSession.ComputerUseIntent.codexPromptingOnly, .helperPromptingOnly] {
+            for directMessage in directMessages {
+                for helperMessage in helperMessages {
+                    var persisted = fixture.payload
+                    persisted.computerUseIntent = intent
+                    persisted.computerUseHelperConsentID = intent == .helperPromptingOnly ? settings.computerUseHelperConsentID : nil
+                    var directCalls = 0
+                    var helperCalls = 0
+                    let codex = CodexAgentModeCoordinator(
+                        windowID: 1,
+                        runtimeWorkspacePathsProvider: { _ in .uniform(nil) },
+                        codexControllerFactory: { _, _, _, _, _, _, _, _, _ in
+                            fatalError("Restore preflight must not launch Codex")
+                        },
+                        connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
+                        shouldManageCodexTooling: false,
+                        computerUseRuntimeUnavailableMessage: { nil },
+                        computerUseRuntimePreflight: {
+                            directCalls += 1
+                            return directMessage
+                        },
+                        computerUseHelperRuntimePreflight: {
+                            helperCalls += 1
+                            return helperMessage
+                        },
+                        computerUseCompanionReady: { true },
+                        computerUseReservedEntryExists: { false },
+                        codexHookApprovalSettings: settings
+                    )
+
+                    let preflight = await AgentSessionHydrationRuntime.preflightComputerUseRestore(
+                        for: persisted,
+                        workspace: fixture.workspace,
+                        codex: codex
+                    )
+
+                    let expectedDirectCalls = intent == .codexPromptingOnly ? 1 : 0
+                    let expectedHelperCalls = intent == .helperPromptingOnly ? 1 : 0
+                    let expectedPassed = intent == .codexPromptingOnly ? directMessage == nil : helperMessage == nil
+                    XCTAssertEqual(preflight?.passed, expectedPassed, "intent=\(intent), direct=\(String(describing: directMessage)), helper=\(String(describing: helperMessage))")
+                    XCTAssertEqual(directCalls, expectedDirectCalls, "intent=\(intent) must use only its owning runtime preflight")
+                    XCTAssertEqual(helperCalls, expectedHelperCalls, "intent=\(intent) must use only its owning runtime preflight")
+                }
+            }
         }
     }
 

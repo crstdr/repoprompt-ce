@@ -310,6 +310,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     private let codexCapabilitiesForLaunch: (_ isMCPRelated: Bool) -> CodexCapabilitySettings
     private let computerUseRuntimeUnavailableMessage: () -> String?
     private let computerUseRuntimePreflight: () async -> String?
+    private let computerUseHelperRuntimePreflight: () async -> String?
     private let computerUseCompanionReady: () -> Bool
     private let computerUseReservedEntryExists: () -> Bool
     private let connectionPolicyInstaller: ConnectionPolicyInstaller
@@ -457,6 +458,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         codexCapabilitiesForLaunch: @escaping (_ isMCPRelated: Bool) -> CodexCapabilitySettings = { _ in .disabled },
         computerUseRuntimeUnavailableMessage: (() -> String?)? = nil,
         computerUseRuntimePreflight: (() async -> String?)? = nil,
+        computerUseHelperRuntimePreflight: (() async -> String?)? = nil,
         computerUseCompanionReady: @escaping () -> Bool = { CodexNativeSessionController.computerUseClientPath() != nil },
         computerUseReservedEntryExists: @escaping () -> Bool = { CodexNativeSessionController.hasReservedComputerUseEntry(MCPIntegrationHelper.codexMCPServerEntries()) },
         authRecovery: any CodexManagedAuthRecovering = CodexManagedAuthRecoveryService.shared,
@@ -489,6 +491,9 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         } else {
             self.computerUseRuntimeUnavailableMessage = { CodexComputerUseWorkflow.configuredRuntimeUnavailableMessage }
             self.computerUseRuntimePreflight = computerUseRuntimePreflight ?? { await CodexComputerUseWorkflow.checkConfiguredRuntimeRequirement() }
+        }
+        self.computerUseHelperRuntimePreflight = computerUseHelperRuntimePreflight ?? {
+            await CodexComputerUseWorkflow.checkHelperRuntimeRequirement()
         }
         self.computerUseCompanionReady = computerUseCompanionReady
         self.computerUseReservedEntryExists = computerUseReservedEntryExists
@@ -2022,6 +2027,10 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
 
     func computerUseRuntimeRequirementMessage() async -> String? {
         await computerUseRuntimePreflight()
+    }
+
+    func computerUseHelperRuntimeRequirementMessage() async -> String? {
+        await computerUseHelperRuntimePreflight()
     }
 
     private func computerUseAdmissionMessage(

@@ -319,9 +319,15 @@ final class CodexRuntimeAuthorityTests: XCTestCase {
             ).get()
         }
 
-        XCTAssertEqual(try resolve(bundledSnapshot).executableURL, bundledExecutable)
+        let bundledRuntime = try resolve(bundledSnapshot)
+        XCTAssertEqual(bundledRuntime.executableURL, bundledExecutable)
+        XCTAssertEqual(bundledRuntime.source, .bundled(target: "aarch64-apple-darwin"))
+        XCTAssertEqual(bundledRuntime.version, CodexRuntimeAuthority.bundledVersion)
         XCTAssertEqual(try resolve(localSnapshot).executableURL, selected)
-        XCTAssertEqual(try resolve(bundledAgainSnapshot).executableURL, bundledExecutable)
+        let bundledAgainRuntime = try resolve(bundledAgainSnapshot)
+        XCTAssertEqual(bundledAgainRuntime.executableURL, bundledExecutable)
+        XCTAssertEqual(bundledAgainRuntime.source, .bundled(target: "aarch64-apple-darwin"))
+        XCTAssertEqual(bundledAgainRuntime.version, CodexRuntimeAuthority.bundledVersion)
     }
 
     func testDefaultsMigrationFeedsIsolatedLaunchSnapshotForBundledAndExternalSelections() throws {
