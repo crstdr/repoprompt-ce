@@ -1175,9 +1175,11 @@ extension AgentSessionLinkExecutionRuntime {
         )
         // A message may have been stripped after acquisition while another basis still admits.
         // Only the receipt actually released to transport can supply message failure evidence.
+        let effectiveID = agentSessionLinkEffectiveDispatchID(for: session, dispatchID: dispatchID)
         if sessions[session.tabID] === session,
            var attempt = session.oversight.pendingAutoWake,
-           dispatchID == .autoWake(wakeID: attempt.wakeID), attempt.phase == .dispatching,
+           effectiveID == .autoWake(wakeID: attempt.wakeID), attempt.phase == .dispatching,
+           let finalized, finalized.dispatchID == effectiveID, finalized.observerEndpoint == attempt.observerEndpoint,
            let fingerprint = attempt.attemptedFingerprint
         {
             let releasedOccurrences = released.claim?.passive?.receipt.deliveredOverseerMessageOccurrences ?? []
