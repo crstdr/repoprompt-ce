@@ -229,4 +229,86 @@ final class AgentSessionLinkToolCardPresentationTests: XCTestCase {
         XCTAssertEqual(ToolCardRouter.callSubtitle(for: "agent_session_link", argsJSON: #"{"op":"list"}"#), "list")
         XCTAssertNil(ToolCardRouter.callSubtitle(for: "agent_session_link", argsJSON: "invalid"))
     }
+
+    func testSingleTargetSubtitleSegmentsMakeOnlyTheNameLink() throws {
+        let presentation = try XCTUnwrap(AgentSessionLinkCardPresentation.build(
+            argsJSON: #"{"op":"send","session_id":"\#(firstID)"}"#
+        ))
+        let segments = presentation.subtitleSegments(displayName: "  Lane A  ")
+
+        XCTAssertEqual(segments.plainText, "send ·")
+        let link = try XCTUnwrap(segments.link)
+        XCTAssertEqual(link.sessionID, firstID)
+        XCTAssertEqual(link.label, "Lane A")
+        XCTAssertEqual(presentation.subtitle(displayName: "  Lane A  "), "send · Lane A")
+    }
+
+    func testSingleTargetSubtitleSegmentFallsBackToShortIdentifier() throws {
+        let presentation = try XCTUnwrap(AgentSessionLinkCardPresentation.build(
+            argsJSON: #"{"op":"send","session_id":"\#(firstID)"}"#
+        ))
+        for displayName in [nil, "   "] {
+            let link = try XCTUnwrap(presentation.subtitleSegments(displayName: displayName).link)
+            XCTAssertEqual(link.sessionID, firstID)
+            XCTAssertEqual(link.label, AgentMonitorSessionIDFormatter.short(firstID))
+        }
+    }
+
+    func testSubtitleSegmentsStayPlainWithoutASingleTarget() throws {
+        let multi = try XCTUnwrap(AgentSessionLinkCardPresentation.build(
+            argsJSON: #"{"op":"wait","session_ids":["\#(firstID)","\#(secondID)"]}"#
+        ))
+        let multiSegments = multi.subtitleSegments(displayName: "Lane A")
+        XCTAssertNil(multiSegments.link)
+        XCTAssertEqual(multiSegments.plainText, "wait · Lane A (+1)")
+
+        let pendingCreate = try XCTUnwrap(AgentSessionLinkCardPresentation.build(
+            argsJSON: #"{"op":"create_lane","session_name":"Proposed"}"#
+        ))
+        let createSegments = pendingCreate.subtitleSegments()
+        XCTAssertNil(createSegments.link)
+        XCTAssertEqual(createSegments.plainText, "create_lane · Proposed")
+
+        let targetless = try XCTUnwrap(AgentSessionLinkCardPresentation.build(argsJSON: #"{"op":"list"}"#))
+        let targetlessSegments = targetless.subtitleSegments()
+        XCTAssertNil(targetlessSegments.link)
+        XCTAssertEqual(targetlessSegments.plainText, "list")
+    }
+
+    func testCreateLaneLinkUsesReceiptNameAndLiveRename() throws {
+        let completed = try XCTUnwrap(AgentSessionLinkCardPresentation.build(
+            argsJSON: #"{"op":"create_lane","session_name":"Proposed"}"#,
+            resultJSON: #"{"structuredContent":{"result":"created","session_id":"\#(firstID)","session_name":"Actual"}}"#
+        ))
+        let initialLink = try XCTUnwrap(completed.subtitleSegments().link)
+        XCTAssertEqual(initialLink.label, "Actual")
+
+        let renamedLink = try XCTUnwrap(completed.subtitleSegments(displayName: "Renamed").link)
+        XCTAssertEqual(renamedLink.label, "Renamed")
+
+        let blankLiveNameLink = try XCTUnwrap(completed.subtitleSegments(displayName: "  ").link)
+        XCTAssertEqual(blankLiveNameLink.label, "Actual")
+    }
+
+    func testSubtitleLinkTooltipAndAccessibilityStrings() throws {
+        let presentation = try XCTUnwrap(AgentSessionLinkCardPresentation.build(
+            argsJSON: #"{"op":"send","session_id":"\#(firstID)"}"#
+        ))
+        let link = try XCTUnwrap(presentation.subtitleSegments(displayName: "Lane A").link)
+
+        XCTAssertEqual(link.tooltip, "Open session “Lane A” (\(firstID.uuidString))")
+        XCTAssertEqual(link.accessibilityLabel, "Open linked agent session Lane A")
+        XCTAssertEqual(link.accessibilityValue, "Session ID \(firstID.uuidString)")
+    }
+
+    func testSubtitleLinkTreatsLiteralSeparatorAndMarkdownCharactersAsPlainText() throws {
+        let presentation = try XCTUnwrap(AgentSessionLinkCardPresentation.build(
+            argsJSON: #"{"op":"send","session_id":"\#(firstID)"}"#
+        ))
+        let label = "Alpha · *Beta*"
+        let segments = presentation.subtitleSegments(displayName: label)
+
+        XCTAssertEqual(segments.link?.label, label)
+        XCTAssertEqual(presentation.subtitle(displayName: label), "send · \(label)")
+    }
 }

@@ -61,6 +61,7 @@ extension ToolCardContainer where Content == ToolMarkdownExpandedContent {
         title: String,
         detailText: String? = nil,
         subtitle: String?,
+        subtitleAccessory: AnyView? = nil,
         status: ToolCardStatus,
         item: AgentChatItem,
         headerTrailingView: AnyView? = nil,
@@ -73,6 +74,7 @@ extension ToolCardContainer where Content == ToolMarkdownExpandedContent {
             title: title,
             detailText: detailText,
             subtitle: subtitle,
+            subtitleAccessory: subtitleAccessory,
             status: status,
             timestamp: item.timestamp,
             headerTrailingView: headerTrailingView,
@@ -93,6 +95,7 @@ struct ToolCardContainer<Content: View>: View {
     let headerStatusText: String?
     let detailText: String?
     let subtitle: String?
+    let subtitleAccessory: AnyView?
     let status: ToolCardStatus
     let timestamp: Date?
     let showsTimestamp: Bool
@@ -118,6 +121,7 @@ struct ToolCardContainer<Content: View>: View {
         headerStatusText: String? = nil,
         detailText: String? = nil,
         subtitle: String? = nil,
+        subtitleAccessory: AnyView? = nil,
         status: ToolCardStatus = .neutral,
         timestamp: Date? = nil,
         showsTimestamp: Bool = true,
@@ -137,6 +141,7 @@ struct ToolCardContainer<Content: View>: View {
         self.headerStatusText = headerStatusText
         self.detailText = detailText
         self.subtitle = subtitle
+        self.subtitleAccessory = subtitleAccessory
         self.status = status
         self.timestamp = timestamp
         self.showsTimestamp = showsTimestamp
@@ -175,7 +180,7 @@ struct ToolCardContainer<Content: View>: View {
             // Header row (always visible - serves as 1-line summary when collapsed)
             // Entire row is clickable to expand/collapse when expandable
             if isExpandable {
-                if headerTrailingView == nil {
+                if headerTrailingView == nil, subtitleAccessory == nil {
                     Button(action: toggleExpansion) {
                         headerRow
                     }
@@ -207,11 +212,31 @@ struct ToolCardContainer<Content: View>: View {
     private var expandableHeaderRowWithTrailingControl: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 6) {
-                Button(action: toggleExpansion) {
-                    headerLeadingContent
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                if let subtitleAccessory {
+                    HStack(spacing: 4) {
+                        Button(action: toggleExpansion) {
+                            headerLeadingContent
+                        }
+                        .buttonStyle(.plain)
+
+                        subtitleAccessory
+
+                        Button(action: toggleExpansion) {
+                            Color.clear
+                                .frame(maxWidth: .infinity)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityHidden(true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    Button(action: toggleExpansion) {
+                        headerLeadingContent
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
 
                 toolCardHeaderTrailing(headerTrailingView, showsTimestamp: showsTimestamp, timestamp: timestamp)
             }
@@ -229,8 +254,16 @@ struct ToolCardContainer<Content: View>: View {
     private var headerRow: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 6) {
-                headerLeadingContent
-                Spacer()
+                if let subtitleAccessory {
+                    HStack(spacing: 4) {
+                        headerLeadingContent
+                        subtitleAccessory
+                        Spacer()
+                    }
+                } else {
+                    headerLeadingContent
+                    Spacer()
+                }
 
                 toolCardHeaderTrailing(headerTrailingView, showsTimestamp: showsTimestamp, timestamp: timestamp)
             }
@@ -287,6 +320,7 @@ struct StaticToolCardContainer<Content: View>: View {
     let iconColor: Color
     let title: String
     let subtitle: String?
+    let subtitleAccessory: AnyView?
     let status: ToolCardStatus
     let timestamp: Date?
     let showsTimestamp: Bool
@@ -301,6 +335,7 @@ struct StaticToolCardContainer<Content: View>: View {
         iconColor: Color = .orange,
         title: String,
         subtitle: String? = nil,
+        subtitleAccessory: AnyView? = nil,
         status: ToolCardStatus = .neutral,
         timestamp: Date? = nil,
         showsTimestamp: Bool = true,
@@ -312,6 +347,7 @@ struct StaticToolCardContainer<Content: View>: View {
         self.iconColor = iconColor
         self.title = title
         self.subtitle = subtitle
+        self.subtitleAccessory = subtitleAccessory
         self.status = status
         self.timestamp = timestamp
         self.showsTimestamp = showsTimestamp
@@ -321,7 +357,7 @@ struct StaticToolCardContainer<Content: View>: View {
     }
 
     var body: some View {
-        if let onTap, headerTrailingView == nil {
+        if let onTap, headerTrailingView == nil, subtitleAccessory == nil {
             Button(action: onTap) {
                 cardBody
             }
@@ -371,12 +407,38 @@ struct StaticToolCardContainer<Content: View>: View {
     private func standardHeaderRow(tappableLeadingAction: (() -> Void)?) -> some View {
         HStack(spacing: 6) {
             if let tappableLeadingAction {
-                HStack(spacing: 6) {
+                if let subtitleAccessory {
+                    HStack(spacing: 4) {
+                        Button(action: tappableLeadingAction) {
+                            headerLeadingContent
+                        }
+                        .buttonStyle(.plain)
+
+                        subtitleAccessory
+
+                        Button(action: tappableLeadingAction) {
+                            Color.clear
+                                .frame(maxWidth: .infinity)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityHidden(true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    HStack(spacing: 6) {
+                        headerLeadingContent
+                        Spacer()
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture(perform: tappableLeadingAction)
+                }
+            } else if let subtitleAccessory {
+                HStack(spacing: 4) {
                     headerLeadingContent
+                    subtitleAccessory
                     Spacer()
                 }
-                .contentShape(Rectangle())
-                .onTapGesture(perform: tappableLeadingAction)
             } else {
                 headerLeadingContent
                 Spacer()
