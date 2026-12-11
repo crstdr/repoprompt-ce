@@ -22,6 +22,10 @@ struct AgentStatusPillsRow: View {
     var setAutoEdit: ((Bool) -> Void)?
     var selectWorkflow: ((AgentWorkflowDefinition?) -> Void)?
 
+    static func showsRepromptButton(_ props: AgentRepromptPillProps, in shownButtons: Set<OptionalToolbarButton>) -> Bool {
+        OptionalToolbarButton.reprompt.isVisible(in: shownButtons, activeOrBusy: props.enabledIntent || props.isPreparing)
+    }
+
     private var snapshot: AgentStatusPillsSnapshot {
         statusPillsUI.snapshot
     }
@@ -115,7 +119,7 @@ struct AgentStatusPillsRow: View {
             }
 
             if let agentModeVM, !subject.isDraft {
-                if OptionalToolbarButton.reprompt.isVisible(in: shownButtons, activeOrBusy: snapshot.reprompt.enabledIntent || snapshot.reprompt.isPreparing) {
+                if Self.showsRepromptButton(snapshot.reprompt, in: shownButtons) {
                     AgentRepromptPill(
                         props: snapshot.reprompt,
                         viewModel: agentModeVM,

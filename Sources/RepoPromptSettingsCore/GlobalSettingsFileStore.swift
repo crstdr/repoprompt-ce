@@ -285,7 +285,12 @@ package final class GlobalSettingsFileStore: GlobalSettingsFileStoring {
                     }
                     observedGeneration = .missing
                     let document = defaultDocument(freshProfile: true)
-                    try saveLocked(document)
+                    do {
+                        try saveLocked(document)
+                    } catch where blockReason == .saveFailed {
+                        // Keep the confirmed-absent candidate for an explicit retry.
+                        // The observed generation remains missing, so retry cannot overwrite another writer.
+                    }
                     return document
                 }
                 do {

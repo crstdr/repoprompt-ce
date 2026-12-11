@@ -135,7 +135,7 @@ extension AgentModeViewModel {
         updateRepromptPreferences { $0.agentRepromptIncludesRecentChat = enabled ? nil : false }
     }
 
-    private func repromptAutomaticRecipient(for model: AIModel) -> String {
+    func repromptAutomaticRecipient(for model: AIModel) -> String {
         let route = ClaudeCodeAIModelCatalog.compatibleBackendDescriptor(for: model).map { String(describing: $0.backendID) }
             ?? String(describing: model.providerType)
         return route + (repromptIncludesRecentChat ? ".recent-chat" : ".no-chat")

@@ -2810,6 +2810,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
 
         setupObservers()
+        observeRepromptModelCatalog()
         modelRouterRuntime?.objectWillChange
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.handleModelRouterRuntimeChanged() }
@@ -3002,6 +3003,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 activeAgentRunWaitDrain: testCodexActiveAgentRunWaitDrain
             )
             self.clearConsumedAttachmentsAfterProviderConsumption = clearConsumedAttachmentsAfterProviderConsumption
+            observeRepromptModelCatalog()
             installAdministrationComposition(runtimeSessionStore.administration)
             installWorktreeComposition(runtimeSessionStore.worktrees)
             installLegacyLinkExecution()
@@ -3871,8 +3873,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             .store(in: &cancellables)
     }
 
-    func observeRepromptModelCatalog(_ changes: AnyPublisher<[AIModel], Never>) {
-        changes
+    private func observeRepromptModelCatalog() {
+        // Refresh the status projection even when the pill is not mounted.
+        guard let promptManager else { return }
+        promptManager.$availableModels
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard let self else { return }
@@ -4001,9 +4005,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         ) { [weak workspaceManager] token in
             workspaceManager?.removeBeforeSaveListener(token)
         }
-
-        // Re-prompt availability belongs to the status projection, even when the pill is hidden.
-        observeRepromptModelCatalog(promptManager.$availableModels.eraseToAnyPublisher())
 
         if let apiSettingsViewModel = promptManager.apiSettingsViewModel {
             // Level-triggered: the current availability is replayed on subscription and

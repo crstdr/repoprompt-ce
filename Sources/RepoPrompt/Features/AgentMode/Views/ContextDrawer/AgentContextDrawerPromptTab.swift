@@ -603,9 +603,7 @@ struct AgentContextDrawerPromptTab: View, AgentContextDrawerModelRefreshing {
         case .some(.codeReview):
             "Review handoff with selected git diff context."
         case .some(.manual):
-            showCodeMapButtons
-                ? "Use the current manual File Tree, Code Map, Git, and Prompt controls."
-                : "Use the current manual File Tree, Git, and Prompt controls."
+            "Use the current manual File Tree, Code Map, Git, and Prompt settings."
         case .some(.diffFollowUp):
             "Git-focused follow-up context."
         case nil:

@@ -13,6 +13,27 @@ final class OptionalToolbarSettingsTests: XCTestCase {
         }
     }
 
+    func testRetryOfFailedFirstSavePersistsHiddenDefaults() throws {
+        try withFile { url in
+            var writes = 0
+            let fileStore = GlobalSettingsFileStore(fileURL: url, atomicWriter: { bytes, destination in
+                writes += 1
+                if writes == 1 { throw CocoaError(.fileWriteNoPermission) }
+                try bytes.write(to: destination, options: .atomic)
+            })
+            let store = GlobalSettingsStore(fileStore: fileStore)
+            XCTAssertEqual(writes, 1)
+            XCTAssertEqual(store.persistenceBlockReason, .saveFailed)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+            XCTAssertTrue(store.shownOptionalToolbarButtons.isEmpty)
+            XCTAssertTrue(store.retryBlockedPersistenceSave())
+            XCTAssertEqual(writes, 2)
+            let reopened = GlobalSettingsStore(fileStore: GlobalSettingsFileStore(fileURL: url))
+            XCTAssertNil(reopened.persistenceBlockReason)
+            XCTAssertTrue(reopened.shownOptionalToolbarButtons.isEmpty)
+        }
+    }
+
     func testLegacyPartialAndIndependentChangesPersistWithoutNoOpWrite() throws {
         try withFile { url in
             var writeCount = 0
