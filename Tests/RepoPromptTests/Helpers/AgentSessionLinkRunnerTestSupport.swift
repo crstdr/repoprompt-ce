@@ -196,7 +196,10 @@ final class AgentSessionLinkRunnerHarness {
     var forcedAutoWakeID: UUID?
     /// Fake exact-returned support at reservation and final provider handoff.
     var routineQuietCheckIn = false
+    /// Explicit opt-in for harness-backed overseer message proof and release (fail-closed by default).
+    var allowsOverseerMessages = false
     private(set) var physicalNotAttemptedCount = 0
+    private(set) var recoverUnwrittenProviderSwitchCount = 0
     var beforeProviderInputProof: (() async -> Void)?
     var providerInputReleaseOverride: (() -> AgentSessionLinkProviderInputRelease.ReleasedDispatchContext)?
     var pendingHandoffSendOutcome: ((AgentTabSession, Bool) -> Void)?
@@ -391,21 +394,32 @@ final class AgentSessionLinkRunnerHarness {
                         harnessBox?.acceptedClaims.append(claim)
                     }
                 },
+                recoverUnwrittenProviderSwitch: { _, _ in
+                    harnessBox?.recoverUnwrittenProviderSwitchCount += 1
+                },
                 proveAgentSessionLinkProviderInput: { session, claim in
                     await harnessBox?.beforeProviderInputProof?()
                     if let host = harnessBox?.localInputFixture?.viewModel ?? sessionLinkHost {
                         return await host.linkExecutionRuntime.agentSessionLinkProveProviderInput(for: session, claim: claim)
                     }
-                    return await AgentSessionLinkProviderInputRelease.prove(claim) { _ in false }
+                    let allowMessages = await MainActor.run { harnessBox?.allowsOverseerMessages ?? false }
+                    return await AgentSessionLinkProviderInputRelease.prove(
+                        claim,
+                        overseerMessageProof: { _ in allowMessages }
+                    ) { _ in false }
                 },
                 handoffAgentSessionLinkProviderInput: { session, dispatchID, claim, proof in
                     if let release = harnessBox?.providerInputReleaseOverride { return release() }
                     if let host = harnessBox?.localInputFixture?.viewModel ?? sessionLinkHost {
                         return host.linkExecutionRuntime.agentSessionLinkHandoffProviderInput(for: session, dispatchID: dispatchID, claim: claim, proof: proof)
                     }
+                    let allowMessages = MainActor.assumeIsolated { harnessBox?.allowsOverseerMessages ?? false }
                     return AgentSessionLinkProviderInputRelease.handoff(
                         original: claim,
                         proof: proof,
+                        allowsOverseerMessages: allowMessages,
+                        isOverseerMessageStillAuthorized: { _ in allowMessages },
+                        wakeClaimSupportsAdmission: { $0.passive != nil || $0.overseerMessage != nil || $0.routineQuietCheckIn },
                         current: {
                             guard let harnessBox else { return .nothingOwed }
                             let effectiveID = harnessBox.forcedAutoWakeID.map { AgentSessionLinkPromptDispatchID.autoWake(wakeID: $0) } ?? dispatchID
@@ -481,6 +495,11 @@ final class AgentSessionLinkRunnerHarness {
             expectedPIDPolicyArmer: { _ in true },
             policyClearer: { _ in }
         )
+    }
+
+    /// Publishes an explicit observer membership inventory, like the runtime bridge does.
+    func publishInventory(_ newInventory: AgentSessionLinkPromptInventory) {
+        inventory = newInventory
     }
 
     /// Publishes a new observer membership revision, like the runtime bridge does.

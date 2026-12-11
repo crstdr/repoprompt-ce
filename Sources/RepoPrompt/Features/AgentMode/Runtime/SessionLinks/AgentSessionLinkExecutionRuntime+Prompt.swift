@@ -847,6 +847,8 @@ extension AgentSessionLinkExecutionRuntime {
             locationLabelsByReference: locationLabelsByReference,
             allowsClaimlessAutoWake: periodicAttempt != nil,
             routineQuietCheckIn: routineQuietCheckIn && allowsQuietCheckIn,
+            requiredOverseerMessageOccurrence: requiredOverseerMessageOccurrence(for: session, autoWakeID: effectiveID.autoWakeID),
+            allowsOverseerMessages: !session.isExcludedFromOverseerMessages,
             decorateLocalInputs: { baseline in
                 #if DEBUG
                     if let decorate = self.test_agentSessionLinkLocalInputDecoration { return decorate(baseline) }
@@ -995,6 +997,21 @@ extension AgentSessionLinkExecutionRuntime {
                 if let managedProof = self.test_agentSessionLinkManagedMetadataProof { return await managedProof(observer, requirements) }
             #endif
             return await AgentSessionLinkRuntimeBridge.shared.proveManagedMetadata(observer: observer, requirements: requirements)
+        }, overseerMessageProof: { message in
+            guard self.sessions[session.tabID] === session,
+                  !session.isExcludedFromOverseerMessages
+            else { return false }
+            #if DEBUG
+                if let overseerProof = self.test_agentSessionLinkOverseerMessageProof {
+                    return await overseerProof(message) && !session.isExcludedFromOverseerMessages
+                }
+            #endif
+            let active = await AgentSessionLinkRuntimeBridge.shared.proveOverseerMessageLinkActive(
+                observer: message.observerEndpoint,
+                reference: message.reference,
+                source: message.sourceEndpoint
+            )
+            return active && self.sessions[session.tabID] === session && !session.isExcludedFromOverseerMessages
         }) { decoration in
             guard let observer = claim?.observerEndpoint,
                   self.sessions[session.tabID] === session else { return false }
@@ -1087,6 +1104,13 @@ extension AgentSessionLinkExecutionRuntime {
         } ?? claim
         let released = AgentSessionLinkProviderInputRelease.handoff(
             original: finalized, proof: proof,
+            allowsOverseerMessages: sessions[session.tabID] === session && !session.isExcludedFromOverseerMessages,
+            isOverseerMessageStillAuthorized: { message in
+                self.overseerMessageLinkStillAuthorized(message, for: session)
+            },
+            wakeClaimSupportsAdmission: { candidate in
+                self.agentSessionLinkWakeClaimSupportsAdmission(candidate, for: session)
+            },
             current: { self.agentSessionLinkPromptClaimOutcome(for: session, dispatchID: dispatchID) },
             isPending: { self.agentSessionLinkPromptClaimStore.isPending($0) },
             consume: { decoration in
@@ -1125,8 +1149,72 @@ extension AgentSessionLinkExecutionRuntime {
         let isCurrent = claim.map {
             agentSessionLinkCanReuseAcceptedPromptClaim($0, for: session, dispatchID: $0.dispatchID)
         } ?? false
+        let allowsOverseerMessages = sessions[session.tabID] === session && !session.isExcludedFromOverseerMessages
         return AgentSessionLinkProviderInputRelease.handoffAcceptedReplay(
-            claim, proof: proof, isCurrent: isCurrent, requiresLaneBatch: requiresLaneBatch
+            claim, proof: proof, isCurrent: isCurrent, requiresLaneBatch: requiresLaneBatch,
+            allowsOverseerMessages: allowsOverseerMessages,
+            isOverseerMessageStillAuthorized: { message in
+                self.overseerMessageLinkStillAuthorized(message, for: session)
+            },
+            wakeClaimSupportsAdmission: { candidate in
+                self.agentSessionLinkWakeClaimSupportsAdmission(
+                    candidate,
+                    for: session,
+                    isAcceptedReplay: true,
+                    overseerMessageWasStripped: claim?.overseerMessage != nil && candidate.overseerMessage == nil
+                )
+            }
+        )
+    }
+
+    private func overseerMessageLinkStillAuthorized(
+        _ message: AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent,
+        for session: TabSession
+    ) -> Bool {
+        guard commands.isAvailable(),
+              sessions[session.tabID] === session,
+              !session.isExcludedFromOverseerMessages,
+              let context = agentSessionLinkPromptContext(for: session),
+              context.epoch.allowsSupplement,
+              context.epoch.endpoint == message.observerEndpoint
+        else {
+            return false
+        }
+        return context.inventory.items.contains {
+            $0.targetSessionID == message.sourceEndpoint.sessionID && $0.reference == message.reference
+        }
+    }
+
+    func requiredOverseerMessageOccurrence(
+        for session: TabSession,
+        autoWakeID: UUID?
+    ) -> AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity? {
+        guard let autoWakeID,
+              let attempt = session.oversight.pendingAutoWake,
+              attempt.wakeID == autoWakeID
+        else { return nil }
+        return attempt.requiredOverseerMessageOccurrence
+    }
+
+    /// Actual bounded rendered size of the next eligible pending overseer message for `session`,
+    /// or `0` when none is pending or Computer Use excludes messages. Shares selection with
+    /// `AgentSessionLinkPrompts.rendered(_:)`.
+    func pendingOverseerMessageRenderedBytes(
+        for session: TabSession,
+        requiredOccurrence: AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity? = nil
+    ) -> Int {
+        guard !session.isExcludedFromOverseerMessages,
+              let context = agentSessionLinkPromptContext(for: session),
+              let passive = context.passiveNotices,
+              passive.isEnabled, passive.isDeliverable,
+              let selected = AgentSessionLinkPrompts.selectedOverseerMessage(
+                  in: passive,
+                  requiredOccurrence: requiredOccurrence
+              )
+        else { return 0 }
+        return min(
+            AgentSessionLinkPrompts.overseerMessageBlock(selected).utf8.count,
+            AgentSessionLinkPrompts.maximumOverseerMessageRenderedBytes
         )
     }
 
