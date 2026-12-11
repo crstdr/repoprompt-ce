@@ -152,6 +152,7 @@ extension AgentModeViewModel {
         let resolution = repromptModelResolution(configured: configured)
         let model = resolution.model
         return .init(
+            enabledIntent: repromptEnabled,
             isOn: repromptEnabled && (model.map { repromptCanRewriteOnSend(model: $0) } ?? true),
             isAvailable: model != nil, isPreparing: repromptOperation?.phase.isStreaming == true,
             modelDisplayName: model?.displayName ?? "Choose a model", unavailableReason: resolution.unavailableReason,

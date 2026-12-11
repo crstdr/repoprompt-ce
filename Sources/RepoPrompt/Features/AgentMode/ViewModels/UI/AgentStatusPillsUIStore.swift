@@ -33,6 +33,7 @@ struct AgentAutoEffortPillProps: Equatable {
 }
 
 struct AgentRepromptPillProps: Equatable {
+    var enabledIntent = false
     var isOn = false
     var isAvailable = false
     var isPreparing = false

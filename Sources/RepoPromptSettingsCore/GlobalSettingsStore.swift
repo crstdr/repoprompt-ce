@@ -138,15 +138,15 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
 
     private let optionalToolbarButtonsSubject = PassthroughSubject<Set<OptionalToolbarButton>, Never>()
 
-    package var optionalToolbarButtonChanges: AnyPublisher<Set<OptionalToolbarButton>, Never> {
-        optionalToolbarButtonsSubject.prepend(shownOptionalToolbarButtons).eraseToAnyPublisher()
-    }
+    package private(set) lazy var optionalToolbarButtonChanges = optionalToolbarButtonsSubject.eraseToAnyPublisher()
 
     package var scalarPreferences = GlobalScalarPreferences() {
         didSet {
-            let shownButtons = shownOptionalToolbarButtons
-            if shownButtons != Self.shownOptionalToolbarButtons(in: oldValue) {
-                optionalToolbarButtonsSubject.send(shownButtons)
+            if scalarPreferences.ui != oldValue.ui {
+                let shownButtons = shownOptionalToolbarButtons
+                if shownButtons != Self.shownOptionalToolbarButtons(in: oldValue) {
+                    optionalToolbarButtonsSubject.send(shownButtons)
+                }
             }
             let paused = automaticWakesPaused()
             if paused != (oldValue.agentMode?.automaticWakesPaused ?? false) {

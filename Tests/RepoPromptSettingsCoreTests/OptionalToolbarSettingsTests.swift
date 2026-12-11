@@ -90,15 +90,19 @@ final class OptionalToolbarSettingsTests: XCTestCase {
     func testCodeMapVisibilityLeavesFunctionalPreferencesIntact() throws {
         try withFile { url in
             let store = GlobalSettingsStore(fileStore: GlobalSettingsFileStore(fileURL: url))
+            let workspaceID = UUID()
+            store.updateCopySettings(.init(workspaceID: workspaceID, fileTreeOption: .files, codeMapUsage: .complete, gitInclusion: .all))
             store.setNonGitCodeMapsEnabled(true)
             store.setOptionalToolbarButton(.codeMaps, shown: true)
             store.setOptionalToolbarButton(.codeMaps, shown: false)
             XCTAssertFalse(store.codeMapsGloballyDisabled)
             XCTAssertTrue(store.nonGitCodeMapsEnabled)
-            store.setCodeMapsGloballyDisabled(true)
-            XCTAssertFalse(store.shownOptionalToolbarButtons.contains(.codeMaps))
             store.setOptionalToolbarButton(.codeMaps, shown: true)
+            store.setCodeMapsGloballyDisabled(true)
+            XCTAssertTrue(store.shownOptionalToolbarButtons.contains(.codeMaps))
+            store.setOptionalToolbarButton(.codeMaps, shown: false)
             XCTAssertTrue(store.codeMapsGloballyDisabled)
+            XCTAssertEqual(store.copySettings(for: workspaceID).codeMapUsage, .complete)
         }
     }
 

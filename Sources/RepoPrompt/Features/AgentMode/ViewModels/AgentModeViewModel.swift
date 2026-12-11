@@ -3871,6 +3871,16 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             .store(in: &cancellables)
     }
 
+    func observeRepromptModelCatalog(_ changes: AnyPublisher<[AIModel], Never>) {
+        changes
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                ui.statusPills.update(makeStatusPillsSnapshot())
+            }
+            .store(in: &cancellables)
+    }
+
     private func setupObservers() {
         if let securePermissions = providerBindingService.preferences.securePermissions {
             NotificationCenter.default.publisher(for: .agentPermissionSecureStoreDidChange, object: securePermissions)
@@ -3992,17 +4002,20 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             workspaceManager?.removeBeforeSaveListener(token)
         }
 
+        // Re-prompt availability belongs to the status projection, even when the pill is hidden.
+        observeRepromptModelCatalog(promptManager.$availableModels.eraseToAnyPublisher())
+
         if let apiSettingsViewModel = promptManager.apiSettingsViewModel {
             // Level-triggered: the current availability is replayed on subscription and
-            // later changes arrive deduplicated by value.
+            // later changes arrive deduplicated by availability and initialization state.
             apiSettingsViewModel.$agentAvailability
                 .combineLatest(apiSettingsViewModel.$isCLIAvailabilityInitialized)
-                .filter(\.1)
-                .map(\.0)
-                .removeDuplicates()
+                .removeDuplicates { $0.0 == $1.0 && $0.1 == $1.1 }
                 .receive(on: DispatchQueue.main)
-                .sink { [weak self] _ in
-                    self?.handleAgentProviderAvailabilityChanged()
+                .sink { [weak self] availability in
+                    guard let self else { return }
+                    if availability.1 { handleAgentProviderAvailabilityChanged() }
+                    ui.statusPills.update(makeStatusPillsSnapshot())
                 }
                 .store(in: &cancellables)
             Publishers.CombineLatest(

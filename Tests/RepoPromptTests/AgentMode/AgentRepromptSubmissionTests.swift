@@ -15,6 +15,45 @@ import XCTest
 
 @MainActor
 final class AgentRepromptSubmissionTests: XCTestCase {
+    func testHiddenRepromptPublishesConfigurationAndKeepsEnabledUnavailableIntentReachable() async throws {
+        let fixture = try await AgentRepromptTestFixture()
+        defer { fixture.cleanUp() }
+        let viewModel = fixture.viewModel
+        let button = OptionalToolbarButton.reprompt
+        XCTAssertFalse(button.isVisible(in: fixture.store.shownOptionalToolbarButtons))
+
+        let catalogChanges = PassthroughSubject<[AIModel], Never>()
+        viewModel.observeRepromptModelCatalog(catalogChanges.eraseToAnyPublisher())
+        var modelAvailable = false
+        viewModel.repromptAvailability = { modelAvailable && $0 == .gpt61SolLow }
+        viewModel.setRepromptModelRaw(AIModel.gpt61SolLow.rawValue)
+        XCTAssertNil(viewModel.ui.statusPills.snapshot.reprompt.resolvedModel)
+        modelAvailable = true
+        catalogChanges.send([.gpt61SolLow])
+        try await AsyncTestWait.waitUntil("hidden Re-prompt resolves updated catalog", timeout: 5) {
+            viewModel.ui.statusPills.snapshot.reprompt.resolvedModel == .gpt61SolLow
+        }
+        fixture.store.setOptionalToolbarButton(button, shown: true)
+        XCTAssertTrue(button.isVisible(in: fixture.store.shownOptionalToolbarButtons))
+        XCTAssertTrue(viewModel.validateRepromptPillDisclosure(viewModel.ui.statusPills.snapshot.reprompt))
+        viewModel.setRepromptEnabled(true)
+
+        fixture.store.setOptionalToolbarButton(button, shown: false)
+        modelAvailable = false
+        catalogChanges.send([])
+        try await AsyncTestWait.waitUntil("enabled Re-prompt observes lost model", timeout: 5) {
+            !viewModel.ui.statusPills.snapshot.reprompt.isAvailable
+        }
+        let unavailable = viewModel.ui.statusPills.snapshot.reprompt
+        XCTAssertTrue(unavailable.enabledIntent)
+        XCTAssertFalse(unavailable.isAvailable)
+        XCTAssertFalse(viewModel.validateRepromptPillDisclosure(unavailable))
+        XCTAssertTrue(button.isVisible(in: fixture.store.shownOptionalToolbarButtons, activeOrBusy: unavailable.enabledIntent))
+        viewModel.setRepromptEnabled(false)
+        XCTAssertFalse(viewModel.ui.statusPills.snapshot.reprompt.enabledIntent)
+        XCTAssertFalse(button.isVisible(in: fixture.store.shownOptionalToolbarButtons))
+    }
+
     func testNextReturnUsesPreparedDraftWithoutATimingWindowAndOnlyInItsTab() {
         let store = AgentRepromptUIStore()
         let tabID = UUID(), otherTabID = UUID()
