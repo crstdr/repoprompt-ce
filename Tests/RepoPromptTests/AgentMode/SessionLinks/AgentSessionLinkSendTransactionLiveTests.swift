@@ -938,7 +938,13 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         try await assertReloadedPeerBudget(compacted: true, hasSavedHumanBoundary: true)
     }
 
-    private func assertReloadedPeerBudget(compacted: Bool, hasSavedHumanBoundary: Bool = false) async throws {
+    func testReloadedSevenPeerTurnsAndAgentsMapInputAllowOnlyOnePhysicalDispatch() async throws {
+        for compacted in [false, true] {
+            try await assertReloadedPeerBudget(compacted: compacted, dispatchEighth: true)
+        }
+    }
+
+    private func assertReloadedPeerBudget(compacted: Bool, hasSavedHumanBoundary: Bool = false, dispatchEighth: Bool = false) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("PeerBudget-\(UUID())")
         let tabID = UUID(), sessionID = UUID()
         let workspace = WorkspaceModel(
@@ -951,7 +957,10 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         let service = AgentSessionDataService()
         let peer = AgentExternalInputMetadata(origin: .peerAgent, sourceSessionID: Self.observerEndpoint.sessionID)
         let requests = (0 ... 9).map { index in
-            AgentChatItem.user(
+            if dispatchEighth, index == 7 {
+                return AgentChatItem.user("Agents Map input", sequenceIndex: index * 2, externalInputMetadata: .init(origin: .agentsMap))
+            }
+            return AgentChatItem.user(
                 "Request \(index)", sequenceIndex: index * 2,
                 userInputOrigin: hasSavedHumanBoundary && index == 8 ? .localComposer : nil,
                 externalInputMetadata: index < 8 || (hasSavedHumanBoundary && index == 9) ? peer : nil
@@ -975,14 +984,14 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             lastRunState: "completed"
         )
         defer { try? FileManager.default.removeItem(at: root) }
-        _ = try await service.saveAgentSession(saved, for: workspace, preparation: .alreadyCanonicalTranscript)
+        let file = try await service.saveAgentSession(saved, for: workspace, preparation: .alreadyCanonicalTranscript)
         let loaded = try await service.preparePersistedHydration(.init(
             workspace: workspace, tabID: tabID, sessionID: sessionID, resolvedDisplayName: "Peer budget",
             hasPendingQuestionUI: false, transcriptViewportState: .init(isDetachedFromLiveBottom: false),
             isCompressedHistoryRevealed: false, initialPerformanceSnapshot: .empty
         ))
         let payload = try XCTUnwrap(loaded)
-        let fixture = try makeFixture(restoredWorkspace: workspace, restoredSessionID: sessionID)
+        let fixture = try makeFixture(claudeSupportsPhysicalSend: dispatchEighth, restoredWorkspace: workspace, restoredSessionID: sessionID)
         let session = fixture.session
         let runtime = fixture.viewModel.linkExecutionRuntime
         let scope = try XCTUnwrap(runtime.scope)
@@ -1000,8 +1009,9 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         ))
         XCTAssertTrue(applied.commitReadiness())
         XCTAssertTrue(runtime.peerTurnBudgets.isEmpty, "Hydration must not seed the budget")
-        XCTAssertEqual(session.transcript.turns.count(where: { $0.request?.externalInputMetadata?.origin == .peerAgent }), hasSavedHumanBoundary ? 9 : 8)
-        XCTAssertEqual(session.items.count(where: { $0.externalInputMetadata?.origin == .peerAgent }), hasSavedHumanBoundary ? 1 : (compacted ? 2 : 8))
+        let peerCount = dispatchEighth ? 7 : (hasSavedHumanBoundary ? 9 : 8)
+        XCTAssertEqual(session.transcript.turns.count(where: { $0.request?.externalInputMetadata?.origin == .peerAgent }), peerCount)
+        XCTAssertEqual(session.items.count(where: { $0.externalInputMetadata?.origin == .peerAgent }), hasSavedHumanBoundary ? 1 : peerCount - (compacted ? 6 : 0))
 
         let recipient = try XCTUnwrap(runtime.agentSessionLinkObserverEndpoint(tabID: tabID))
         let entry = AgentPeerMessageEntry(sender: Self.observerEndpoint, recipient: recipient, metadata: peer, body: "After reload")
@@ -1015,17 +1025,48 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             settings.setAutomaticWakesPaused(wasPaused, commit: false)
         }
         runtime.peerEndpointIsEligible = { _ in true }
-        let outcome = await runtime.submitPeerMessage(entry)
-        if hasSavedHumanBoundary {
-            XCTAssertFalse(session.items.contains { $0.userInputOrigin == .localComposer })
-            XCTAssertEqual(outcome, .queued(paused: true))
-            XCTAssertEqual(runtime.peerTurnBudgets[recipient]?.count(currentEpoch: session.peerTurnBudgetEpoch), 1)
-            return
+        if dispatchEighth {
+            XCTAssertEqual(session.transcript.turns[7].request?.externalInputMetadata?.origin, .agentsMap)
+            let events = fixture.events
+            fixture.viewModel.test_setAgentSessionSaver { payload, _, count in
+                _ = events.recordSave(items: payload.toLiveItems())
+                return try await service.saveAgentSession(payload, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count)
+            }
+            configurePeerPhysicalRoute(fixture, recipient: recipient)
+            settings.setAutomaticWakesPaused(false, commit: false)
+            let eighth = await runtime.submitPeerMessage(entry)
+            XCTAssertEqual(eighth, .sent)
+            XCTAssertTrue(events.saveHappenedBeforeProviderStart())
+            XCTAssertEqual(events.count(.providerMessageSent), 1)
+            XCTAssertTrue(runtime.peerInFlight.isEmpty)
+            XCTAssertTrue(runtime.peerMessages.isEmpty)
+            XCTAssertEqual(runtime.peerTurnBudgets[recipient]?.count(currentEpoch: session.peerTurnBudgetEpoch), 8)
+            let saves = events.count(.save)
+            let ninth = await runtime.submitPeerMessage(.init(sender: entry.sender, recipient: recipient, metadata: peer, body: "Ninth peer request"))
+            XCTAssertEqual(ninth, .refused(.turnBudgetExhausted))
+            XCTAssertEqual(events.count(.save), saves)
+            XCTAssertEqual(events.count(.providerMessageSent), 1)
+            XCTAssertFalse(session.items.contains { $0.text == "Ninth peer request" })
+            let persisted = try await service.loadAgentSession(from: file)
+            let anchors = try XCTUnwrap(persisted.transcript).turns.compactMap(\.request)
+            XCTAssertEqual(anchors.count(where: { $0.externalInputMetadata?.origin == .peerAgent }), 8)
+            XCTAssertEqual(anchors.count(where: { $0.text == entry.body }), 1)
+            XCTAssertFalse(anchors.contains { $0.text == "Ninth peer request" })
+            await fixture.viewModel.runService.cancelRun(tabID: tabID, session: session, completion: .terminalTeardownCompleted)
+            settings.setAutomaticWakesPaused(true, commit: false)
+        } else {
+            let outcome = await runtime.submitPeerMessage(entry)
+            if hasSavedHumanBoundary {
+                XCTAssertFalse(session.items.contains { $0.userInputOrigin == .localComposer })
+                XCTAssertEqual(outcome, .queued(paused: true))
+                XCTAssertEqual(runtime.peerTurnBudgets[recipient]?.count(currentEpoch: session.peerTurnBudgetEpoch), 1)
+                return
+            }
+            XCTAssertEqual(outcome, .refused(.turnBudgetExhausted), "Compacted: \(compacted)")
+            XCTAssertTrue(runtime.peerMessages.isEmpty)
         }
-        XCTAssertEqual(outcome, .refused(.turnBudgetExhausted), "Compacted: \(compacted)")
-        XCTAssertTrue(runtime.peerMessages.isEmpty)
 
-        let composer = AgentChatItem.user("Human follow-up", sequenceIndex: 20)
+        let composer = AgentChatItem.user("Human follow-up", sequenceIndex: session.nextSequenceIndex)
         session.appendItem(composer)
         let candidate = session.registerLocalComposerCandidate(itemID: composer.id, at: session.items.count - 1)
         XCTAssertTrue(session.settleLocalComposerOrigin(candidate, disposition: .retained))
@@ -1040,6 +1081,21 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
 
     func testPeerInteractionArrivingDuringProviderPreparationPreventsPhysicalDispatch() async throws {
         try await assertPeerPhysicalBoundary(addInteractionDuringPreparation: true)
+    }
+
+    private func configurePeerPhysicalRoute(_ fixture: Fixture, recipient: DomainAgentSessionLinkEndpointIdentity) {
+        let model = fixture.viewModel
+        model.test_initializeRunService(connectionPolicyInstaller: { _, _, _, _, _, _, _, runID, _, _, _, _, _ in
+            if let runID { await MCPRoutingWaiter.notifyRouted(runID: runID) }
+        }, expectedPIDPolicyArmer: { _ in true })
+        let connectionID = UUID()
+        model.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = { runID, windowID, tabID in
+            guard windowID == recipient.windowID, tabID == recipient.tabID else { return nil }
+            return .init(runID: runID, observerEndpoint: recipient, connectionID: connectionID, routingAuthorityGeneration: 1, connectionLifecycleGeneration: 1)
+        }
+        model.test_agentSessionLinkCurrentRunCatalogRouteToken = { token, tabID in
+            token.connectionID == connectionID && tabID == recipient.tabID
+        }
     }
 
     private func assertPeerPhysicalBoundary(addInteractionDuringPreparation: Bool) async throws {
@@ -1065,17 +1121,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         let workspaceIndex = try XCTUnwrap(fixture.manager.workspaces.firstIndex { $0.id == fixture.workspaceID })
         fixture.manager.workspaces[workspaceIndex].repoPaths = [directory.path]
         XCTAssertEqual(fixture.manager.activeWorkspace?.repoPaths, [directory.path])
-        model.test_initializeRunService(connectionPolicyInstaller: { _, _, _, _, _, _, _, runID, _, _, _, _, _ in
-            if let runID { await MCPRoutingWaiter.notifyRouted(runID: runID) }
-        }, expectedPIDPolicyArmer: { _ in true })
-        let connectionID = UUID()
-        model.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = { runID, windowID, tabID in
-            guard windowID == recipient.windowID, tabID == recipient.tabID else { return nil }
-            return .init(runID: runID, observerEndpoint: recipient, connectionID: connectionID, routingAuthorityGeneration: 1, connectionLifecycleGeneration: 1)
-        }
-        model.test_agentSessionLinkCurrentRunCatalogRouteToken = { token, tabID in
-            token.connectionID == connectionID && tabID == recipient.tabID
-        }
+        configurePeerPhysicalRoute(fixture, recipient: recipient)
         runtime.peerEndpointIsEligible = { $0 == recipient || $0 == sender }
         var augmentationRan = false
         runtime.commands.input.test_onUserInputAugmentation = { augmentationRan = true }
