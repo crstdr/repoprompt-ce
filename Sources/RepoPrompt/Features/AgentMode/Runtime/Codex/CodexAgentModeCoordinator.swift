@@ -4784,8 +4784,12 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         {
             return nil
         }
+        // Reconnecting the transport does not imply that a resumable thread exists.
+        // The controller rejects a blank thread ID before issuing either startup RPC.
+        guard let conversationID = session.codexConversationID,
+              !conversationID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         return CodexNativeSessionController.SessionRef(
-            conversationID: session.codexConversationID ?? "",
+            conversationID: conversationID,
             rolloutPath: session.codexRolloutPath,
             model: session.codexModel,
             reasoningEffort: session.codexReasoningEffort
@@ -7156,7 +7160,8 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         startupClaimToken: UUID? = nil,
         providerLaunchInput: AgentProviderLaunchInput? = nil,
         startupRouting: StartupRouting? = nil,
-        computerUseAttempt: ComputerUseHelperAttempt? = nil
+        computerUseAttempt: ComputerUseHelperAttempt? = nil,
+        onRejectedFreshStart: (@MainActor (String) async -> Void)? = nil
     ) async {
         let helperAuthorized = computerUseAttempt?.permitsExecution(on: session) == true
         guard (helperAuthorized ? session.operationAdmissionFailureMessage : session.ordinaryDispatchFailureMessage) == nil else { return }
@@ -7230,7 +7235,8 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                     semanticRunState: semanticRunState,
                     startupClaimToken: claimToken,
                     providerLaunchInput: providerLaunchInput,
-                    startupRouting: startupRouting
+                    startupRouting: startupRouting,
+                    onRejectedFreshStart: onRejectedFreshStart
                 )
                 return
             }
@@ -7693,7 +7699,8 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                 semanticRunState: semanticRunState,
                 startupClaimToken: claimToken,
                 providerLaunchInput: providerLaunchInput,
-                startupRouting: startupRouting
+                startupRouting: startupRouting,
+                onRejectedFreshStart: onRejectedFreshStart
             )
             return
         }
@@ -7806,7 +7813,8 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                 semanticRunState: semanticRunState,
                 startupClaimToken: claimToken,
                 providerLaunchInput: providerLaunchInput,
-                startupRouting: originatingReceipts == nil ? nil : StartupRouting(lease: lease, stopFence: bootstrapStopFenceAtEntry)
+                startupRouting: originatingReceipts == nil ? nil : StartupRouting(lease: lease, stopFence: bootstrapStopFenceAtEntry),
+                onRejectedFreshStart: onRejectedFreshStart
             )
 
             let pendingStart = pendingCodexStartsByTabID[session.tabID]
@@ -8205,6 +8213,20 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                 } else {
                     failureMessage = "\(Self.codexNativeSessionFailurePrefix(attemptedResume: attemptedResume)) \(effectiveError.localizedDescription)"
                 }
+                // Only a definitive RPC reply for the original fresh thread start qualifies.
+                // The handover bytes belong to turn/start, not the thread/start instructions.
+                if let onRejectedFreshStart, existingRef == nil, !isControlPlaneTimeout,
+                   case let CodexAppServerClient.ClientError.requestFailed(failure) = effectiveError,
+                   failure.method == "thread/start", failure.code != nil,
+                   !Task.isCancelled, bootstrapStopFenceAtEntry.permitsStart(of: session),
+                   session.runID == runID, session.activeRunAttemptID == runAttemptIDAtEntry,
+                   session.codexControllerGeneration == controllerGenerationAtStart
+                {
+                    await onRejectedFreshStart(failureMessage)
+                    guard !Task.isCancelled, bootstrapStopFenceAtEntry.permitsStart(of: session),
+                          session.runID == runID, session.activeRunAttemptID == runAttemptIDAtEntry,
+                          session.codexControllerGeneration == controllerGenerationAtStart else { return }
+                }
                 var errorItem = AgentChatItem.error(failureMessage, sequenceIndex: session.nextSequenceIndex)
                 if attemptedResume, isControlPlaneTimeout {
                     errorItem.recoveryDiagnostic = AgentTranscriptRecoveryDiagnostic(
@@ -8300,6 +8322,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         providerLaunchInput: AgentProviderLaunchInput? = nil,
         dispatchObservation: AgentRunDispatchObservation? = nil,
         computerUseAttempt: ComputerUseHelperAttempt? = nil,
+        recoverRejectedCodexStart: (@MainActor (AgentRunOwnership, String) async -> Void)? = nil,
         inputResourcesAreCurrent callerResourcesAreCurrent: @escaping @MainActor () -> Bool = { true },
         validateInputResources: (@MainActor () async -> Bool)? = nil,
         inputAttemptChanged: (@MainActor (Bool) -> Void)? = nil
@@ -8507,6 +8530,17 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         ) }
 
         let authSubmissionID = isSelfNote ? nil : session.codexPendingAuthRetryTurn?.submissionID
+        let onRejectedFreshStart: (@MainActor (String) async -> Void)? = if let recoverRejectedCodexStart,
+                                                                            fallbackContext?.isLocalUserInput == true
+        {
+            { message in
+                guard writerReceipt.disposition(for: session) == .current, session.activeRunOwnership == ownership,
+                      effectiveStopFence.permitsStart(of: session), inputResourcesAreCurrent() else { return }
+                await recoverRejectedCodexStart(ownership, message)
+            }
+        } else {
+            nil
+        }
         await ensureCodexNativeSession(
             session: session,
             policyAlreadyInstalled: policyAlreadyInstalled,
@@ -8514,7 +8548,8 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             deferReconnectForCurrentActiveTurn: wasRunAlreadyActive,
             skipResumeWhenNoPriorCodexHistory: !helper && !isSelfNote && !wasRunAlreadyActive && !hadResumeEligibleCodexHistoryBeforeSend,
             providerLaunchInput: providerLaunchInput,
-            computerUseAttempt: computerUseAttempt
+            computerUseAttempt: computerUseAttempt,
+            onRejectedFreshStart: onRejectedFreshStart
         )
         if Task.isCancelled {
             // The run was cancelled during startup — e.g. while the MCP routing wait was suspended. The

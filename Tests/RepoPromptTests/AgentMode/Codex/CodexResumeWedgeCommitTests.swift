@@ -401,7 +401,69 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             XCTAssertFalse(fixture.coordinator.test_hasPendingCodexStart(for: fixture.session))
             XCTAssertEqual(fixture.factory.controllers.count, 1)
             XCTAssertEqual(fixture.factory.controllers[0].startedTurnCount, 0)
+            XCTAssertEqual(fixture.factory.controllers[0].receivedExistingIDs, [resuming ? Self.oldThreadID : nil], "Fresh discovery must not manufacture an empty resume reference.")
         }
+    }
+
+    func testLocalComposerResendsUndeliveredCodexSwitchHandover() async throws {
+        let fixture = try await makeCanonicalSwitchSubmissionFixture()
+        let vm = fixture.viewModel
+        let session = fixture.session
+        XCTAssertTrue(vm.runtimeHost.workspaceActivation?.isCurrent == true)
+        let api = try XCTUnwrap(fixture.workspaceManager.promptViewModel.apiSettingsViewModel)
+        api.isCodexConnected = true
+        vm.providerSwitchExactOwnerProbe = { [weak session] candidate in candidate === session }
+        session.selectedAgent = .claudeCode
+        session.providerSessionID = "prior-claude-conversation"
+        let history = "Prior conversation context retained on retry"
+        session.runState = .completed
+        session.appendItem(.user(history, sequenceIndex: session.nextSequenceIndex))
+        session.appendItem(.assistant("Prior answer", sequenceIndex: session.nextSequenceIndex))
+        let text = "Retry this local composer message"
+        vm.storeDraftText(for: session.tabID, text)
+        let opened = await vm.openProviderSwitchPreview(agent: .codexExec, model: AgentModel.gpt61SolMedium.rawValue, tabID: session.tabID)
+        let previewID = try XCTUnwrap(opened)
+        vm.selectProviderSwitchChoice(.newestTurns, previewID: previewID)
+        let preview = try XCTUnwrap(vm.providerSwitchPreview)
+        _ = try XCTUnwrap(preview.chosen, "The completed source turn must offer a handover choice")
+        XCTAssertNil(vm.providerSwitchPreviewBlocker(preview))
+        guard await vm.applyProviderSwitch(previewID) else {
+            return XCTFail(vm.providerSwitchPreview?.failure ?? "Provider-switch admission refused the fixture")
+        }
+        XCTAssertEqual(session.selectedAgent, .codexExec)
+        let payload = try XCTUnwrap(session.pendingHandoff.payload)
+        XCTAssertTrue(payload.contains(history))
+
+        // Asynchronous settings discovery can finish while the switch preview is built.
+        // Re-publish only the fixture's fake provider availability at the composer ingress.
+        api.isCodexConnected = true
+        let first = try claimLocalComposerTurn(text, session: session, viewModel: vm, presented: true)
+        let submitted = await vm.executePresentedComposerSubmitAttempt(text: text, claim: first)
+        guard submitted == .submitted else { return XCTFail("First composer submission: \(submitted)") }
+        try await AsyncTestWait.waitUntil("failed carrying startup settles", timeout: 10) {
+            session.items.contains { $0.kind == .error && $0.text.contains("Tool catalog not ready") }
+                && session.activeRunOwnership == nil && session.agentTask == nil
+        }
+        XCTAssertEqual(fixture.factory.controllers.flatMap(\.receivedExistingIDs), [nil])
+        XCTAssertTrue(fixture.factory.controllers.allSatisfy { $0.startedTurnCount == 0 })
+        XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .ready)
+        XCTAssertEqual(session.pendingHandoff.payload, payload)
+        XCTAssertEqual(session.draftText, text)
+        XCTAssertFalse(session.items.contains { $0.kind == .user && $0.text == text })
+        XCTAssertFalse(AgentSessionLinkExecutionRuntime.providerSwitchNeedsReview(session))
+
+        api.isCodexConnected = true
+        let retry = try claimLocalComposerTurn(text, session: session, viewModel: vm, presented: true)
+        let resubmitted = await vm.executePresentedComposerSubmitAttempt(text: text, claim: retry)
+        guard resubmitted == .submitted else { return XCTFail("Retry composer submission: \(resubmitted)") }
+        try await AsyncTestWait.waitUntil("explicit resend dispatches", timeout: 10) {
+            fixture.factory.controllers.reduce(0) { $0 + $1.startedTurnCount } == 1
+        }
+        XCTAssertEqual(fixture.factory.controllers.flatMap(\.receivedExistingIDs), [nil, nil])
+        let sent = try XCTUnwrap(fixture.factory.controllers.flatMap(\.startedTexts).first)
+        XCTAssertEqual(sent.components(separatedBy: text).count, 2)
+        XCTAssertEqual(sent.components(separatedBy: history).count, 2)
+        XCTAssertEqual(session.items.count(where: { $0.kind == .user && $0.text == text }), 1)
     }
 
     func testLocalCompactResumesIdlePersistedThreadWithoutStartingTurn() async throws {
@@ -1229,6 +1291,68 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         return sessionID
     }
 
+    private func makeCanonicalSwitchSubmissionFixture() async throws -> Fixture {
+        let factory = WedgeControllerFactory(plans: [[.discoveryFailure, .success("retried-thread")], [.success("retried-thread")]])
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("CanonicalCodexSwitch-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let tabID = UUID()
+        let sessionID = UUID()
+        let vm = AgentModeViewModel(
+            testWindowID: 1, testWorkspacePath: root.path, shouldManageCodexTooling: false,
+            codexControllerFactory: { runID, _, _, _, _, _ in factory.make(runID: runID) },
+            mcpServerEnabler: { true }
+        )
+        let manager = AgentSessionLinkEndpointTestSupport.installWorkspace(on: vm, tabID: tabID, name: "Canonical Codex switch")
+        let workspace = WorkspaceModel(
+            name: "Canonical Codex switch", repoPaths: [], customStoragePath: root,
+            composeTabs: [.init(id: tabID, name: "Source", activeAgentSessionID: sessionID)], activeComposeTabID: tabID
+        )
+        manager.workspaces = [workspace]
+        manager.activeWorkspace = workspace
+        let prompt = manager.promptViewModel
+        prompt.loadComposeTabsFromWorkspace(workspace)
+        vm.promptManager = prompt
+        let api = try XCTUnwrap(prompt.apiSettingsViewModel)
+        let lease = try XCTUnwrap(APISettingsRuntimeLease.acquire(from: api))
+        let domain = MCPDomainRuntime(configuration: .init(
+            mode: .app, profileIdentifier: "canonical-codex-switch-\(UUID())", storageDirectory: root,
+            workspaceStorageDirectory: root.appendingPathComponent("workspaces"),
+            eventDirectory: root.appendingPathComponent("events"), temporaryDirectory: root.appendingPathComponent("tmp"),
+            externalReloadInterval: nil
+        ))
+        addTeardownBlock { @MainActor in
+            for session in vm.sessions.values {
+                await vm.test_codexCoordinator.shutdownCodexSession(session)
+            }
+            await vm.runtimeHost.workspaceActivation?.release()
+            lease.release()
+            _ = await domain.shutdown()
+            try? FileManager.default.removeItem(at: root)
+        }
+        try await domain.start()
+        let authority = DomainWorkspaceAuthorityClient(store: domain.workspaceStore, windowID: vm.runtimeHost.routeID)
+        _ = try await authority.create(workspace, fileURL: root.appendingPathComponent("workspace.json"))
+        let activations = AgentWorkspaceSessionIndexStore()
+        activations.receiveWorkspaceSwitchNotification(workspace)
+        vm.runtimeSessionStore.attachments.configuration = nil
+        try await vm.runtimeHost.installWorkspaceActivation(
+            .init(
+                windowID: vm.runtimeHost.routeID,
+                authority: authority,
+                activations: activations,
+                resources: .init(files: prompt.workspaceFileContextStore, contexts: domain.contextStore),
+                settings: lease
+            ),
+            attachmentWorkspaceDirectory: root, suppressesAttachmentPersistence: true
+        )
+        let session = vm.session(for: tabID)
+        _ = try XCTUnwrap(vm.test_installPersistentSessionBinding(sessionID: sessionID, on: session, updateWorkspaceMetadata: true))
+        session.hasLoadedPersistedState = true
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        vm.test_setAgentSessionSaver { _, _, _ in root.appendingPathComponent("switch-retry.json") }
+        return .init(viewModel: vm, workspaceManager: manager, session: session, factory: factory)
+    }
+
     private func makeSubmissionFixture(
         runtimeUnavailableMessage: @escaping () -> String? = { nil },
         runtimePreflight: (() async -> String?)? = nil
@@ -1261,13 +1385,16 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     private func claimLocalComposerTurn(
         _ text: String,
         session: AgentTabSession,
-        viewModel: AgentModeViewModel
+        viewModel: AgentModeViewModel,
+        presented: Bool = false
     ) throws -> AgentModeViewModel.AgentComposerSubmitClaim {
         let target = try XCTUnwrap(viewModel.makeComposerSubmitTarget(tabID: session.tabID, session: session))
         let attempt = AgentComposerSubmitAttempt(
             id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: text
         )
-        guard case let .claimed(claim) = viewModel.claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: true) else {
+        let result = presented ? viewModel.claimComposerSubmitForImmediatePresentation(attempt)
+            : viewModel.claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: true)
+        guard case let .claimed(claim) = result else {
             throw NSError(domain: "CodexResumeWedge.composerClaim", code: 1)
         }
         return claim

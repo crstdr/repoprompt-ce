@@ -369,6 +369,7 @@ final class AgentRunStartOutcomeRecorder {
 
     /// Kept with the originating launch, not inferred from a terminal error or transcript row.
     var recoverUnwrittenProviderSwitch: (@MainActor (AgentSessionLinkPromptDispatchID) async -> Void)?
+    var recoverRejectedCodexStart: (@MainActor (AgentRunOwnership, String) async -> Void)?
 
     init() {}
 

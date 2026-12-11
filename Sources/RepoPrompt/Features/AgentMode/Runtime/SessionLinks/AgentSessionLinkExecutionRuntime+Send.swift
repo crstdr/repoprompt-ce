@@ -348,6 +348,25 @@ extension AgentSessionLinkExecutionRuntime {
         await providerSwitchPersistReady(writer: writer, sending: sending)
     }
 
+    /// A local Codex startup rejection is known before a carrying turn can acquire dispatch.
+    func providerSwitchRecoverRejectedCodexStart(
+        session: TabSession, ownership: AgentRunOwnership, inputID: UUID, restoreComposer: () -> Bool
+    ) async {
+        let sending = session.pendingHandoff
+        guard session.selectedAgent == .codexExec,
+              sending.providerSwitchDelivery == .sending, sending.providerSwitchAcceptedID == nil,
+              sending.isStagedForSend, let proof = sending.providerSwitchDispatch,
+              proof.dispatchID == nil, proof.runID == nil, proof.acceptedInputID == inputID,
+              proof.binding == session.currentRestorationBindingToken,
+              proof.stopFence.permitsStart(of: session), proof.runOwnership == ownership,
+              let runID = session.runID, session.isCurrentRunAttempt(ownership, expectedRunID: runID),
+              let writer = providerSwitchWriter(for: session, proof: proof),
+              restoreComposer(), writer.isCurrent, proof.stopFence.permitsStart(of: session),
+              session.isCurrentRunAttempt(ownership, expectedRunID: runID), session.pendingHandoff == sending
+        else { return }
+        await providerSwitchPersistReady(writer: writer, sending: sending)
+    }
+
     private func providerSwitchPersistReady(writer: AgentSessionRuntimeStore.Writer, sending: PendingHandoffState) async {
         let session = writer.session
         let binding = session.currentRestorationBindingToken
