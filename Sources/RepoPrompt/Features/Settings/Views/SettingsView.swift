@@ -252,7 +252,7 @@ struct SettingsView: View {
         case .workspaces:
             [.manageWorkspaces, .managePresets]
         case .general:
-            [.appearance, .notifications, .licenseUpdates, .keyboardShortcuts, .advanced, .telemetry]
+            [.appearance, .notifications, .licenseUpdates, .keyboardShortcuts, .advanced, .experimental, .telemetry]
         case .copyChat:
             // `.copyPresets` and `.chatPresets` are intentionally omitted from the
             // sidebar – they now resolve to the unified Workflow Presets surface.
@@ -449,6 +449,8 @@ struct SettingsView: View {
                 onNavigate: { tab in selectedTab = tab }
             )
             .transition(.opacity.animation(.easeInOut(duration: 0.15)))
+        case .experimental:
+            ExperimentalSettingsView(onNavigate: { tab in selectedTab = tab })
         case .computerUse:
             ComputerUseSettingsView(apiSettingsViewModel: apiSettingsViewModel)
         case .agentWorkflows:
@@ -592,6 +594,7 @@ enum SettingsTab: String, CaseIterable {
     case permissions // Workspace approvals (RepoPrompt-mutating operations)
     case keyboardShortcuts
     case advanced
+    case experimental
     case telemetry
     case notifications
     case chatSettings
@@ -624,6 +627,7 @@ enum SettingsTab: String, CaseIterable {
         case .permissions: "Workspace Approvals"
         case .keyboardShortcuts: "Keyboard Shortcuts"
         case .advanced: "Advanced"
+        case .experimental: "Experimental"
         case .telemetry: "Telemetry"
         case .notifications: "Notifications"
         case .chatSettings: "Chat Settings"
@@ -658,6 +662,7 @@ enum SettingsTab: String, CaseIterable {
         case .permissions: "shield.checkered"
         case .keyboardShortcuts: "keyboard"
         case .advanced: "gearshape.2"
+        case .experimental: "flask"
         case .telemetry: "lock.shield"
         case .notifications: "bell.badge"
         case .chatSettings: "message"
@@ -709,7 +714,7 @@ enum SettingsTab: String, CaseIterable {
             .workspaces
 
         // General
-        case .appearance, .notifications, .licenseUpdates, .keyboardShortcuts, .advanced, .telemetry:
+        case .appearance, .notifications, .licenseUpdates, .keyboardShortcuts, .advanced, .experimental, .telemetry:
             .general
 
         // Copy & Chat workflows
@@ -1244,6 +1249,8 @@ enum SettingsTab: String, CaseIterable {
                 "permission profile",
                 "provider permissions"
             ]
+        case .experimental:
+            ["toolbar buttons", "interview", "re-prompt", "reprompt", "model router", "auto effort", "code maps", "computer use", "command center", "@-mention", "mention menu"]
         case .computerUse:
             ["computer use", "desktop", "screen recording", "accessibility", "codex companion"]
         case .agentWorkflows:

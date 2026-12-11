@@ -135,7 +135,7 @@ extension AgentModeViewModel {
         updateRepromptPreferences { $0.agentRepromptIncludesRecentChat = enabled ? nil : false }
     }
 
-    private func repromptAutomaticRecipient(for model: AIModel) -> String {
+    func repromptAutomaticRecipient(for model: AIModel) -> String {
         let route = ClaudeCodeAIModelCatalog.compatibleBackendDescriptor(for: model).map { String(describing: $0.backendID) }
             ?? String(describing: model.providerType)
         return route + (repromptIncludesRecentChat ? ".recent-chat" : ".no-chat")
@@ -152,6 +152,7 @@ extension AgentModeViewModel {
         let resolution = repromptModelResolution(configured: configured)
         let model = resolution.model
         return .init(
+            enabledIntent: repromptEnabled,
             isOn: repromptEnabled && (model.map { repromptCanRewriteOnSend(model: $0) } ?? true),
             isAvailable: model != nil, isPreparing: repromptOperation?.phase.isStreaming == true,
             modelDisplayName: model?.displayName ?? "Choose a model", unavailableReason: resolution.unavailableReason,

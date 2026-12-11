@@ -1,4 +1,3 @@
-import Combine
 import RepoPromptSettingsCore
 import SwiftUI
 
@@ -15,19 +14,10 @@ struct AgentRepromptPill: View {
         shortcutDisplay.localLabel(for: .repromptDraft)
     }
 
-    /// Model availability loads asynchronously after the pill snapshot is first built.
-    /// Rebuild the snapshot when it changes so first use does not stay on "Choose a model".
-    private var availableModelChanges: AnyPublisher<Void, Never> {
-        guard let promptManager = viewModel.promptManager else { return Empty().eraseToAnyPublisher() }
-        let models = promptManager.$availableModels.dropFirst().map { _ in () }.eraseToAnyPublisher()
-        guard let api = promptManager.apiSettingsViewModel else { return models }
-        return models.merge(with: api.$agentAvailability.dropFirst().map { _ in () }).eraseToAnyPublisher()
-    }
-
     var body: some View {
         HStack(spacing: 4) {
             AgentIconTogglePill(systemImage: "wand.and.sparkles", isOn: props.isOn, isBusy: props.isPreparing) {
-                if props.isOn { setEnabled(false) }
+                if props.enabledIntent { setEnabled(false) }
                 else if props.isAvailable {
                     if viewModel.validateRepromptPillDisclosure(props) { setEnabled(true) }
                 } else { openSettings() }
@@ -58,14 +48,6 @@ struct AgentRepromptPill: View {
                 Button("Agent Models Settings", action: openSettings)
             }
         }
-        .onAppear { viewModel.ui.statusPills.update(viewModel.makeStatusPillsSnapshot()) }
-        .onReceive(availableModelChanges) { _ in
-            // @Published emits in willSet. Resolve after the new model list is stored.
-            Task { @MainActor in
-                await Task.yield()
-                viewModel.ui.statusPills.update(viewModel.makeStatusPillsSnapshot())
-            }
-        }
     }
 
     /// One click to a concrete model. Explicit choices are never replaced automatically.
@@ -94,7 +76,7 @@ struct AgentRepromptPill: View {
     }
 
     private var helpText: String {
-        let toggle = props.isOn ? "Turn off Re-prompt on Send." : "Turn on Re-prompt on Send."
+        let toggle = props.enabledIntent ? "Turn off Re-prompt on Send." : "Turn on Re-prompt on Send."
         let manual = rewriteKey.isEmpty ? "Use Re-prompt This Draft from the menu." : "\(rewriteKey) rewrites this draft once."
         let details = props.dataDisclosure.joined(separator: " ")
         return "\(toggle) \(manual) \(details)"

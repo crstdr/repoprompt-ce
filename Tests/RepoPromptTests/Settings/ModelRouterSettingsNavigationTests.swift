@@ -40,6 +40,23 @@ final class ModelRouterSettingsNavigationTests: XCTestCase {
 }
 
 @MainActor
+final class ExperimentalSettingsNavigationTests: XCTestCase {
+    func testExperimentalIsGeneralAndComputerUseKeepsItsOwnRoute() {
+        XCTAssertEqual(SettingsTab.experimental.title, "Experimental")
+        XCTAssertEqual(SettingsTab.experimental.section, .general)
+        XCTAssertEqual(SettingsTab.computerUse.section, .agentMode)
+        XCTAssertEqual(SettingsTab.computerUse.title, "Computer Use")
+        XCTAssertTrue(SettingsTab.experimental.searchTags.contains("re-prompt"))
+        XCTAssertTrue(SettingsTab.experimental.searchTags.contains("computer use"))
+        XCTAssertTrue(SettingsTab.experimental.searchTags.contains("code maps"))
+        var selected: SettingsTab = .experimental
+        let view = ExperimentalSettingsView(onNavigate: { selected = $0 })
+        view.openComputerUseSettings()
+        XCTAssertEqual(selected, .computerUse)
+    }
+}
+
+@MainActor
 final class RouterAccordionNativeFocusTests: XCTestCase {
     func testNativeFirstResponderProbeRejectsUnrelatedTextField() throws {
         let fixture = try RouterAccordionFocusFixture()
