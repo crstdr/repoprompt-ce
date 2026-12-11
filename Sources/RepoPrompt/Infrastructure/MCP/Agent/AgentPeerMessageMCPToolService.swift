@@ -33,7 +33,10 @@ struct AgentPeerMessageMCPToolService {
               WindowStatesManager.shared.agentsMapVisualWindow(withID: window.windowID) === window,
               let target = try? window.agentModeViewModel.mcpResidentTarget(sessionID: id, requiringLoadedState: true, exactVisualWindow: window, knownSession: session)
         else { return nil }
-        guard target.endpoint.windowID == window.windowID else { return nil }
+        // Stashing can remove the compose tab before its live writer retires.
+        guard target.endpoint.windowID == window.windowID,
+              window.workspaceManager.modelRoutingTab(workspaceID: target.endpoint.workspaceID, tabID: session.tabID) != nil
+        else { return nil }
         return Peer(window: window, session: session, endpoint: target.endpoint)
     }
 

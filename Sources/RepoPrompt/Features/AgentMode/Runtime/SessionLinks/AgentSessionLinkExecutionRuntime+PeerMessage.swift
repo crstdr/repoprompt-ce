@@ -57,7 +57,8 @@ extension AgentSessionLinkExecutionRuntime {
     }
 
     func submitPeerMessage(_ entry: AgentPeerMessageEntry) async -> AgentPeerMessageOutcome {
-        guard GlobalSettingsStore.shared.agentMessagingEnabled(),
+        guard scope?.isRetiring == false, scope?.hasReleasedWriterClaims == false, commands.isAvailable(),
+              GlobalSettingsStore.shared.agentMessagingEnabled(),
               peerEndpointIsEligible(entry.sender),
               peerEndpointIsEligible(entry.recipient),
               let session = admit(endpoint: entry.recipient)?.writer.session
@@ -65,6 +66,7 @@ extension AgentSessionLinkExecutionRuntime {
         if peerTurnCount(entry.recipient, session: session) >= AgentPeerTurnBudget.limit {
             return .refused(.turnBudgetExhausted)
         }
+        peerMessages[entry.recipient]?.removeAll { !self.peerEndpointIsEligible($0.sender) }
         let queue = peerMessages[entry.recipient, default: []]
         guard !queue.contains(where: { $0.sender.sessionID == entry.sender.sessionID }) else { return .refused(.messagePending) }
         guard queue.count < AgentSessionLinkPassiveStatusNotices.maximumPendingOverseerMessageCount else { return .refused(.messageQueueFull) }
@@ -80,7 +82,8 @@ extension AgentSessionLinkExecutionRuntime {
     @discardableResult
     private func admitPeerMessage(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> (UUID, Task<Void, Never>, PeerEffectResult)? {
         guard !peerInFlight.contains(endpoint) else { return nil }
-        guard GlobalSettingsStore.shared.agentMessagingEnabled(),
+        guard scope?.isRetiring == false, scope?.hasReleasedWriterClaims == false, commands.isAvailable(),
+              GlobalSettingsStore.shared.agentMessagingEnabled(),
               peerEndpointIsEligible(endpoint),
               let session = admit(endpoint: endpoint)?.writer.session,
               peerTurnCount(endpoint, session: session) < AgentPeerTurnBudget.limit
@@ -93,10 +96,13 @@ extension AgentSessionLinkExecutionRuntime {
             dropPeerQueue(endpoint)
             return nil
         }
+        let stopFence = AgentRunStartStopFence(session: session)
         guard !GlobalSettingsStore.shared.automaticWakesPaused(),
+              stopFence.permitsStart(of: session),
               Self.agentSessionLinkPeriodicWakeSessionIsIdle(session),
               !session.claudeContextBlocksAutoWake,
               let target = makeComposerSubmitTarget(tabID: session.tabID, session: session),
+              target.expectedSourceAgentSessionID == endpoint.sessionID,
               let claim = claimComposerSubmitAttempt(.init(id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: ""))
         else {
             observePeerReadiness(endpoint, session: session)
@@ -111,7 +117,6 @@ extension AgentSessionLinkExecutionRuntime {
         let queuedAtExhaustion = peerTurnCount(endpoint, session: session) == AgentPeerTurnBudget.limit
             ? Set(peerMessages[endpoint, default: []].dropFirst().map(\.id)) : []
         peerInFlight.insert(endpoint)
-        let stopFence = AgentRunStartStopFence(session: session)
         let result = PeerEffectResult()
         let task = Task { @MainActor in
             var leaveQueued = false
