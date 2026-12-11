@@ -4761,6 +4761,63 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         )
     }
 
+    func testTwoFailedOverseerMessagesCannotRearmEachOther() throws {
+        let fixture = try makeFixture()
+        try publishInventory(fixture, revision: 1)
+        fixture.session.oversight.autoWakeOnUpdates = false
+        fixture.session.runState = .running
+        let runtime = fixture.viewModel.linkExecutionRuntime
+        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.viewModel, tabID: fixture.tabID)
+        let peers = [Self.attentionRequest(0), Self.attentionRequest(1)]
+        let messages = peers.enumerated().map { index, peer in
+            AgentSessionLinkPassiveStatusNotices.PendingOverseerMessage(
+                occurrence: .init(queueEpoch: Self.laneQueueEpoch, reference: peer.reference, messageSequence: UInt64(index + 1)),
+                sourceEndpoint: peer.targetEndpoint, observerEndpoint: endpoint,
+                queuedAt: Date(timeIntervalSince1970: TimeInterval(index)), body: "Message \(index)"
+            )
+        }
+        let lanes = peers.map { peer in
+            AgentSessionLinkPassiveStatusNotices.AutoWakeLane(
+                reference: peer.reference, targetEndpoint: peer.targetEndpoint,
+                targetSessionID: peer.targetSessionID, isEffectivelySelected: false
+            )
+        }
+        func publish(_ revision: UInt64, pending: [AgentSessionLinkPassiveStatusNotices.PendingOverseerMessage]) {
+            runtime.agentSessionLinkPublishPassiveStatusNotices(.init(
+                observerEndpoint: endpoint, queueEpoch: Self.laneQueueEpoch, queueRevision: revision,
+                linkSetRevision: 1, isEnabled: true, isDeliverable: true,
+                entries: [], attentionRequests: [], overseerMessages: pending,
+                unacknowledgedOverflowCount: 0, overflowProduced: 0, autoWakeLanes: lanes
+            ), to: endpoint)
+        }
+        for (index, message) in messages.enumerated() {
+            publish(UInt64(index + 1), pending: messages)
+            var attempt = try XCTUnwrap(fixture.session.oversight.pendingAutoWake)
+            XCTAssertEqual(attempt.requiredOverseerMessageOccurrence, message.occurrence)
+            attempt.task?.cancel()
+            let dispatchID = AgentSessionLinkPromptDispatchID.autoWake(wakeID: attempt.wakeID)
+            let claim = try XCTUnwrap(runtime.agentSessionLinkPromptClaim(for: fixture.session, dispatchID: dispatchID))
+            XCTAssertEqual(claim.overseerMessage?.occurrence, message.occurrence)
+            attempt.phase = .preparingDispatch
+            attempt.task = nil
+            fixture.session.oversight.pendingAutoWake = attempt
+            XCTAssertTrue(runtime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: dispatchID))
+            runtime.agentSessionLinkRecordPhysicalDispatchFailure(for: fixture.session, dispatchID: dispatchID)
+        }
+        publish(3, pending: messages)
+        XCTAssertNil(fixture.session.oversight.pendingAutoWake, "Neither still-pending failed occurrence may re-arm")
+        runtime.cancelAgentSessionLinkAutoWake(for: endpoint, reason: .eligibilityLost)
+        fixture.session.runState = .idle
+        XCTAssertEqual(runtime.agentSessionLinkRequestManualWakeNow(for: endpoint), .scheduled)
+        XCTAssertTrue(try XCTUnwrap(fixture.session.oversight.pendingAutoWake).isManual)
+        runtime.cancelAgentSessionLinkAutoWake(for: endpoint, reason: .eligibilityLost)
+
+        XCTAssertEqual(fixture.session.oversight.suppressedOverseerMessageOccurrences, Set(messages.map(\.occurrence)))
+        publish(4, pending: [messages[1]])
+        XCTAssertEqual(fixture.session.oversight.suppressedOverseerMessageOccurrences, [messages[1].occurrence])
+        XCTAssertNil(fixture.session.oversight.pendingAutoWake)
+    }
+
     func testMessageRequiredWakeWithHitchhikingStatusFailsClosedViaProductionAdmissionDecision() async throws {
         let fixture = try makeFixture()
         let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.viewModel, tabID: fixture.tabID)

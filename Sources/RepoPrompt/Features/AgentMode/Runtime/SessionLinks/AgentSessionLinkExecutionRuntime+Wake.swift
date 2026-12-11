@@ -277,7 +277,7 @@ extension AgentSessionLinkExecutionRuntime {
               attempt.observerEndpoint == endpoint
         else { return }
         if let fingerprint = attempt.wakeFingerprint {
-            session.oversight.suppressWake(fingerprint, producerWakeID: attempt.wakeID)
+            agentSessionLinkSuppressWake(fingerprint, attempt: attempt, session: session)
         }
         cancelAgentSessionLinkAutoWake(for: endpoint, reason: .userStop)
     }
@@ -746,11 +746,13 @@ extension AgentSessionLinkExecutionRuntime {
             attempt.attemptedFingerprint = AgentSessionLinkPassiveStatusNotices
                 .WakeEligibilityFingerprint(
                     queueEpoch: fingerprint.queueEpoch,
-                    // Deliberately preserve the pre-attention status-side behavior: only the
-                    // attention component is frozen from the immutable claim at this assignment.
+                    // Preserve the status-side behavior; purposeful occurrences are frozen
+                    // from the immutable claim rather than the offered queue.
                     edges: fingerprint.edges,
                     attentionOccurrences: claim.passive?.receipt
                         .deliveredAttentionOccurrences ?? [],
+                    overseerMessageOccurrences: claim.passive?.receipt
+                        .deliveredOverseerMessageOccurrences ?? [],
                     overflowProduced: fingerprint.overflowProduced
                 )
             attempt.physicalOutcome = .ambiguous
@@ -974,11 +976,7 @@ extension AgentSessionLinkExecutionRuntime {
         // is not armed and it was not already parked in failure suppression. A newer unrendered
         // message is absent from the receipt and therefore cannot justify an older dispatch.
         if !session.isExcludedFromOverseerMessages {
-            let unsuppressedMessageOccurrences = Set(
-                currentAdmission.unsuppressedAdmittingOverseerMessageOccurrences(
-                    suppressed: session.oversight.suppressedWakeFingerprint
-                )
-            )
+            let unsuppressedMessageOccurrences = Set(currentAdmission.admittingOverseerMessageOccurrences)
             if passive.receipt.deliveredOverseerMessageOccurrences.contains(where: { occurrence in
                 unsuppressedMessageOccurrences.contains(occurrence)
                     && agentSessionLinkOverseerMessageOccurrenceIsLive(
@@ -1278,6 +1276,20 @@ extension AgentSessionLinkExecutionRuntime {
         }
     }
 
+    private func agentSessionLinkSuppressWake(
+        _ fingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint?,
+        attempt: AgentSessionLinkAutoWakeAttempt,
+        session: TabSession
+    ) {
+        guard let fingerprint else { return }
+        session.oversight.suppressWake(fingerprint, producerWakeID: attempt.wakeID)
+        guard !fingerprint.overseerMessageOccurrences.isEmpty else { return }
+        let pending = agentSessionLinkCurrentPassiveSnapshot(for: attempt.observerEndpoint)?.overseerMessages ?? []
+        session.oversight.reconcileOverseerMessageSuppression(
+            pending: pending.map(\.occurrence), suppressing: fingerprint.overseerMessageOccurrences
+        )
+    }
+
     private func agentSessionLinkSettleAmbiguousAutoWake(
         _ attempt: AgentSessionLinkAutoWakeAttempt,
         session: TabSession
@@ -1289,7 +1301,7 @@ extension AgentSessionLinkExecutionRuntime {
         // owed, and there is no session state an ambiguous outcome could truthfully write.
         // A manual retry bypasses automatic suppression without replacing that policy state.
         if !attempt.isPeriodic, !attempt.isManual {
-            session.oversight.suppressWake(attempt.attemptedFingerprint, producerWakeID: attempt.wakeID)
+            agentSessionLinkSuppressWake(attempt.attemptedFingerprint, attempt: attempt, session: session)
         }
         session.noteMonitorObservationInputsChanged()
         requestUIRefresh(tabID: session.tabID)
@@ -1997,7 +2009,7 @@ extension AgentSessionLinkExecutionRuntime {
         agentSessionLinkNoteAutoWakeOpportunity(snapshot, endpoint: endpoint)
     }
 
-    private func agentSessionLinkCurrentPassiveSnapshot(
+    func agentSessionLinkCurrentPassiveSnapshot(
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> AgentSessionLinkPassiveStatusNotices.Snapshot? {
         guard let snapshot = agentSessionLinkPassiveNoticesBySessionID[endpoint.sessionID],
@@ -2341,7 +2353,7 @@ extension AgentSessionLinkExecutionRuntime {
         ) -> Bool {
             addsRoutineContent(fingerprint, after: suppressed)
                 || !unsuppressedAdmittingAttentionOccurrences(suppressed: suppressed).isEmpty
-                || !unsuppressedAdmittingOverseerMessageOccurrences(suppressed: suppressed).isEmpty
+                || !admittingOverseerMessageOccurrences.isEmpty
         }
 
         func unsuppressedAdmittingAttentionOccurrences(
@@ -2350,16 +2362,6 @@ extension AgentSessionLinkExecutionRuntime {
             guard !isManual, let suppressed else { return admittingAttentionOccurrences }
             let suppressedOccurrences = Set(suppressed.attentionOccurrences)
             return admittingAttentionOccurrences.filter {
-                !suppressedOccurrences.contains($0)
-            }
-        }
-
-        func unsuppressedAdmittingOverseerMessageOccurrences(
-            suppressed: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint?
-        ) -> [AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity] {
-            guard !isManual, let suppressed else { return admittingOverseerMessageOccurrences }
-            let suppressedOccurrences = Set(suppressed.overseerMessageOccurrences)
-            return admittingOverseerMessageOccurrences.filter {
                 !suppressedOccurrences.contains($0)
             }
         }
@@ -2395,25 +2397,11 @@ extension AgentSessionLinkExecutionRuntime {
             fingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint,
             suppressed: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint?
         ) -> AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity? {
-            guard let first = admittingOverseerMessageOccurrences.first else { return nil }
-            let newlyAdmitting = unsuppressedAdmittingOverseerMessageOccurrences(
-                suppressed: suppressed
-            )
-            if !hasOrdinaryAdmissionBasis {
-                if let newlyAdmitting = newlyAdmitting.first {
-                    return newlyAdmitting
-                }
-                guard let suppressed else { return first }
-                guard addsRoutineContent(fingerprint, after: suppressed)
-                    || !unsuppressedAdmittingAttentionOccurrences(suppressed: suppressed).isEmpty
-                else { return nil }
-                return first
-            }
-            guard ordinaryAdmissionBasisIsSuppressed(
+            guard !hasOrdinaryAdmissionBasis || ordinaryAdmissionBasisIsSuppressed(
                 fingerprint: fingerprint,
                 suppressed: suppressed
             ) else { return nil }
-            return newlyAdmitting.first
+            return admittingOverseerMessageOccurrences.first
         }
 
         /// Attention is required when no ordinary basis admits, or when attention is the only thing
@@ -2452,8 +2440,8 @@ extension AgentSessionLinkExecutionRuntime {
     /// task — snooze or interval — can never keep a lane suppressed past its own deadline.
     ///
     /// `basis` is the reservation this evaluation belongs to, or `nil` for ordinary policy. Only
-    /// `.manual` changes it, and only three inputs: every exact live lane admits, snoozes do not
-    /// filter, and the interval does not defer. None of the three is written.
+    /// `.manual` changes the policy without writing it: all exact live lanes can admit, snoozes
+    /// and the interval do not defer, and pending message suppression is bypassed.
     private func agentSessionLinkAutoWakeAdmission(
         _ snapshot: AgentSessionLinkPassiveStatusNotices.Snapshot,
         session: TabSession,
@@ -2481,11 +2469,13 @@ extension AgentSessionLinkExecutionRuntime {
             session.isExcludedFromOverseerMessages
                 ? []
                 : snapshot.overseerMessages.compactMap { message in
-                    guard agentSessionLinkOverseerMessageMatchesExactCurrentLane(
-                        message,
-                        snapshot: snapshot,
-                        lanesByReference: lanesByReference
-                    ) else {
+                    guard isManual || !session.oversight.suppressedOverseerMessageOccurrences.contains(message.occurrence),
+                          agentSessionLinkOverseerMessageMatchesExactCurrentLane(
+                              message,
+                              snapshot: snapshot,
+                              lanesByReference: lanesByReference
+                          )
+                    else {
                         return nil
                     }
                     return message.occurrence

@@ -259,6 +259,7 @@ extension AgentSessionLinkExecutionRuntime {
            passive.observerEndpoint != endpoint
         {
             agentSessionLinkPassiveNoticesBySessionID.removeValue(forKey: endpoint.sessionID)
+            sessions[endpoint.tabID]?.oversight.reconcileOverseerMessageSuppression(pending: [])
         }
     }
 
@@ -428,6 +429,7 @@ extension AgentSessionLinkExecutionRuntime {
             return
         }
         agentSessionLinkPassiveNoticesBySessionID[endpoint.sessionID] = snapshot
+        sessions[endpoint.tabID]?.oversight.reconcileOverseerMessageSuppression(pending: snapshot.overseerMessages.map(\.occurrence))
         // This is also the auto-wake scheduling hint. Deliberately the same endpoint-addressed hook
         // rather than a second channel: whatever publishes deliverable content is exactly what a wake
         // would be scheduled against, and whatever clears it is exactly what cancels one.
@@ -579,6 +581,10 @@ extension AgentSessionLinkExecutionRuntime {
             where agentSessionLinkObserverEndpoint(tabID: passive.observerEndpoint.tabID) != passive.observerEndpoint
         {
             agentSessionLinkPassiveNoticesBySessionID.removeValue(forKey: sessionID)
+            let tabID = passive.observerEndpoint.tabID
+            if agentSessionLinkObserverEndpoint(tabID: tabID).flatMap(agentSessionLinkCurrentPassiveSnapshot(for:)) == nil {
+                sessions[tabID]?.oversight.reconcileOverseerMessageSuppression(pending: [])
+            }
         }
         // An endpoint that disappeared or rebound must not keep a reservation: the replacement
         // incarnation starts fresh, and a task still waiting on the dead one would otherwise hold
@@ -1167,6 +1173,26 @@ extension AgentSessionLinkExecutionRuntime {
                 return AgentSessionLinkRuntimeBridge.shared.consumeLocalInputHandoff(decoration, observer: observer)
             }
         )
+        // A message may have been stripped after acquisition while another basis still admits.
+        // Only the receipt actually released to transport can supply message failure evidence.
+        if case let .autoWake(wakeID) = dispatchID,
+           sessions[session.tabID] === session,
+           var attempt = session.oversight.pendingAutoWake,
+           attempt.wakeID == wakeID, attempt.phase == .dispatching,
+           let fingerprint = attempt.attemptedFingerprint
+        {
+            let releasedOccurrences = released.claim?.passive?.receipt.deliveredOverseerMessageOccurrences ?? []
+            if fingerprint.overseerMessageOccurrences != releasedOccurrences {
+                attempt.attemptedFingerprint = .init(
+                    queueEpoch: fingerprint.queueEpoch,
+                    edges: fingerprint.edges,
+                    attentionOccurrences: fingerprint.attentionOccurrences,
+                    overseerMessageOccurrences: releasedOccurrences,
+                    overflowProduced: fingerprint.overflowProduced
+                )
+                session.oversight.pendingAutoWake = attempt
+            }
+        }
         // Callers retain their transport fences around proof. Synchronous handoff may only
         // remove qualification, including qualification first gained by this proof.
         if finalized?.routineQuietMode != nil, released.claim?.routineQuietMode != finalized?.routineQuietMode,
