@@ -496,12 +496,14 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         saverBehavior: LiveSendEventLog.SaverBehavior = .succeed,
         acpProvider: AgentSessionLinkCapturingACPProvider? = nil,
         claudeSendFailure: NativeAgentRuntimeControllerError? = nil,
-        claudeSupportsPhysicalSend: Bool = false
+        claudeSupportsPhysicalSend: Bool = false,
+        restoredWorkspace: WorkspaceModel? = nil,
+        restoredSessionID: UUID? = nil
     ) throws -> Fixture {
         let events = LiveSendEventLog()
         let codexEvents = LifecycleRecorder()
         let driftHook = LiveSendDriftHook()
-        let tabID = UUID()
+        let tabID = restoredWorkspace?.activeComposeTabID ?? UUID()
         let fileManager = WorkspaceFilesViewModel()
         let keyManager = KeyManager(
             secureService: SecureKeysService(secureStorage: TestSecureStorageBackend())
@@ -523,7 +525,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             promptViewModel: prompt,
             performInitialWorkspaceActivation: false
         )
-        let workspace = WorkspaceModel(
+        let workspace = restoredWorkspace ?? WorkspaceModel(
             name: "Cross-session send",
             repoPaths: [],
             ephemeralFlag: true,
@@ -584,16 +586,15 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         session.selectedAgent = .claudeCode
         session.hasLoadedPersistedState = true
         // This transaction starts from an existing restored session, not an unfinished allocation.
-        let sessionID = UUID()
+        let sessionID = restoredSessionID ?? UUID()
         _ = try XCTUnwrap(viewModel.test_installPersistentSessionBinding(
             sessionID: sessionID, on: session, updateWorkspaceMetadata: true
         ))
         XCTAssertNotNil(session.operationAdmissionFailureMessage)
-        session.recordRestorationAuthoritative(.persistedPayloadApplied)
-        _ = try XCTUnwrap(
-            session.operationAdmissionFailureMessage == nil ? session : nil,
-            "The restored fixture must admit operations before exercising transaction gates"
-        )
+        if restoredSessionID == nil {
+            session.recordRestorationAuthoritative(.persistedPayloadApplied)
+            XCTAssertNil(session.operationAdmissionFailureMessage)
+        }
         let candidate = try XCTUnwrap(
             viewModel.agentSessionLinkCandidate(
                 tabID: tabID,
@@ -925,6 +926,112 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         settings.setAgentMessagingEnabled(false)
         XCTAssertTrue(runtime.peerMessages.isEmpty)
         XCTAssertFalse(fixture.session.items.contains { $0.kind == .user })
+    }
+
+    func testPeerBudgetSurvivesReloadUntilRetainedComposerInput() async throws {
+        for compacted in [false, true] {
+            try await assertReloadedPeerBudget(compacted: compacted)
+        }
+    }
+
+    func testReloadedPeerBudgetStopsAtCompactedComposerBoundary() async throws {
+        try await assertReloadedPeerBudget(compacted: true, hasSavedHumanBoundary: true)
+    }
+
+    private func assertReloadedPeerBudget(compacted: Bool, hasSavedHumanBoundary: Bool = false) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("PeerBudget-\(UUID())")
+        let tabID = UUID(), sessionID = UUID()
+        let workspace = WorkspaceModel(
+            name: "Peer budget",
+            repoPaths: [],
+            customStoragePath: root,
+            composeTabs: [ComposeTabState(id: tabID)],
+            activeComposeTabID: tabID
+        )
+        let service = AgentSessionDataService()
+        let peer = AgentExternalInputMetadata(origin: .peerAgent, sourceSessionID: Self.observerEndpoint.sessionID)
+        let requests = (0 ... 9).map { index in
+            AgentChatItem.user(
+                "Request \(index)", sequenceIndex: index * 2,
+                userInputOrigin: hasSavedHumanBoundary && index == 8 ? .localComposer : nil,
+                externalInputMetadata: index < 8 || (hasSavedHumanBoundary && index == 9) ? peer : nil
+            )
+        }
+        let rows = requests.flatMap { [$0, AgentChatItem.assistant("Response", sequenceIndex: $0.sequenceIndex + 1)] }
+        var transcript = AgentTranscriptIO.buildTranscript(from: rows, terminalState: .completed)
+        if compacted {
+            for index in 0 ..< (hasSavedHumanBoundary ? 9 : 6) {
+                transcript.turns[index].retentionTier = .archived
+            }
+            transcript = AgentTranscriptCompactor.compact(transcript)
+        }
+        let saved = AgentSession(
+            id: sessionID,
+            workspaceID: workspace.id,
+            composeTabID: tabID,
+            name: "Peer budget",
+            transcript: transcript,
+            agentKind: "claudeCode",
+            lastRunState: "completed"
+        )
+        defer { try? FileManager.default.removeItem(at: root) }
+        _ = try await service.saveAgentSession(saved, for: workspace, preparation: .alreadyCanonicalTranscript)
+        let loaded = try await service.preparePersistedHydration(.init(
+            workspace: workspace, tabID: tabID, sessionID: sessionID, resolvedDisplayName: "Peer budget",
+            hasPendingQuestionUI: false, transcriptViewportState: .init(isDetachedFromLiveBottom: false),
+            isCompressedHistoryRevealed: false, initialPerformanceSnapshot: .empty
+        ))
+        let payload = try XCTUnwrap(loaded)
+        let fixture = try makeFixture(restoredWorkspace: workspace, restoredSessionID: sessionID)
+        let session = fixture.session
+        let runtime = fixture.viewModel.linkExecutionRuntime
+        let scope = try XCTUnwrap(runtime.scope)
+        defer {
+            runtime.dropAllPeerMessages()
+            session.saveDebounceTask?.cancel()
+            scope.replaceSessions([:])
+        }
+        let attempt = try XCTUnwrap(AgentSessionHydrationRuntime.Attempt.capture(
+            session, in: scope, transition: session.persistentBindingTransitionToken()
+        ))
+        let applied = try XCTUnwrap(AgentSessionHydrationRuntime.apply(
+            payload, attempt: attempt, selection: .init(agent: .claudeCode, modelRaw: "sonnet", explicitReasoningEffortRaw: nil),
+            codexPolicy: .init(options: [], defaultEffort: nil, lastUsed: nil), indexedPlacement: nil, usage: scope.usage
+        ))
+        XCTAssertTrue(applied.commitReadiness())
+        XCTAssertTrue(runtime.peerTurnBudgets.isEmpty, "Hydration must not seed the budget")
+        XCTAssertEqual(session.transcript.turns.count(where: { $0.request?.externalInputMetadata?.origin == .peerAgent }), hasSavedHumanBoundary ? 9 : 8)
+        XCTAssertEqual(session.items.count(where: { $0.externalInputMetadata?.origin == .peerAgent }), hasSavedHumanBoundary ? 1 : (compacted ? 2 : 8))
+
+        let recipient = try XCTUnwrap(runtime.agentSessionLinkObserverEndpoint(tabID: tabID))
+        let entry = AgentPeerMessageEntry(sender: Self.observerEndpoint, recipient: recipient, metadata: peer, body: "After reload")
+        let settings = GlobalSettingsStore.shared
+        let wasEnabled = settings.agentMessagingEnabled(), wasPaused = settings.automaticWakesPaused()
+        settings.setAgentMessagingEnabled(true)
+        settings.setAutomaticWakesPaused(true, commit: false)
+        defer {
+            runtime.dropAllPeerMessages()
+            settings.setAgentMessagingEnabled(wasEnabled)
+            settings.setAutomaticWakesPaused(wasPaused, commit: false)
+        }
+        runtime.peerEndpointIsEligible = { _ in true }
+        let outcome = await runtime.submitPeerMessage(entry)
+        if hasSavedHumanBoundary {
+            XCTAssertFalse(session.items.contains { $0.userInputOrigin == .localComposer })
+            XCTAssertEqual(outcome, .queued(paused: true))
+            XCTAssertEqual(runtime.peerTurnBudgets[recipient]?.count(currentEpoch: session.peerTurnBudgetEpoch), 1)
+            return
+        }
+        XCTAssertEqual(outcome, .refused(.turnBudgetExhausted), "Compacted: \(compacted)")
+        XCTAssertTrue(runtime.peerMessages.isEmpty)
+
+        let composer = AgentChatItem.user("Human follow-up", sequenceIndex: 20)
+        session.appendItem(composer)
+        let candidate = session.registerLocalComposerCandidate(itemID: composer.id, at: session.items.count - 1)
+        XCTAssertTrue(session.settleLocalComposerOrigin(candidate, disposition: .retained))
+        let afterHuman = await runtime.submitPeerMessage(entry)
+        XCTAssertEqual(afterHuman, .queued(paused: true))
+        XCTAssertEqual(runtime.peerTurnBudgets[recipient]?.count(currentEpoch: session.peerTurnBudgetEpoch), 0)
     }
 
     func testPeerFileMentionStaysLiteralAtPhysicalProviderBoundaryAndEighthTurnIsLast() async throws {

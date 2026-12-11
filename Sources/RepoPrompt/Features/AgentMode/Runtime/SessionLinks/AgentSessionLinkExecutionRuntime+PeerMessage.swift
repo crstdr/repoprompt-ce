@@ -13,8 +13,53 @@ struct AgentPeerMessageEntry {
 
 struct AgentPeerTurnBudget {
     static let limit = 8
-    private var epoch: UInt64 = 0
-    private var count = 0
+    private var epoch: UInt64
+    private var count: Int
+
+    init(currentEpoch: UInt64 = 0, retainedCount: Int = 0) {
+        epoch = currentEpoch
+        count = retainedCount
+    }
+
+    /// Current working rows own the mutable suffix, including a composer stamp newer than
+    /// the canonical projection. Compacted request anchors own the history outside that suffix.
+    static func retainedCount(
+        workingItems: [AgentChatItem], transcript: AgentTranscript,
+        liveItemIDs: Set<UUID>, hiddenItemIDs: Set<UUID>
+    ) -> Int {
+        var working = workingItems.reversed().lazy.filter { $0.kind == .user }.makeIterator()
+        var canonical = transcript.turns.reversed().lazy.compactMap { turn in
+            turn.request.map { (request: $0, tier: turn.retentionTier) }
+        }.makeIterator()
+        var live = working.next()
+        var saved = canonical.next()
+        var count = 0
+        while live != nil || saved != nil {
+            let request: AgentTranscriptRequestAnchor
+            if let item = live, saved.map({
+                (item.sequenceIndex, item.timestamp) >= ($0.request.sequenceIndex, $0.request.timestamp)
+            }) ?? true {
+                live = working.next()
+                request = AgentTranscriptRequestAnchor(from: item)
+            } else if let anchor = saved {
+                saved = canonical.next()
+                guard anchor.tier != .full, !liveItemIDs.contains(anchor.request.id) else { continue }
+                request = anchor.request
+            } else {
+                break
+            }
+            guard !hiddenItemIDs.contains(request.id) else { continue }
+            if request.externalInputMetadata?.origin == .peerAgent {
+                count += 1
+                if count == limit { break }
+            } else if AgentSessionLinkRetainedLocalInputIndex.isEligibleUserInput(
+                origin: request.userInputOrigin, hasNonLocalProvenance: request.hasNonLocalProvenance
+            ) {
+                break
+            }
+        }
+        return count
+    }
 
     func count(currentEpoch: UInt64) -> Int {
         epoch == currentEpoch ? count : 0
@@ -63,6 +108,17 @@ extension AgentSessionLinkExecutionRuntime {
               peerEndpointIsEligible(entry.recipient),
               let session = admit(endpoint: entry.recipient)?.writer.session
         else { return .unavailable }
+        // Only first eligible ingress for this loaded binding reads history. A cached zero
+        // and a reset epoch both stay cached; readiness redrives never seed a budget.
+        if peerTurnBudgets[entry.recipient] == nil {
+            peerTurnBudgets[entry.recipient] = AgentPeerTurnBudget(
+                currentEpoch: session.peerTurnBudgetEpoch,
+                retainedCount: AgentPeerTurnBudget.retainedCount(
+                    workingItems: session.items, transcript: session.transcript, liveItemIDs: session.liveItemIDs,
+                    hiddenItemIDs: Set(session.pendingPreDispatchMaterializedUserItemIDs.values)
+                )
+            )
+        }
         if peerTurnCount(entry.recipient, session: session) >= AgentPeerTurnBudget.limit {
             return .refused(.turnBudgetExhausted)
         }
@@ -110,7 +166,7 @@ extension AgentSessionLinkExecutionRuntime {
             return nil
         }
         let epoch = session.peerTurnBudgetEpoch
-        guard peerTurnBudgets[endpoint, default: AgentPeerTurnBudget()].reserve(currentEpoch: epoch) else {
+        guard peerTurnBudgets[endpoint]?.reserve(currentEpoch: epoch) == true else {
             releaseComposerSubmitClaim(claim)
             dropPeerQueue(endpoint)
             return nil
@@ -125,6 +181,7 @@ extension AgentSessionLinkExecutionRuntime {
             defer {
                 pendingSendEffects.removeValue(forKey: entry.id)
                 peerInFlight.remove(endpoint)
+                if !peerBudgetBindingIsCurrent(endpoint) { peerTurnBudgets.removeValue(forKey: endpoint) }
                 if !leaveQueued { peerMessages[endpoint]?.removeAll { $0.id == entry.id } }
                 // These entries were waiting when the last slot was consumed. Do not let a
                 // later composer settlement resurrect them or discard its newly queued peers.
@@ -218,6 +275,16 @@ extension AgentSessionLinkExecutionRuntime {
                 if peerMessages[endpoint]?.isEmpty != false { dropPeerQueue(endpoint) }
             }
         }
-        peerTurnBudgets = peerTurnBudgets.filter { agentSessionLinkObserverEndpoint(tabID: $0.key.tabID) == $0.key }
+        // Keep an in-flight reservation until settlement, even if writer admission is
+        // temporarily lost. Otherwise reacquisition could seed against an unsettled write.
+        peerTurnBudgets = peerTurnBudgets.filter { peerInFlight.contains($0.key) || peerBudgetBindingIsCurrent($0.key) }
+    }
+
+    private func peerBudgetBindingIsCurrent(_ endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
+        guard let scope, !scope.hasReleasedWriterClaims, let session = scope.sessions[endpoint.tabID],
+              let binding = session.persistentSessionBindingIdentity else { return false }
+        return binding.sessionID == endpoint.sessionID && binding.workspaceID == endpoint.workspaceID
+            && binding.generation == endpoint.persistentBindingGeneration
+            && session.bindingTransitionGeneration == endpoint.bindingTransitionGeneration
     }
 }

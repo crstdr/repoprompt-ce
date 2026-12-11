@@ -7,7 +7,7 @@ struct AgentSessionLinkRetainedLocalInputIndex {
     static let capacity = 16
     static let maximumCharacters = 600
 
-    private static func isEligibleUserInput(origin: AgentUserInputOrigin?, hasNonLocalProvenance: Bool) -> Bool {
+    static func isEligibleUserInput(origin: AgentUserInputOrigin?, hasNonLocalProvenance: Bool) -> Bool {
         origin == .localComposer && !hasNonLocalProvenance
     }
 
