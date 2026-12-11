@@ -3809,6 +3809,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     private func setComputerUseRestoreVeto(_ vetoed: Bool, for session: TabSession) {
+        if vetoed { session.forgetInertFullAccessComputerUseIntent() }
         guard let sessionID = session.activeAgentSessionID ?? boundSessionID(for: session.tabID),
               let workspaceID = session.persistentSessionBindingIdentity?.workspaceID
               ?? workspaceManager?.activeWorkspaceID ?? lastKnownWorkspaceSnapshot?.id else { return }
@@ -3853,9 +3854,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             .merge(with: masterOff)
             .sink { [weak self] _ in
                 guard let self, !CodexComputerUseWorkflow.isEnabled else { return }
-                for session in sessions.values where session.isCodexComputerUseArmed || session.codexComputerUseArmingRequestID != nil
-                    || session.codexControllerFeatureState?.computerUseEnabled == true
-                {
+                for session in sessions.values {
+                    if session.forgetInertFullAccessComputerUseIntent() {
+                        session.isDirty = true
+                        persistenceRuntime.scheduleSave(for: session)
+                    }
+                    guard session.isCodexComputerUseArmed || session.codexComputerUseArmingRequestID != nil
+                        || session.codexControllerFeatureState?.computerUseEnabled == true else { continue }
                     session.codexController?.revokeComputerUseAutoApproval()
                     session.codexComputerUseArmingRequestID = nil
                     let releaseAdmission = session.holdCodexComputerUseAdmission()

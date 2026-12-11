@@ -2076,24 +2076,34 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     @discardableResult
     private func stageCodexComputerUseActivationIfNeeded(session: AgentTabSession) -> UUID? {
         guard session.pendingCodexComputerUseActivation == nil else { return nil }
+        session.forgetInertFullAccessComputerUseIntent()
         let activation = AgentModeViewModel.CodexComputerUseActivation(
-            id: UUID(), createdAt: Date(), rememberable: session.canRememberDirectComputerUse
+            id: UUID(), createdAt: Date(), rememberableIntent: session.rememberableDirectComputerUseIntent
         )
         session.pendingCodexComputerUseActivation = activation
         return activation.id
     }
 
-    func restorePromptingComputerUse(for writer: AgentSessionRuntimeStore.Writer) -> Bool {
+    func restoreDirectComputerUseIntent(_ intent: AgentSession.ComputerUseIntent, for writer: AgentSessionRuntimeStore.Writer) -> Bool {
         let session = writer.session
-        guard writer.isCurrent, session.canRememberDirectComputerUse,
+        guard writer.isCurrent, session.rememberableDirectComputerUseIntent == intent,
               session.pendingCodexComputerUseActivation == nil,
               computerUseAdmissionMessage(session: session, requiresPresentation: false) == nil
         else { return false }
-        session.restoredComputerUseScope = writer.scope
-        session.pendingCodexComputerUseActivation = .init(
-            id: UUID(), createdAt: Date(), rememberable: true, restoredWriter: writer.identity,
-            restoredPreferenceRevision: GlobalSettingsStore.shared.computerUsePreferenceRevision
-        )
+        switch intent {
+        case .codexPromptingOnly:
+            session.restoredComputerUseScope = writer.scope
+            session.pendingCodexComputerUseActivation = .init(
+                id: UUID(), createdAt: Date(), rememberableIntent: .codexPromptingOnly, restoredWriter: writer.identity,
+                restoredPreferenceRevision: GlobalSettingsStore.shared.computerUsePreferenceRevision
+            )
+        case .codexFullAccess:
+            // The native controller rejects restored Full Access bindings and turns.
+            // A remembered intent must never substitute for a new local arming.
+            session.rememberInertFullAccessComputerUseIntent(for: writer)
+        case .helperPromptingOnly:
+            return false
+        }
         return true
     }
 
@@ -2108,6 +2118,10 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         session.codexController?.revokeComputerUseAutoApproval()
         session.codexComputerUseArmingRequestID = nil
         session.forgetRetiringComputerUseIntent()
+        if session.forgetInertFullAccessComputerUseIntent() {
+            session.isDirty = true
+            persistenceRuntime?.scheduleSave(for: session)
+        }
         guard session.pendingCodexComputerUseActivation != nil
             || session.codexControllerFeatureState?.computerUseEnabled == true
         else {
