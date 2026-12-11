@@ -5361,10 +5361,15 @@ final class MonitorFakeCodexController: CodexSessionControllerPassiveStubDefault
 
 actor MonitorStubCodexAuthRecovery: CodexManagedAuthRecovering {
     private(set) var didRefresh = false
+    private let result: CodexManagedAuthRefreshResult
+
+    init(result: CodexManagedAuthRefreshResult = .recovered(account: nil)) {
+        self.result = result
+    }
 
     func refreshManagedAccount() async -> CodexManagedAuthRefreshResult {
         didRefresh = true
-        return .recovered(account: nil)
+        return result
     }
 
     func managedAccountSnapshot() async -> CodexManagedAccount? {

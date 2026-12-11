@@ -4786,8 +4786,11 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         }
         // Reconnecting the transport does not imply that a resumable thread exists.
         // The controller rejects a blank thread ID before issuing either startup RPC.
-        guard let conversationID = session.codexConversationID,
-              !conversationID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        let conversationID = session.codexConversationID ?? ""
+        // A retained rollout is evidence of an incomplete saved resume, not a fresh chat.
+        // Pass it to the controller so its existing invalid-reference diagnostic is preserved.
+        guard session.codexRolloutPath != nil
+            || !conversationID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         return CodexNativeSessionController.SessionRef(
             conversationID: conversationID,
             rolloutPath: session.codexRolloutPath,
@@ -8089,6 +8092,16 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                       session.codexController.map(ObjectIdentifier.init) == ObjectIdentifier(startController) else { return }
             }
             var effectiveError: Error = error
+            // Keep the last physical attempt's evidence separate from user-facing auth guidance.
+            var startupError: Error = error
+            var failedController = startController
+            var failedGeneration = controllerGenerationAtStart
+            func failedStartIsCurrent() -> Bool {
+                !Task.isCancelled && bootstrapStopFenceAtEntry.permitsStart(of: session)
+                    && session.runID == runID && session.activeRunAttemptID == runAttemptIDAtEntry
+                    && session.codexControllerGeneration == failedGeneration
+                    && session.codexController.map { Self.sameCodexControllerInstance($0, failedController) } == true
+            }
             if !helperAuthorized, session.runState.isActive,
                let runID = session.runID,
                CodexManagedAuthRecoveryClassifier.isRecoverable(message: error.localizedDescription),
@@ -8096,7 +8109,9 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             {
                 setRunningStatus("Refreshing Codex authentication…", source: .reconnect, session: session, urgent: true)
                 presentationRuntime.requestUIRefresh(for: session, urgent: true)
-                switch await authRecovery.refreshManagedAccount() {
+                let recovery = await authRecovery.refreshManagedAccount()
+                guard failedStartIsCurrent() else { return }
+                switch recovery {
                 case let .requiresUserLogin(guidance):
                     _ = markCodexReconnectNeeded(for: session, source: "managed-auth-recovery-required-during-start")
                     effectiveError = AIProviderError.invalidConfiguration(detail: guidance)
@@ -8115,6 +8130,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                         // the run or attempt moved on. That is stale recovery, not an auth failure.
                         return
                     }
+                    let recoveredGeneration = session.codexControllerGeneration
                     do {
                         let recoveredStartResult = try await startCodexNativeSession(
                             controller: recoveredController,
@@ -8160,6 +8176,10 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                         return
                     } catch {
                         effectiveError = error
+                        startupError = error
+                        failedController = recoveredController
+                        failedGeneration = recoveredGeneration
+                        guard failedStartIsCurrent() else { return }
                     }
                 }
             }
@@ -8213,19 +8233,14 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                 } else {
                     failureMessage = "\(Self.codexNativeSessionFailurePrefix(attemptedResume: attemptedResume)) \(effectiveError.localizedDescription)"
                 }
-                // Only a definitive RPC reply for the original fresh thread start qualifies.
-                // The handover bytes belong to turn/start, not the thread/start instructions.
-                if let onRejectedFreshStart, existingRef == nil, !isControlPlaneTimeout,
-                   case let CodexAppServerClient.ClientError.requestFailed(failure) = effectiveError,
-                   failure.method == "thread/start", failure.code != nil,
-                   !Task.isCancelled, bootstrapStopFenceAtEntry.permitsStart(of: session),
-                   session.runID == runID, session.activeRunAttemptID == runAttemptIDAtEntry,
-                   session.codexControllerGeneration == controllerGenerationAtStart
+                // Handover bytes belong to turn/start, not thread/start instructions.
+                if let onRejectedFreshStart, existingRef == nil,
+                   !CodexAppServerClient.isTimeoutError(startupError),
+                   case let CodexAppServerClient.ClientError.requestFailed(failure) = startupError,
+                   failure.method == "thread/start", failure.code != nil, failedStartIsCurrent()
                 {
                     await onRejectedFreshStart(failureMessage)
-                    guard !Task.isCancelled, bootstrapStopFenceAtEntry.permitsStart(of: session),
-                          session.runID == runID, session.activeRunAttemptID == runAttemptIDAtEntry,
-                          session.codexControllerGeneration == controllerGenerationAtStart else { return }
+                    guard failedStartIsCurrent() else { return }
                 }
                 var errorItem = AgentChatItem.error(failureMessage, sequenceIndex: session.nextSequenceIndex)
                 if attemptedResume, isControlPlaneTimeout {

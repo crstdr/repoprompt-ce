@@ -360,8 +360,12 @@ extension AgentSessionLinkExecutionRuntime {
               proof.binding == session.currentRestorationBindingToken,
               proof.stopFence.permitsStart(of: session), proof.runOwnership == ownership,
               let runID = session.runID, session.isCurrentRunAttempt(ownership, expectedRunID: runID),
-              let writer = providerSwitchWriter(for: session, proof: proof),
-              restoreComposer(), writer.isCurrent, proof.stopFence.permitsStart(of: session),
+              let writer = providerSwitchWriter(for: session, proof: proof)
+        else { return }
+        // Newer composer edits can prevent row rollback, but cannot change delivery evidence.
+        // A retained input still requires review through the ordinary ready-carrier checks.
+        restoreComposer()
+        guard writer.isCurrent, proof.stopFence.permitsStart(of: session),
               session.isCurrentRunAttempt(ownership, expectedRunID: runID), session.pendingHandoff == sending
         else { return }
         await providerSwitchPersistReady(writer: writer, sending: sending)
