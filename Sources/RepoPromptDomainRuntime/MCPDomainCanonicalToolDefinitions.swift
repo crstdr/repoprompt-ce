@@ -1207,11 +1207,11 @@ package enum MCPDomainCanonicalToolDefinitions {
 
     private static let agentMessageDefinition = MCPDomainToolDefinition(
         name: MCPWindowToolName.agentMessage,
-        description: "List live peer Agent sessions or send a message to one. Wakes an idle recipient without interrupting active turns; no status or transcript access.",
+        description: "List live peer Agent sessions or send a message to one. May start a turn when the recipient is idle; no status or transcript access.",
         inputSchema: .object([
             "type": .string("object"), "additionalProperties": .bool(false),
             "properties": .object([
-                "op": .object(["type": .string("string"), "enum": .array([.string("list"), .string("send")]), "description": .string("list: reachable peers. send: message session_id.")]),
+                "op": .object(["type": .string("string"), "enum": .array([.string("list"), .string("send")]), "description": .string("list: reachable peers. send: requires session_id and message.")]),
                 "session_id": .object(["type": .string("string"), "description": .string("Target session UUID (send).")]),
                 "message": .object(["type": .string("string"), "description": .string("Body, max 16000 UTF-8 bytes (send).")])
             ]),

@@ -99,6 +99,7 @@ extension AgentSessionLinkExecutionRuntime {
         let stopFence = AgentRunStartStopFence(session: session)
         guard !GlobalSettingsStore.shared.automaticWakesPaused(),
               stopFence.permitsStart(of: session),
+              !session.hasBindingBlockingInteraction,
               Self.agentSessionLinkPeriodicWakeSessionIsIdle(session),
               !session.claudeContextBlocksAutoWake,
               let target = makeComposerSubmitTarget(tabID: session.tabID, session: session),
@@ -146,6 +147,8 @@ extension AgentSessionLinkExecutionRuntime {
                     && self.peerMessages[endpoint]?.contains(where: { $0.id == entry.id }) == true
                     && self.scope?.isRetiring == false
                     && stopFence.permitsStart(of: session)
+                    && session.runState != .waitingForUser
+                    && !session.hasBindingBlockingInteraction
                     && self.peerEndpointIsEligible(entry.sender)
                     && self.peerEndpointIsEligible(endpoint)
             }

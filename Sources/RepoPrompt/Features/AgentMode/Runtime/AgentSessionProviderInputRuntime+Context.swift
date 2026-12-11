@@ -63,6 +63,9 @@ extension AgentSessionProviderInputRuntime {
         onTaggedFileFailures: ([ExplicitFileFailure]) -> Void = { _ in }
     ) async rethrows -> String {
         guard isCurrent() else { return text }
+        #if DEBUG
+            test_onUserInputAugmentation?()
+        #endif
         // Canonical capture supplies both skill roots and rendered context. Legacy callers
         // retain their post-discovery binding lookup; neither path reads the source twice.
         var source: WorkspaceSource?

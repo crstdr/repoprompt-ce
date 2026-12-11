@@ -63,6 +63,14 @@ struct AgentPeerMessageMCPToolService {
         }
     }
 
+    static func setEnabled(_ enabled: Bool) {
+        let settings = GlobalSettingsStore.shared
+        guard settings.agentMessagingEnabled() != enabled else { return }
+        ServerNetworkManager.catalogAdvertisementDidChange()
+        settings.setAgentMessagingEnabled(enabled)
+        Task { await ServerNetworkManager.shared.broadcastToolListChanged() }
+    }
+
     static func computerUseExclusionDidChange() {
         pruneLiveQueues()
         ServerNetworkManager.catalogAdvertisementDidChange()

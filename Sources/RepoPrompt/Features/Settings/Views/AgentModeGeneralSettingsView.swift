@@ -136,12 +136,7 @@ struct AgentModeGeneralSettingsView: View {
                         description: "Agent chats in open windows can find each other and send messages that start a turn when the recipient is idle. Turning this off discards queued peer messages.",
                         isOn: Binding(
                             get: { globalSettings.agentMessagingEnabled() },
-                            set: { enabled in
-                                guard globalSettings.agentMessagingEnabled() != enabled else { return }
-                                ServerNetworkManager.catalogAdvertisementDidChange()
-                                globalSettings.setAgentMessagingEnabled(enabled)
-                                Task { await ServerNetworkManager.shared.broadcastToolListChanged() }
-                            }
+                            set: { AgentPeerMessageMCPToolService.setEnabled($0) }
                         )
                     )
                     SettingToggle(

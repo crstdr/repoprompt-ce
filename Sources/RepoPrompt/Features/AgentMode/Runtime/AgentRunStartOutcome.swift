@@ -142,8 +142,11 @@ struct AgentDirectRunStartOptions: Equatable {
     /// blindly settle an untransferred start as `.retained`.
     var defersCandidateSettlementToCaller: Bool = false
     var computerUseAttempt: ComputerUseHelperAttempt?
+    /// Set only from a trusted peer-attributed submission, never by parsing provider text.
+    var isPeerMessage: Bool = false
+
     var skipsUserAugmentation: Bool {
-        isLaneUpdate || periodicWakeID != nil || providerControlCommand != nil || selfCompactDispatchID != nil || computerUseAttempt != nil
+        isPeerMessage || isLaneUpdate || periodicWakeID != nil || providerControlCommand != nil || selfCompactDispatchID != nil || computerUseAttempt != nil
     }
 
     var isLaneUpdate: Bool {
