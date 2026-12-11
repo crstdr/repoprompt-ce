@@ -89,7 +89,7 @@ extension AgentSessionComposerSubmitRuntime {
         guard owner.membership(of: session)?.identity == receipt.membership.identity,
               session.sourceItemsRevision == receipt.expectedSourceRevision,
               session.items.indices.contains(index), session.items[index] == receipt.item,
-              session.removeItem(at: index) != nil else { return false }
+              AgentSessionTranscriptRefreshRuntime.discardUndispatchedRequest(receipt.item.id, from: session) else { return false }
         guard owner.membership(of: session)?.identity == receipt.membership.identity else { return true }
         owner.presentation.requestUIRefresh(for: session, urgent: true)
         if owner.membership(of: session)?.identity == receipt.membership.identity { owner.persistence.scheduleSave(for: session) }
@@ -137,8 +137,9 @@ extension AgentSessionComposerSubmitRuntime {
         claim.cancellation.retainProducer()
         return .queued(Task { [self, host] in
             defer { claim.cancellation.releaseProducer() }
+            let recoversRejectedCodexStart = agent == .codexExec && turn.providerSwitchPreparation != nil && turn.promotedQueueID == nil
             let startupOutcome: AgentRunStartOutcomeRecorder? = if turn.promotedDispatchObservation != nil
-                || (agent == .antigravity && turn.providerSwitchPreparation != nil)
+                || (agent == .antigravity && turn.providerSwitchPreparation != nil) || recoversRejectedCodexStart
             {
                 {
                     let recorder = AgentRunStartOutcomeRecorder()
@@ -174,6 +175,19 @@ extension AgentSessionComposerSubmitRuntime {
                     guard self.rollbackCanonicalPublication(turn, claim: claim, message: message) else { return }
                     session.settleLocalComposerOrigin(turn.options.localComposerCandidate, disposition: .rolledBack)
                     rejectedPresentation?(message)
+                }
+            }
+            if recoversRejectedCodexStart {
+                startupOutcome?.recoverRejectedCodexStart = { ownership, message in
+                    guard command.isCurrent, !claim.cancellation.isWithdrawn else { return }
+                    await owner.linkExecution?.providerSwitchRecoverRejectedCodexStart(
+                        session: session, ownership: ownership, inputID: turn.userItemID
+                    ) {
+                        guard self.rollbackCanonicalPublication(turn, claim: claim, message: message) else { return false }
+                        session.settleLocalComposerOrigin(turn.options.localComposerCandidate, disposition: .rolledBack)
+                        rejectedPresentation?(message)
+                        return true
+                    }
                 }
             }
             let result: CodexAgentModeCoordinator.NativeSendOutcome? = if command.isCurrent, isCurrent(claim), session.selectedAgent == agent,
