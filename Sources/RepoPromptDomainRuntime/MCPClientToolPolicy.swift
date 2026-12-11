@@ -1,17 +1,17 @@
 import Foundation
 
-package enum MCPClientTaskRole: String, CaseIterable, Sendable {
+package enum MCPClientTaskRole: String, CaseIterable {
     case direct
     case explore
     case engineer
 }
 
-package enum MCPClientToolAnnotationProfile: String, CaseIterable, Sendable {
+package enum MCPClientToolAnnotationProfile: String, CaseIterable {
     case canonical
     case suppressReadOnlyHint = "suppress_read_only_hint"
 }
 
-package enum MCPClientToolPolicyProfile: String, CaseIterable, Sendable {
+package enum MCPClientToolPolicyProfile: String, CaseIterable {
     case direct
     case discovery
     case agentModeGenericExplore = "agent_mode_generic_explore"
@@ -24,7 +24,7 @@ package enum MCPClientToolPolicyProfile: String, CaseIterable, Sendable {
     case agentModeGrokBuildEngineer = "agent_mode_grok_build_engineer"
 }
 
-package struct MCPClientToolPolicyClassification: Sendable {
+package struct MCPClientToolPolicyClassification {
     package let profile: MCPClientToolPolicyProfile
     package let restrictedCapabilities: Set<MCPToolCapability>
     package let grantedCapabilities: Set<MCPToolCapability>
@@ -48,18 +48,19 @@ package enum MCPClientToolPolicyCatalog {
         .agentExploreControl,
         .agentSessionLinkControl,
         .agentSessionAdmin,
+        .agentPeerMessaging,
         .agentReasoningControl,
-        .statusPublication,
+        .statusPublication
     ]
 
     package static let discoveryGrantedCapabilities: Set<MCPToolCapability> = [
-        .userInteraction,
+        .userInteraction
     ]
 
     package static let agentModeRestrictedCapabilities: Set<MCPToolCapability> = [
         .workspaceMutate,
         .conversationHelper,
-        .conversationSend,
+        .conversationSend
     ]
 
     package static let agentModeGenericGrantedCapabilities: Set<MCPToolCapability> = [
@@ -68,7 +69,7 @@ package enum MCPClientToolPolicyCatalog {
         .agentSelfControl,
         .statusPublication,
         .agentConversationSend,
-        .conversationLog,
+        .conversationLog
     ]
 
     package static let agentModeNativeGrantedCapabilities: Set<MCPToolCapability> = [
@@ -76,7 +77,7 @@ package enum MCPClientToolPolicyCatalog {
         .agentSelfControl,
         .statusPublication,
         .agentConversationSend,
-        .conversationLog,
+        .conversationLog
     ]
 
     /// Capabilities that are advertised and callable only when the connection's effective policy
@@ -100,6 +101,7 @@ package enum MCPClientToolPolicyCatalog {
         .agentSessionLinkControl,
         .agentSelfControl,
         .agentSessionAdmin,
+        .agentPeerMessaging
     ]
 
     package static let classifications: [MCPClientToolPolicyProfile: MCPClientToolPolicyClassification] = [
@@ -182,7 +184,7 @@ package enum MCPClientToolPolicyCatalog {
             role: .engineer,
             allowsAgentExternalControlTools: false,
             annotationProfile: .canonical
-        ),
+        )
     ]
 
     package static let policyGatedToolNames = MCPDomainToolCatalog.toolNames(for: policyGatedCapabilities)
@@ -202,7 +204,7 @@ package enum MCPClientToolPolicyCatalog {
         return [
             .direct: exploreControlTools,
             .explore: MCPDomainToolCatalog.toolNames(for: exploreCapabilities).union(exploreControlTools),
-            .engineer: agentExternalControlToolNames,
+            .engineer: agentExternalControlToolNames
         ]
     }()
 

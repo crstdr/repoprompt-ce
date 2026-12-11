@@ -954,7 +954,7 @@ extension ToolOutputFormatter {
             return formatAgentRun(args: args, value: result)
         case "agent_manage":
             return formatAgentManage(args: args, value: result)
-        case MCPWindowToolName.selfNoop:
+        case MCPWindowToolName.agentMessage, MCPWindowToolName.selfNoop:
             // Native quiet-check-in evidence consumes the exact acknowledgement object.
             return [.text(rawJSONString(result))]
         case "session_admin":

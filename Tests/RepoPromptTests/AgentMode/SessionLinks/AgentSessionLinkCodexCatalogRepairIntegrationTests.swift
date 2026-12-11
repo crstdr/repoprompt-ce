@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Darwin
 import Foundation
@@ -424,6 +425,101 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
     }
 
     #if DEBUG
+        func testPeerProductionDirectoryAtVisualWindowScaleAndEligibilityTransitions() async throws {
+            let settings = GlobalSettingsStore.shared
+            let wasEnabled = settings.agentMessagingEnabled()
+            let wasPaused = settings.automaticWakesPaused()
+            settings.setAgentMessagingEnabled(true)
+            settings.setAutomaticWakesPaused(true, commit: false)
+            var windows: [(WindowState, NSWindow)] = []
+            defer {
+                settings.setAgentMessagingEnabled(wasEnabled)
+                settings.setAutomaticWakesPaused(wasPaused, commit: false)
+            }
+            var endpoints: [(DomainAgentSessionLinkEndpointIdentity, AgentTabSession)] = []
+            for index in 0 ..< 35 {
+                let window = makeWindow()
+                let visual = NSWindow(contentRect: .init(x: 0, y: 0, width: 300, height: 200), styleMask: .borderless, backing: .buffered, defer: true)
+                windows.append((window, visual))
+                WindowStatesManager.shared.registerWindowState(window)
+                addTeardownBlock { @MainActor in
+                    window.attachWindow(nil)
+                    await window.tearDown()
+                    WindowStatesManager.shared.unregisterWindowState(window)
+                    withExtendedLifetime(visual) {}
+                }
+                await window.workspaceManager.awaitInitialized()
+                let tabIDs = (0 ..< (index < 20 ? 9 : 8)).map { _ in UUID() }
+                let workspace = WorkspaceModel(
+                    name: "Peer scale \(index)", repoPaths: [], ephemeralFlag: true,
+                    composeTabs: tabIDs.map { ComposeTabState(id: $0) }, activeComposeTabID: tabIDs.first
+                )
+                window.workspaceManager.workspaces.append(workspace)
+                window.workspaceManager.activeWorkspace = workspace
+                window.promptManager.loadComposeTabsFromWorkspace(workspace, syncPromptText: true)
+                let model = window.agentModeViewModel
+                for tabID in tabIDs {
+                    let session = model.session(for: tabID)
+                    session.hasLoadedPersistedState = true
+                    _ = try XCTUnwrap(model.test_installPersistentSessionBinding(sessionID: UUID(), on: session, updateWorkspaceMetadata: true))
+                    session.recordRestorationAuthoritative(.persistedPayloadApplied)
+                    try endpoints.append((AgentSessionLinkEndpointTestSupport.endpoint(model, tabID: tabID), session))
+                }
+                window.attachWindow(visual)
+            }
+            XCTAssertEqual(endpoints.count, 300)
+            let (sender, senderSession) = endpoints[0]
+            let (recipient, recipientSession) = endpoints[9]
+            let runtime = windows[1].0.agentModeViewModel.linkExecutionRuntime
+            let list: [String: Value] = ["op": .string("list")]
+            let send: [String: Value] = ["op": .string("send"), "session_id": .string(recipient.sessionID.uuidString), "message": .string("Peer message")]
+            let clock = ContinuousClock()
+            var samples: [Duration] = []
+            for _ in 0 ..< 5 {
+                for (window, _) in windows {
+                    window.agentModeViewModel.test_resetPersistentBindingResolutionSnapshotBuildCount()
+                }
+                let start = clock.now
+                let result = try await AgentPeerMessageMCPToolService.execute(list, sender: sender)
+                samples.append(start.duration(to: clock.now))
+                guard case let .object(object) = result, case let .array(peers)? = object["peers"] else {
+                    return XCTFail("Expected peer inventory")
+                }
+                XCTAssertEqual(peers.count, 299)
+                for peer in peers {
+                    guard case let .object(row) = peer else { return XCTFail("Expected a peer row") }
+                    XCTAssertEqual(Set(row.keys), ["session_id", "name", "workspace_name", "same_workspace"])
+                }
+                XCTAssertEqual(windows.reduce(0) { $0 + $1.0.agentModeViewModel.test_persistentBindingResolutionBuildCount }, 70)
+            }
+            print("[PeerDiscoveryScale] 35 registered windows, 300 live tabs, 5 lists: median=\(samples.sorted()[2]), max=\(samples.max()!)")
+            func assertUnavailable() async {
+                do {
+                    _ = try await AgentPeerMessageMCPToolService.execute(send, sender: sender)
+                    XCTFail("Expected uniform peer denial")
+                } catch {
+                    XCTAssertTrue(String(describing: error).contains(AgentPeerMessageMCPToolService.unavailable))
+                }
+            }
+            senderSession.codexComputerUseArmingRequestID = UUID()
+            await assertUnavailable()
+            senderSession.codexComputerUseArmingRequestID = nil
+            recipientSession.codexComputerUseArmingRequestID = UUID()
+            await assertUnavailable()
+            recipientSession.codexComputerUseArmingRequestID = nil
+            let paused = try await AgentPeerMessageMCPToolService.execute(send, sender: sender)
+            XCTAssertEqual(paused, .object(["result": .string("queued"), "paused": .bool(true)]))
+            windows[0].0.attachWindow(nil)
+            runtime.redrivePeerMessages()
+            XCTAssertTrue(runtime.peerMessages.isEmpty)
+            windows[0].0.attachWindow(windows[0].1)
+            _ = try await AgentPeerMessageMCPToolService.execute(send, sender: sender)
+            settings.setAgentMessagingEnabled(false)
+            XCTAssertTrue(runtime.peerMessages.isEmpty)
+            await assertUnavailable()
+            XCTAssertFalse(recipientSession.items.contains { $0.kind == .user })
+        }
+
         private func installRoutingSnapshot(for tabID: UUID, in window: WindowState) async throws {
             let workspace = window.workspaceManager.createWorkspace(
                 name: "Run catalog observation \(UUID().uuidString.prefix(8))",
@@ -1000,11 +1096,73 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             XCTAssertNil(vm.sessions[sentinel.id], "The unrelated sentinel must remain unhydrated")
         }
 
+        func testPeerMessagingOverRoutedSocketWithdrawsToolAndFencesBothComputerUseEndpoints() async throws {
+            try await MCPSharedServerTestLease.shared.withLease { _ in
+                try await self.exerciseLiveDiscovery(peerMessaging: true)
+            }
+        }
+
+        private func exercisePeerMessagingSocket(
+            window: WindowState, sender: AgentTabSession, target: AgentTabSession,
+            connection: PersistentMCPTestEndpoint, provider: HeldDiscoveryProvider
+        ) async throws {
+            let settings = GlobalSettingsStore.shared
+            let wasEnabled = settings.agentMessagingEnabled()
+            let wasPaused = settings.automaticWakesPaused()
+            settings.setAgentMessagingEnabled(true)
+            settings.setAutomaticWakesPaused(true, commit: false)
+            let visual = NSWindow(contentRect: .init(x: 0, y: 0, width: 300, height: 200), styleMask: .borderless, backing: .buffered, defer: true)
+            window.attachWindow(visual)
+            defer {
+                withExtendedLifetime(visual) { window.attachWindow(nil) }
+                AgentPeerMessageMCPToolService.setEnabled(wasEnabled)
+                settings.setAutomaticWakesPaused(wasPaused, commit: false)
+            }
+            let name = MCPWindowToolName.agentMessage
+            let before = try await provider.listTools()
+            XCTAssertTrue(before.contains(name))
+            let targetID = try XCTUnwrap(target.activeAgentSessionID)
+            let arguments: [String: Any] = ["op": "send", "session_id": targetID.uuidString, "message": "Peer text"]
+            func send(expectError: Bool) async throws {
+                let reply = try await connection.callTool(name: name, arguments: arguments, timeoutSeconds: 5)
+                let response = try MCPExportWatchdogIntegrationTests.responseObject(from: reply)
+                let result = try XCTUnwrap(response["result"] as? [String: Any], reply.rawJSON)
+                XCTAssertEqual(result["isError"] as? Bool == true, expectError, reply.rawJSON)
+                if expectError { XCTAssertTrue(reply.rawJSON.contains("not available for this session"), reply.rawJSON) }
+            }
+            let notice = expectation(description: "Peer setting withdraws the tool on the routed connection")
+            notice.assertForOverFulfill = false
+            let frames = DiscoveryNotificationFrames()
+            connection.client.observeNotifications { data in
+                if frames.captureListChanged(data) { notice.fulfill() }
+            }
+            AgentPeerMessageMCPToolService.setEnabled(false)
+            await fulfillment(of: [notice], timeout: 5)
+            let disabled = try await provider.listTools()
+            XCTAssertFalse(disabled.contains(name))
+            try await send(expectError: true)
+            AgentPeerMessageMCPToolService.setEnabled(true)
+            sender.codexComputerUseArmingRequestID = UUID()
+            try await send(expectError: true)
+            sender.codexComputerUseArmingRequestID = nil
+            target.codexComputerUseArmingRequestID = UUID()
+            try await send(expectError: true)
+            target.codexComputerUseArmingRequestID = nil
+            try await send(expectError: false)
+            let runtime = window.agentModeViewModel.linkExecutionRuntime
+            XCTAssertEqual(runtime.peerMessages.values.flatMap(\.self).count, 1)
+            sender.codexComputerUseArmingRequestID = UUID()
+            XCTAssertTrue(runtime.peerMessages.isEmpty, "A queued sender that becomes ineligible must be removed")
+            sender.codexComputerUseArmingRequestID = nil
+            XCTAssertFalse(target.items.contains { $0.kind == .user })
+        }
+
         private func exerciseLiveDiscovery(
             activate: Bool = false, inbound: Bool = false, originalQualificationFamilyABA: Bool = false,
             proofMutation: ProofMutation? = nil, contractJourney: Bool = false, withoutSelectingWorkspace: Bool = false,
             w0fProvider: AgentProviderKind? = nil,
-            w2Probe: W2Probe? = nil, w3Ring: Bool = false, w3Reprompt: Bool = false, w4Display: Bool = false
+            w2Probe: W2Probe? = nil, w3Ring: Bool = false, w3Reprompt: Bool = false, w4Display: Bool = false,
+            peerMessaging: Bool = false
         ) async throws {
             let originalFullAccess = OverseerGlobalAutoApprove.isEnabled
             if contractJourney { OverseerGlobalAutoApprove.isEnabled = { true } }
@@ -1302,6 +1460,11 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                 )
                 transport = connection
                 await provider.attach(connection)
+                if peerMessaging {
+                    try await exercisePeerMessagingSocket(window: window, sender: observer, target: target, connection: connection, provider: provider)
+                    await cleanup()
+                    return
+                }
                 let turnID = try await provider.sendUserMessage("Hold this synthetic turn until the test releases it.")
                 let heldTurn = await provider.heldTurnSnapshot
                 XCTAssertEqual(heldTurn.activeTurnID, turnID)

@@ -13,7 +13,7 @@ final class MCPDomainStandaloneCompositionTests: XCTestCase {
             profileIdentifier: "test",
             storageDirectory: root.appendingPathComponent("Runtime", isDirectory: true),
             eventDirectory: root.appendingPathComponent("Events", isDirectory: true),
-            temporaryDirectory: root.appendingPathComponent("Temporary", isDirectory: true),
+            temporaryDirectory: root.appendingPathComponent("Temporary", isDirectory: true)
         ))
         try await runtime.start()
         let scopeID = DomainStandaloneScopeID()
@@ -33,8 +33,8 @@ final class MCPDomainStandaloneCompositionTests: XCTestCase {
         )
         let canonicalNames = MCPDomainCanonicalToolDefinitions.definitions.map(\.name)
         XCTAssertEqual(canonicalNames, MCPDomainToolCatalog.orderedToolNames)
-        XCTAssertEqual(canonicalNames.count, 33)
-        XCTAssertEqual(Set(canonicalNames).count, 33)
+        XCTAssertEqual(canonicalNames.count, 34)
+        XCTAssertEqual(Set(canonicalNames).count, 34)
 
         for name in MCPGlobalToolName.orderedToolNames {
             let resolution = await runtime.toolRegistry.resolve(toolName: name, scope: .application)
@@ -46,7 +46,7 @@ final class MCPDomainStandaloneCompositionTests: XCTestCase {
         }
 
         let snapshot = await runtime.toolRegistry.snapshot()
-        XCTAssertEqual(snapshot.fingerprintsByToolName.count, 33)
+        XCTAssertEqual(snapshot.fingerprintsByToolName.count, 34)
         XCTAssertEqual(Set(snapshot.fingerprintsByToolName.keys), Set(canonicalNames))
 
         // Delegation scopes are app-owned Agent-session authority: direct-headless keeps the canonical
@@ -61,6 +61,18 @@ final class MCPDomainStandaloneCompositionTests: XCTestCase {
             XCTFail("Standalone session_admin must fail closed")
         } catch {
             XCTAssertTrue(String(describing: error).contains("session_admin is not available"), "\(error)")
+        }
+
+        let peerCandidate = await runtime.toolRegistry.resolve(
+            toolName: MCPWindowToolName.agentMessage,
+            scope: .standalone(id: scopeID)
+        )
+        let peer = try XCTUnwrap(peerCandidate).binding
+        do {
+            _ = try await peer(["op": .string("list")])
+            XCTFail("Standalone agent_message must fail closed")
+        } catch let MCPDomainCallPolicyDenial.missingAdditionalGrant(toolName) {
+            XCTAssertEqual(toolName, MCPWindowToolName.agentMessage)
         }
 
         let noopCandidate = await runtime.toolRegistry.resolve(
@@ -341,32 +353,115 @@ private struct StandaloneCapabilityProbe: DomainGlobalControlBackend,
         try DomainPhysicalToolResult(["ok": true])
     }
 
-    func accessSettings(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult { try result() }
-    func routeContext(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult { try result() }
-    func manageWorkspaceLifecycle(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult { try result() }
-    func mutateSelection(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult { try result() }
-    func inspectCodeStructure(_: DomainPhysicalReadRequest) async throws -> DomainPhysicalToolResult { try result() }
-    func renderFileTree(_: DomainPhysicalReadRequest) async throws -> DomainPhysicalToolResult { try result() }
-    func readFile(_: DomainPhysicalReadRequest) async throws -> DomainPhysicalToolResult { try result() }
-    func searchFiles(_: DomainPhysicalReadRequest) async throws -> DomainPhysicalToolResult { try result() }
-    func renderWorkspaceContext(_: DomainPhysicalReadRequest) async throws -> DomainPhysicalToolResult { try result() }
-    func accessPrompt(_: DomainPhysicalReadRequest) async throws -> DomainPhysicalToolResult { try result() }
-    func manageFiles(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult { try result() }
-    func applyFileEdits(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult { try result() }
-    func accessOracleUtilities(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult { try result() }
-    func startOracleConversation(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult { try result() }
-    func continueOracleConversation(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult { try result() }
-    func readOracleLog(_: DomainPhysicalReadRequest) async throws -> DomainPhysicalToolResult { try result() }
-    func buildContext(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult { try result() }
-    func requestUserInput(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult { try result() }
-    func inspectGit(_: DomainPhysicalReadRequest) async throws -> DomainPhysicalToolResult { try result() }
-    func manageWorktree(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult { try result() }
-    func explore(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult { try result() }
-    func run(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult { try result() }
-    func manage(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult { try result() }
-    func monitorSessionLink(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult { try result() }
-    func shareThoughts(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult { try result() }
-    func publishStatus(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult { try result() }
-    func waitForInstruction(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult { try result() }
-    func inspectHistory(_: DomainPhysicalReadRequest) async throws -> DomainPhysicalToolResult { try result() }
+    func accessSettings(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult {
+        try result()
+    }
+
+    func routeContext(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult {
+        try result()
+    }
+
+    func manageWorkspaceLifecycle(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult {
+        try result()
+    }
+
+    func mutateSelection(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult {
+        try result()
+    }
+
+    func inspectCodeStructure(_: DomainPhysicalReadRequest) async throws -> DomainPhysicalToolResult {
+        try result()
+    }
+
+    func renderFileTree(_: DomainPhysicalReadRequest) async throws -> DomainPhysicalToolResult {
+        try result()
+    }
+
+    func readFile(_: DomainPhysicalReadRequest) async throws -> DomainPhysicalToolResult {
+        try result()
+    }
+
+    func searchFiles(_: DomainPhysicalReadRequest) async throws -> DomainPhysicalToolResult {
+        try result()
+    }
+
+    func renderWorkspaceContext(_: DomainPhysicalReadRequest) async throws -> DomainPhysicalToolResult {
+        try result()
+    }
+
+    func accessPrompt(_: DomainPhysicalReadRequest) async throws -> DomainPhysicalToolResult {
+        try result()
+    }
+
+    func manageFiles(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult {
+        try result()
+    }
+
+    func applyFileEdits(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult {
+        try result()
+    }
+
+    func accessOracleUtilities(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult {
+        try result()
+    }
+
+    func startOracleConversation(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult {
+        try result()
+    }
+
+    func continueOracleConversation(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult {
+        try result()
+    }
+
+    func readOracleLog(_: DomainPhysicalReadRequest) async throws -> DomainPhysicalToolResult {
+        try result()
+    }
+
+    func buildContext(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult {
+        try result()
+    }
+
+    func requestUserInput(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult {
+        try result()
+    }
+
+    func inspectGit(_: DomainPhysicalReadRequest) async throws -> DomainPhysicalToolResult {
+        try result()
+    }
+
+    func manageWorktree(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult {
+        try result()
+    }
+
+    func explore(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult {
+        try result()
+    }
+
+    func run(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult {
+        try result()
+    }
+
+    func manage(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult {
+        try result()
+    }
+
+    func monitorSessionLink(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult {
+        try result()
+    }
+
+    func shareThoughts(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult {
+        try result()
+    }
+
+    func publishStatus(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult {
+        try result()
+    }
+
+    func waitForInstruction(_: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult {
+        try result()
+    }
+
+    func inspectHistory(_: DomainPhysicalReadRequest) async throws -> DomainPhysicalToolResult {
+        try result()
+    }
 }

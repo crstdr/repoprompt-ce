@@ -1106,6 +1106,17 @@ final class MCPServerViewModel: ObservableObject {
         )
     }
 
+    @MainActor
+    private func executePeerMessage(_ args: [String: Value], route: MCPHostRouteResources) async throws -> Value {
+        let metadata = await captureRequestMetadata()
+        let invocation = try service.captureInvocationContext(toolName: MCPWindowToolName.agentMessage, expectedWindowID: windowID)
+        let sender = await resolveAgentSessionLinkModelObserverEndpoint(
+            route: route, metadata: metadata,
+            modelRouteToken: invocation.dispatchAuthorization?.windowIdentity?.modelRouteToken
+        )
+        return try await AgentPeerMessageMCPToolService.execute(args, sender: sender)
+    }
+
     private func agentSessionLinkToolService(route routeResources: MCPHostRouteResources) -> AgentSessionLinkMCPToolService {
         makeAgentSessionLinkToolService(route: routeResources)
     }
@@ -1423,6 +1434,10 @@ final class MCPServerViewModel: ObservableObject {
             executeAgentManage: { [weak self] args in
                 guard let self else { throw MCPError.internalError("Window deallocated while executing agent_manage") }
                 return try await agentManageToolService(route: routeResources).execute(args: args)
+            },
+            executeAgentMessage: { [weak self] args in
+                guard let self else { throw MCPError.internalError("Window deallocated while executing agent_message") }
+                return try await executePeerMessage(args, route: routeResources)
             },
             executeAgentSessionLink: { [weak self] args in
                 guard let self else {
@@ -3599,7 +3614,12 @@ final class MCPServerViewModel: ObservableObject {
                       hint: metadata.tabContextHint,
                       modelRouteToken: invocationContext.dispatchAuthorization?.windowIdentity?.modelRouteToken
                   ) != nil
-            else { throw MCPError.invalidParams(ServerNetworkManager.modelRouteUnavailableMessage) }
+            else {
+                throw MCPError.invalidParams(
+                    name == MCPWindowToolName.agentMessage
+                        ? AgentPeerMessageMCPToolService.unavailable : ServerNetworkManager.modelRouteUnavailableMessage
+                )
+            }
             modelRoute = route
         } else {
             modelRoute = nil

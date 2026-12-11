@@ -132,6 +132,14 @@ struct AgentModeGeneralSettingsView: View {
                         )
                     )
                     SettingToggle(
+                        title: "Allow agents to message each other",
+                        description: "Agent chats in open windows can find each other and send messages that start a turn when the recipient is idle. Turning this off discards queued peer messages.",
+                        isOn: Binding(
+                            get: { globalSettings.agentMessagingEnabled() },
+                            set: { AgentPeerMessageMCPToolService.setEnabled($0) }
+                        )
+                    )
+                    SettingToggle(
                         title: "Allow agents to change their own wake settings",
                         description: "Each agent can change only its own chat's Keep-alive; overseers can also change their Auto-wake settings. More frequent wakes can use more model turns and incur provider charges.",
                         isOn: Binding(

@@ -410,7 +410,7 @@ final class AgentSessionRunStartRuntime {
             // context would make it ordinary prose the provider no longer recognizes as a command.
             initialMessageForRun = if directStartOptions.computerUseAttempt != nil {
                 ComputerUseHelperAttempt.instructionProvenance + "\n\n" + augmentedInitialMessage
-            } else if let switchMessages { switchMessages.initial } else { directStartOptions.providerControlCommand != nil
+            } else if let switchMessages { switchMessages.initial } else { directStartOptions.isPeerMessage || directStartOptions.providerControlCommand != nil
                 || directStartOptions.selfCompactDispatchID?.stage == .note
                 ? augmentedInitialMessage
                 : try await environment.input.buildInitialThreadMessageIfNeeded(

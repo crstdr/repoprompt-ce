@@ -98,6 +98,15 @@ final class AgentSessionLinkExecutionRuntime {
     /// Display labels are optional and never participate in authority or receipt qualification.
     var displayProps: (@MainActor (DomainAgentSessionLinkEndpointIdentity) -> AgentMonitorPillProps?)?
 
+    var peerMessages: [DomainAgentSessionLinkEndpointIdentity: [AgentPeerMessageEntry]] = [:]
+    var peerTurnBudgets: [DomainAgentSessionLinkEndpointIdentity: AgentPeerTurnBudget] = [:]
+    var peerReadinessObservations: [DomainAgentSessionLinkEndpointIdentity: AnyCancellable] = [:]
+    var peerInFlight: Set<DomainAgentSessionLinkEndpointIdentity> = []
+    var peerEndpointIsEligible: @MainActor (DomainAgentSessionLinkEndpointIdentity) -> Bool = {
+        AgentPeerMessageMCPToolService.endpointIsEligible($0)
+    }
+
+    private var agentMessagingEnabledObservation: AnyCancellable?
     private var automaticWakePauseObservation: AnyCancellable?
 
     init(scope: AgentSessionRuntimeStore.Scope, routeID: Int, commands: Commands, diagnostics: any AgentSessionLinkCatalogEventSink) {
@@ -105,6 +114,9 @@ final class AgentSessionLinkExecutionRuntime {
         self.routeID = routeID
         self.commands = commands
         catalogDiagnosticsSink = diagnostics
+        agentMessagingEnabledObservation = GlobalSettingsStore.shared.agentMessagingEnabledChanges.sink { [weak self] enabled in
+            MainActor.assumeIsolated { if !enabled { self?.dropAllPeerMessages() } }
+        }
         automaticWakePauseObservation = GlobalSettingsStore.shared.automaticWakePauseChanges.sink { [weak self] paused in
             MainActor.assumeIsolated { self?.agentSessionLinkAutomaticWakePauseDidChange(paused) }
         }

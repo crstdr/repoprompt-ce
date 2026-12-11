@@ -384,6 +384,7 @@ enum MCPAppPhysicalCapabilityAdapters {
         let executeAgentExplore: ExecuteTool
         let executeAgentRun: ExecuteTool
         let executeAgentManage: ExecuteTool
+        let executeAgentMessage: ExecuteTool
         let executeAgentSessionLink: ExecuteTool
         let executeBecomeOverseer: ExecuteTool
         let executeAgentSelf: ExecuteTool

@@ -16,6 +16,7 @@ extension AgentSessionLinkExecutionRuntime {
         taggedFiles: [AgentTaggedFileAttachment] = [],
         skipsAugmentation: Bool = false,
         skipsSlashExpansion: Bool = false,
+        skipsInitialThreadContext: Bool = false,
         inputAlreadyIncludesSupplement: Bool = false,
         supplementalInput: String? = nil,
         autoWakeID: UUID? = nil,
@@ -78,7 +79,7 @@ extension AgentSessionLinkExecutionRuntime {
                 onTaggedFileFailures: { taggedFileFailures = $0 }
             )
             guard inputIsCurrent() else { return .failure(.targetStopped) }
-            initial = try await commands.input.buildInitialThreadMessageIfNeeded(
+            initial = skipsInitialThreadContext ? augmented : try await commands.input.buildInitialThreadMessageIfNeeded(
                 session: session, initialMessage: augmented,
                 input: {
                     let input = try await commands.initialThreadInput(session, command)
@@ -742,15 +743,19 @@ extension AgentSessionLinkExecutionRuntime {
         }
         defer { withExtendedLifetime(command) {} }
         let writer = command.writer
+        let isPeerMessage = externalInputMetadata?.origin == .peerAgent
         var switchPreparation = providerSwitchPreparation
         if liveSession.pendingHandoff.providerSwitchDelivery != nil,
            liveSession.pendingHandoff.providerSwitchAcceptedID == nil, switchPreparation == nil
         {
             let input = liveSession.isCodexComputerUseArmed
                 ? CodexComputerUseWorkflow.renderProviderPrompt(userInstructions: providerMessage) : providerMessage
-            switch await providerSwitchSendAdmission(session: liveSession, input: input, isCurrent: {
-                stopFence.permitsStart(of: liveSession) && self.composerSubmitClaimIsCurrent(claim) && dispatchIsCurrent()
-            }) {
+            switch await providerSwitchSendAdmission(
+                session: liveSession, input: input, skipsAugmentation: isPeerMessage,
+                skipsInitialThreadContext: isPeerMessage, isCurrent: {
+                    stopFence.permitsStart(of: liveSession) && self.composerSubmitClaimIsCurrent(claim) && dispatchIsCurrent()
+                }
+            ) {
             case let .failure(failure):
                 releaseComposerSubmitClaim(claim)
                 return .blocked(failure)
@@ -832,6 +837,7 @@ extension AgentSessionLinkExecutionRuntime {
             acceptedAt: Date(), providerMessage: providerMessage, stopFence: stopFence,
             providerSwitchPreparation: switchPreparation,
             externalInputFence: prePersistIsCurrent.map { AgentProviderLaunchInput.DispatchFence($0) },
+            isPeerMessage: isPeerMessage,
             acpInitialProvenance: initialProvenance,
             dispatchIsCurrent: dispatchIsCurrent
         )
@@ -843,6 +849,7 @@ extension AgentSessionLinkExecutionRuntime {
         stopFence: AgentRunStartStopFence,
         providerSwitchPreparation: ProviderSwitchSendPreparation? = nil,
         externalInputFence: AgentProviderLaunchInput.DispatchFence? = nil,
+        isPeerMessage: Bool = false,
         acpInitialProvenance: [AgentACPSteeringAttemptLedger.ReplayableUserIntent]? = nil,
         dispatchIsCurrent: @MainActor () -> Bool
     ) async -> AgentSessionLinkSendTransactionOutcome {
@@ -928,7 +935,8 @@ extension AgentSessionLinkExecutionRuntime {
             command: command,
             initialMessage: dispatchedProviderMessage,
             directStartOptions: AgentDirectRunStartOptions(
-                ignoresPendingHandoff: true, stopFence: stopFence, externalInputFence: externalInputFence
+                ignoresPendingHandoff: true, stopFence: stopFence, externalInputFence: externalInputFence,
+                isPeerMessage: isPeerMessage
             ),
             startOutcome: startRecorder,
             providerSwitchPreparation: providerSwitchPreparation

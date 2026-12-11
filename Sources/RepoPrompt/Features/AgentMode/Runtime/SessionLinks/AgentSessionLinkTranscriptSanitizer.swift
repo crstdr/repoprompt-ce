@@ -43,11 +43,13 @@ enum AgentSessionLinkTranscriptExternalSource: String, Equatable {
     case localClient = "local_client"
     case mcpClient = "mcp_client"
     case externalClient = "external_client"
+    case peerAgent = "peer_agent"
 
     init(origin: AgentExternalInputMetadata.Origin) {
         switch origin {
         case .externalClient, .agentsMap: self = .localClient
         case .mcpResident: self = .mcpClient
+        case .peerAgent: self = .peerAgent
         case .unknownExternal: self = .externalClient
         }
     }

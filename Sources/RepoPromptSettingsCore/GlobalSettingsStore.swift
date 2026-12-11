@@ -67,6 +67,11 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
     @Published package private(set) var sessionDismissedPersistenceBlockReason: GlobalSettingsPersistenceBlockReason?
 
     package var globalDefaults = GlobalDefaults(discoverAgentRaw: nil, discoverModelsByAgent: nil)
+    private let agentMessagingEnabledSubject = PassthroughSubject<Bool, Never>()
+    package var agentMessagingEnabledChanges: AnyPublisher<Bool, Never> {
+        agentMessagingEnabledSubject.eraseToAnyPublisher()
+    }
+
     private let automaticWakePauseSubject = PassthroughSubject<Bool, Never>()
     package var automaticWakePauseChanges: AnyPublisher<Bool, Never> {
         automaticWakePauseSubject.eraseToAnyPublisher()
@@ -151,6 +156,10 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
             let paused = automaticWakesPaused()
             if paused != (oldValue.agentMode?.automaticWakesPaused ?? false) {
                 automaticWakePauseSubject.send(paused)
+            }
+            let messagingEnabled = agentMessagingEnabled()
+            if messagingEnabled != (oldValue.agentMode?.agentMessagingEnabled ?? true) {
+                agentMessagingEnabledSubject.send(messagingEnabled)
             }
             // Settings installation and UI updates both revoke live authority on master-off.
             let masterEnabled = computerUseMasterEnabled
@@ -1516,6 +1525,15 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
     package func setAllowsSelfWakeConfiguration(_ allowed: Bool) {
         guard allowsSelfWakeConfiguration() != allowed else { return }
         updateAgentModeScalar(commit: true) { $0.allowsSelfWakeConfiguration = allowed }
+    }
+
+    package func agentMessagingEnabled() -> Bool {
+        scalarPreferences.agentMode?.agentMessagingEnabled ?? true
+    }
+
+    package func setAgentMessagingEnabled(_ enabled: Bool) {
+        guard agentMessagingEnabled() != enabled else { return }
+        updateAgentModeScalar(commit: true) { $0.agentMessagingEnabled = enabled }
     }
 
     package func automaticWakesPaused() -> Bool {
