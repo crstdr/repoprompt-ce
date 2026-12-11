@@ -626,27 +626,30 @@ public enum AgentUserInputOrigin: String, Codable, Sendable, Equatable {
 /// App-owned provenance for noncomposer local client input. Labels are display data, not caller identity.
 public struct AgentExternalInputMetadata: Codable, Sendable, Equatable, Hashable {
     public enum Origin: String, Codable, Sendable {
-        case externalClient, agentsMap, mcpResident, unknownExternal
+        case externalClient, agentsMap, mcpResident, peerAgent, unknownExternal
     }
 
     public let origin: Origin
     public let clientLabel: String?
     public let context: String?
+    public let sourceSessionID: UUID?
 
-    public init(origin: Origin, clientLabel: String? = nil, context: String? = nil) {
+    public init(origin: Origin, clientLabel: String? = nil, context: String? = nil, sourceSessionID: UUID? = nil) {
         self.origin = origin
         self.clientLabel = clientLabel.flatMap { ExternalClientSend.isValidLabel($0) ? $0 : nil }
         self.context = context.flatMap { ExternalClientSend.isValidContext($0) ? $0 : nil }
+        self.sourceSessionID = origin == .peerAgent ? sourceSessionID : nil
     }
 
-    private enum CodingKeys: String, CodingKey { case origin, clientLabel, context }
+    private enum CodingKeys: String, CodingKey { case origin, clientLabel, context, sourceSessionID }
 
     public init(from decoder: any Decoder) throws {
         let box = try decoder.container(keyedBy: CodingKeys.self)
         self.init(
             origin: (try? box.decode(Origin.self, forKey: .origin)) ?? .unknownExternal,
             clientLabel: try? box.decode(String.self, forKey: .clientLabel),
-            context: try? box.decode(String.self, forKey: .context)
+            context: try? box.decode(String.self, forKey: .context),
+            sourceSessionID: try? box.decode(UUID.self, forKey: .sourceSessionID)
         )
     }
 

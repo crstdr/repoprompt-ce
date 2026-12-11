@@ -3879,6 +3879,10 @@ enum AgentTranscriptIO {
         var metrics = categories[.user] ?? .init()
         metrics.examinedCount += 1
         categories[.user] = metrics
+        if let peer = AgentPeerMessageEnvelope.render(metadata: request.externalInputMetadata, timestamp: request.timestamp, body: request.text) {
+            userAuthoredUTF8Bytes += peer.utf8.count
+            return peer
+        }
         let rendered = renderUserMessage?(request) ?? request.text
         userAuthoredUTF8Bytes += rendered.utf8.count
         return "<user>\(rendered)</user>"
@@ -4015,7 +4019,11 @@ enum AgentTranscriptIO {
                 defer { flatIndex += 1 }
                 switch row.kind {
                 case .user:
-                    forkItems.append(ForkItem(pos: pos, payload: .tagged(tag: "user", text: row.text), dropPriority: .essential, turnID: tid))
+                    if let peer = AgentPeerMessageEnvelope.render(metadata: row.externalInputMetadata, timestamp: row.timestamp, body: row.text) {
+                        forkItems.append(ForkItem(pos: pos, payload: .rawXML(peer), dropPriority: .essential, turnID: tid))
+                    } else {
+                        forkItems.append(ForkItem(pos: pos, payload: .tagged(tag: "user", text: row.text), dropPriority: .essential, turnID: tid))
+                    }
                     pos += 1
                 case .assistant, .assistantInline:
                     guard row.hasDisplayableAssistantBody else { continue }

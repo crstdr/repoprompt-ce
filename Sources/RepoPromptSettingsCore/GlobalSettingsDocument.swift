@@ -1185,6 +1185,7 @@ package struct GlobalScalarPreferences: Codable, Equatable {
         package var restrictMCPAgentDiscoveryToRoleLabels: Bool?
         package var agentSessionHandoffInstructions: String?
         package var automaticWakesPaused: Bool?
+        package var agentMessagingEnabled: Bool?
         package var allowsSelfWakeConfiguration: Bool?
         package var claudeWakeCompactionThresholdPercent: Int?
         package var subagentDefaultWaitSeconds: Int?
@@ -1228,6 +1229,7 @@ package struct GlobalScalarPreferences: Codable, Equatable {
             restrictMCPAgentDiscoveryToRoleLabels: Bool? = nil,
             agentSessionHandoffInstructions: String? = nil,
             automaticWakesPaused: Bool? = nil,
+            agentMessagingEnabled: Bool? = nil,
             allowsSelfWakeConfiguration: Bool? = nil,
             claudeWakeCompactionThresholdPercent: Int? = nil,
             subagentDefaultWaitSeconds: Int? = nil,
@@ -1268,6 +1270,7 @@ package struct GlobalScalarPreferences: Codable, Equatable {
             self.restrictMCPAgentDiscoveryToRoleLabels = restrictMCPAgentDiscoveryToRoleLabels
             self.agentSessionHandoffInstructions = agentSessionHandoffInstructions
             self.automaticWakesPaused = automaticWakesPaused
+            self.agentMessagingEnabled = agentMessagingEnabled
             self.allowsSelfWakeConfiguration = allowsSelfWakeConfiguration
             self.claudeWakeCompactionThresholdPercent = claudeWakeCompactionThresholdPercent
             self.subagentDefaultWaitSeconds = subagentDefaultWaitSeconds
