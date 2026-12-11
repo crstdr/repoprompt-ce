@@ -1904,6 +1904,62 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
 }
 
 final class AgentPeerMessageTests: XCTestCase {
+    func testPeerHistoryBoundsRawVisitsAndFailsClosed() throws {
+        let cap = AgentPeerTurnBudget.historyVisitLimit
+        let neutral = AgentChatItem.assistant("Not a request")
+        let human = AgentChatItem.user("Retained input", userInputOrigin: .localComposer)
+        var transcript = AgentTranscriptIO.buildTranscript(from: [human], terminalState: .completed)
+        var boundary = try XCTUnwrap(transcript.turns.first)
+        boundary.retentionTier = .archived
+        var requestless = boundary
+        requestless.request = nil
+
+        for rawCount in [cap - 1, cap, cap + 1, cap * 20] {
+            let rows = Array(repeating: neutral, count: rawCount)
+            transcript.turns = []
+            let working = AgentPeerTurnBudget.retainedCount(
+                workingItems: rows, transcript: transcript, liveItemIDs: [], hiddenItemIDs: []
+            )
+            transcript.turns = Array(repeating: requestless, count: rawCount)
+            let canonical = AgentPeerTurnBudget.retainedCount(
+                workingItems: [], transcript: transcript, liveItemIDs: [], hiddenItemIDs: []
+            )
+            let expectedCount = rawCount > cap ? AgentPeerTurnBudget.limit : 0
+            XCTAssertEqual(working.count, expectedCount)
+            XCTAssertEqual(canonical.count, expectedCount)
+            XCTAssertEqual(working.workingVisits, min(rawCount, cap))
+            XCTAssertEqual(canonical.canonicalVisits, min(rawCount, cap))
+        }
+
+        transcript.turns = [requestless, boundary] + Array(repeating: requestless, count: cap - 1)
+        let proven = AgentPeerTurnBudget.retainedCount(
+            workingItems: [], transcript: transcript, liveItemIDs: [], hiddenItemIDs: []
+        )
+        XCTAssertEqual(proven.count, 0)
+        XCTAssertEqual(proven.canonicalVisits, cap)
+        transcript.turns.append(requestless)
+        let uncertain = AgentPeerTurnBudget.retainedCount(
+            workingItems: [], transcript: transcript, liveItemIDs: [], hiddenItemIDs: []
+        )
+        XCTAssertEqual(uncertain.count, AgentPeerTurnBudget.limit)
+        XCTAssertEqual(uncertain.canonicalVisits, cap)
+        var budget = AgentPeerTurnBudget(retainedCount: uncertain.count)
+        XCTAssertFalse(budget.reserve(currentEpoch: 0))
+        XCTAssertTrue(budget.reserve(currentEpoch: 1), "A retained composer settlement advances the epoch")
+    }
+
+    func testPeerHistoryDoesNotAdvanceLookaheadAfterEighthCharge() {
+        let peer = AgentChatItem.user("Peer input", externalInputMetadata: .init(origin: .peerAgent))
+        let rows = Array(repeating: AgentChatItem.assistant("Older activity"), count: AgentPeerTurnBudget.historyVisitLimit)
+            + Array(repeating: peer, count: AgentPeerTurnBudget.limit)
+        let scan = AgentPeerTurnBudget.retainedCount(
+            workingItems: rows, transcript: AgentTranscriptIO.buildTranscript(from: []), liveItemIDs: [], hiddenItemIDs: []
+        )
+        XCTAssertEqual(scan.count, AgentPeerTurnBudget.limit)
+        XCTAssertEqual(scan.workingVisits, AgentPeerTurnBudget.limit)
+        XCTAssertEqual(scan.canonicalVisits, 0)
+    }
+
     func testRecipientBudgetStopsPingPongRingsAndFanIn() {
         for route in [[0, 1], [0, 1, 2], [0]] {
             var budgets = Array(repeating: AgentPeerTurnBudget(), count: route.count)

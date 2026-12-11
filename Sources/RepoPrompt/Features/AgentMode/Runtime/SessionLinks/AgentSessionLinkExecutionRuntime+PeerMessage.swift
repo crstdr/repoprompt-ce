@@ -13,6 +13,7 @@ struct AgentPeerMessageEntry {
 
 struct AgentPeerTurnBudget {
     static let limit = 8
+    static let historyVisitLimit = 1024
     private var epoch: UInt64
     private var count: Int
 
@@ -26,39 +27,59 @@ struct AgentPeerTurnBudget {
     static func retainedCount(
         workingItems: [AgentChatItem], transcript: AgentTranscript,
         liveItemIDs: Set<UUID>, hiddenItemIDs: Set<UUID>
-    ) -> Int {
-        var working = workingItems.reversed().lazy.filter { $0.kind == .user }.makeIterator()
-        var canonical = transcript.turns.reversed().lazy.compactMap { turn in
-            turn.request.map { (request: $0, tier: turn.retentionTier) }
-        }.makeIterator()
-        var live = working.next()
-        var saved = canonical.next()
+    ) -> (count: Int, workingVisits: Int, canonicalVisits: Int) {
+        var working = HistoryCursor(rows: workingItems[...])
+        var canonical = HistoryCursor(rows: transcript.turns[...])
+        var live = working.next { $0.kind == .user ? $0 : nil }
+        var saved = canonical.next { turn in turn.request.map { (request: $0, tier: turn.retentionTier) } }
         var count = 0
-        while live != nil || saved != nil {
-            let request: AgentTranscriptRequestAnchor
-            if let item = live, saved.map({
-                (item.sequenceIndex, item.timestamp) >= ($0.request.sequenceIndex, $0.request.timestamp)
-            }) ?? true {
-                live = working.next()
+        while true {
+            // A missing lookahead with unread rows cannot prove the order of the next request.
+            if (live == nil && !working.rows.isEmpty) || (saved == nil && !canonical.rows.isEmpty) {
+                count = limit
+                break
+            }
+            let takeLive = live.map { item in
+                saved.map { (item.sequenceIndex, item.timestamp) >= ($0.request.sequenceIndex, $0.request.timestamp) } ?? true
+            } ?? false
+            let request: AgentTranscriptRequestAnchor?
+            if takeLive, let item = live {
                 request = AgentTranscriptRequestAnchor(from: item)
             } else if let anchor = saved {
-                saved = canonical.next()
-                guard anchor.tier != .full, !liveItemIDs.contains(anchor.request.id) else { continue }
-                request = anchor.request
+                request = anchor.tier != .full && !liveItemIDs.contains(anchor.request.id) ? anchor.request : nil
             } else {
                 break
             }
-            guard !hiddenItemIDs.contains(request.id) else { continue }
-            if request.externalInputMetadata?.origin == .peerAgent {
-                count += 1
-                if count == limit { break }
-            } else if AgentSessionLinkRetainedLocalInputIndex.isEligibleUserInput(
-                origin: request.userInputOrigin, hasNonLocalProvenance: request.hasNonLocalProvenance
-            ) {
-                break
+            if let request, !hiddenItemIDs.contains(request.id) {
+                if request.externalInputMetadata?.origin == .peerAgent {
+                    count += 1
+                    if count == limit { break }
+                } else if AgentSessionLinkRetainedLocalInputIndex.isEligibleUserInput(
+                    origin: request.userInputOrigin, hasNonLocalProvenance: request.hasNonLocalProvenance
+                ) {
+                    break
+                }
+            }
+            if takeLive {
+                live = working.next { $0.kind == .user ? $0 : nil }
+            } else {
+                saved = canonical.next { turn in turn.request.map { (request: $0, tier: turn.retentionTier) } }
             }
         }
-        return count
+        return (count, working.visits, canonical.visits)
+    }
+
+    private struct HistoryCursor<Row> {
+        var rows: ArraySlice<Row>
+        private(set) var visits = 0
+
+        mutating func next<Match>(_ match: (Row) -> Match?) -> Match? {
+            while visits < AgentPeerTurnBudget.historyVisitLimit, let row = rows.popLast() {
+                visits += 1
+                if let result = match(row) { return result }
+            }
+            return nil
+        }
     }
 
     func count(currentEpoch: UInt64) -> Int {
@@ -116,7 +137,7 @@ extension AgentSessionLinkExecutionRuntime {
                 retainedCount: AgentPeerTurnBudget.retainedCount(
                     workingItems: session.items, transcript: session.transcript, liveItemIDs: session.liveItemIDs,
                     hiddenItemIDs: Set(session.pendingPreDispatchMaterializedUserItemIDs.values)
-                )
+                ).count
             )
         }
         if peerTurnCount(entry.recipient, session: session) >= AgentPeerTurnBudget.limit {
