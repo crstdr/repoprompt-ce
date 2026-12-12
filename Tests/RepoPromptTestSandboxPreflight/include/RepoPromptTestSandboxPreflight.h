@@ -47,4 +47,7 @@ bool rp_test_sandbox_argument_override_is_safe(int argc, const char *const argv[
 /// True once the bundle-load preflight accepted this process.
 bool rp_test_sandbox_preflight_passed(void);
 
+/// Compare a caller's unretained standard defaults instance with the verified test suite.
+bool rp_test_is_isolated_defaults(const void *defaults);
+
 #endif
