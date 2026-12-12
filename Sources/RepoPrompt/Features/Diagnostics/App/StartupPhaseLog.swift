@@ -32,6 +32,7 @@ enum StartupPhaseLog {
         case oversightDiscoveryBarrier
         case windowAttached
         case windowAppeared
+        case workspaceOpen
         case restoreEntryAssigned
         case restoreWorkspace
         case managerInitialized
@@ -117,6 +118,35 @@ enum StartupPhaseLog {
         #else
             return productionRuntime
         #endif
+    }
+
+    static func uptime() -> TimeInterval {
+        runtime().uptime()
+    }
+
+    /// One local summary per workspace/open attempt. `queue_ms` includes earlier URLs in
+    /// the delegate batch and parsing; `total_ms` starts at receipt when available.
+    /// `focus_ms` measures the foreground call only, not visibility, paint or input readiness.
+    /// Read/decode are nested in resolve. Absent durations mean the stage was not reached.
+    final class WorkspaceOpen {
+        private let start: TimeInterval
+        var fields: [String: Int] = [:]
+
+        init(receivedAt: TimeInterval? = nil) {
+            let now = uptime()
+            start = receivedAt ?? now
+            if let receivedAt { fields["queue_ms"] = spanMilliseconds(from: receivedAt, to: now) }
+        }
+
+        func elapsed(since start: TimeInterval) -> Int {
+            spanMilliseconds(from: start, to: uptime())
+        }
+
+        func finish() {
+            if Task.isCancelled { fields["cancelled"] = 1 }
+            fields["total_ms"] = elapsed(since: start)
+            mark(.workspaceOpen, fields: fields)
+        }
     }
 
     static func mark(_ phase: Phase, window: Int? = nil, fields: [String: Int] = [:]) {

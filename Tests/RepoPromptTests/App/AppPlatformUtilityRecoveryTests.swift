@@ -54,6 +54,159 @@ final class AppDeepLinkOversightTests: XCTestCase {
     }
 }
 
+@MainActor
+final class WorkspaceOpenTimingTests: XCTestCase {
+    private let clock = OSAllocatedUnfairLock(initialState: 10.0)
+    private let lines = OSAllocatedUnfairLock(initialState: [String]())
+
+    private func captureTiming() {
+        StartupPhaseLog.installForTesting(.init(
+            uptime: { [clock] in clock.withLock { $0 } }, processStartUptime: 10,
+            emit: { [lines] line in lines.withLock { $0.append(line) } }
+        ))
+    }
+
+    func testResolutionFailureEmitsOnlyAnonymousTerminalSummary() async {
+        captureTiming()
+        defer { StartupPhaseLog.resetForTesting() }
+        await AppDeepLinkRouter.routeWorkspaceTarget(resolve: { () -> UUID? in
+            clock.withLock { $0 += 0.125 }
+            return nil
+        }, matchingWindow: { () -> Int? in XCTFail()
+            return nil
+        }, open: { _ in XCTFail()
+            return nil
+        }, show: { _ in XCTFail() })
+        XCTAssertEqual(lines.withLock { $0 }, [
+            "phase=workspaceOpen boundary=event elapsed_ms=125 resolve_ms=125 resolved=0 total_ms=125"
+        ])
+    }
+
+    func testBatchQueueAndFailedHintAreDistinctFromForegroundRequest() async {
+        captureTiming()
+        defer { StartupPhaseLog.resetForTesting() }
+        let window = UUID()
+        await AppDeepLinkRouter.routeWorkspaceTarget(timing: .init(receivedAt: 9.5), resolve: {
+            clock.withLock { $0 += 0.125 }
+            return UUID()
+        }, matchingWindow: {
+            clock.withLock { $0 += 0.025 }
+            return window
+        }, open: { _ in XCTFail()
+            return nil
+        }, navigate: { _ in
+            clock.withLock { $0 += 0.35 }
+            return .workspaceSwitchBlocked("private reason")
+        }, show: { target in
+            XCTAssertEqual(target, window)
+            clock.withLock { $0 += 0.01 }
+        })
+        XCTAssertEqual(lines.withLock { $0 }, [
+            "phase=workspaceOpen boundary=event elapsed_ms=510 focus_ms=10 immediate=1 match_ms=25 navigation_ms=350 queue_ms=500 resolve_ms=125 resolved=1 routed=0 total_ms=1010"
+        ])
+    }
+
+    func testHeldNavigationPrecedesSingleForegroundEvenForMissingHint() async {
+        for result in [AgentSessionRouteResult.routed, .sessionUnavailable] {
+            var events: [String] = []
+            await AppDeepLinkRouter.routeWorkspaceTarget(resolve: { 1 }, matchingWindow: { 42 }, open: { _ in XCTFail()
+                return nil
+            }, navigate: { window in
+                XCTAssertEqual(window, 42)
+                events.append("start")
+                await withCheckedContinuation { continuation in
+                    Task { @MainActor in
+                        XCTAssertEqual(events, ["start"])
+                        continuation.resume()
+                    }
+                }
+                events.append("end")
+                return result
+            }, show: { _ in events.append("foreground") })
+            XCTAssertEqual(events, ["start", "end", "foreground"])
+        }
+    }
+
+    func testNavigationInvalidationSuppressesForeground() async {
+        enum Invalidation: CaseIterable { case switched, removed, cancelled }
+        captureTiming()
+        defer { StartupPhaseLog.resetForTesting() }
+        for invalidation in Invalidation.allCases {
+            await Task { @MainActor in
+                var current = true
+                var registered = true
+                var navigations = 0
+                await AppDeepLinkRouter.routeWorkspaceTarget(resolve: { 1 }, matchingWindow: { 2 }, open: { _ in XCTFail()
+                    return nil
+                }, isCurrent: { _ in current }, navigate: { _ in
+                    navigations += 1
+                    switch invalidation {
+                    case .switched: current = false
+                    case .removed: registered = false
+                    case .cancelled: withUnsafeCurrentTask { $0?.cancel() }
+                    }
+                    return .routed
+                }, isRegistered: { _ in registered }, show: { _ in XCTFail() })
+                XCTAssertEqual(navigations, 1)
+            }.value
+            let records = lines.withLock { $0 }
+            XCTAssertEqual(records.count, 1)
+            XCTAssertEqual(records.first?.contains("cancelled=1"), invalidation == .cancelled)
+            XCTAssertEqual(records.first?.contains("focus_ms="), false)
+            lines.withLock { $0.removeAll() }
+        }
+    }
+
+    func testRestoreRematchesBeforeOpeningAndPrefersDisplayedSession() async throws {
+        let tab = UUID()
+        let session = UUID()
+        let components = try XCTUnwrap(URLComponents(string: "repoprompt-ce://workspace/open?workspace_id=\(UUID())&tab_id=\(tab)&session_id=\(session)"))
+        let route = try XCTUnwrap(WorkspaceDeepLinkRoute(components))
+        var restored = false
+        var ranks = 0
+        var shown: [Int] = []
+        await AppDeepLinkRouter.routeWorkspaceTarget(resolve: { route.workspaceID }, matchingWindow: {
+            guard restored else { return nil }
+            return AppDeepLinkRouter.preferredWorkspaceWindow(Array(0 ..< 51)) { index in
+                ranks += 1
+                let displayed = AppDeepLinkRouter.displaysWorkspaceHint(route, activeTabID: index == 0 ? UUID() : tab) { _, requested in
+                    index == 0 || (index == 50 && requested == session)
+                }
+                return (displayed ? 0 : 1, index, index)
+            }
+        }, waitForRestore: {
+            restored = true
+            return true
+        }, open: { _ in XCTFail()
+            return nil
+        }, show: { shown.append($0) })
+        XCTAssertEqual(ranks, 51)
+        XCTAssertEqual(shown, [50])
+    }
+
+    func testReadyBindingStillNeedsProjectionIntegrityCheck() {
+        let scope = AgentSessionRuntimeStore().makeScope()
+        let session = AgentTabSession(tabID: UUID())
+        scope.replaceSessions([session.tabID: session])
+        session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: UUID(), workspaceID: UUID()))
+        session.hasLoadedPersistedState = true
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        session.setItemsSilently([AgentChatItem(kind: .user, text: "request", sequenceIndex: 0)], reason: .persistedSessionHydration)
+        AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session, reason: .manualRefresh)
+        let counts = session.transcriptProjectionCounts
+        XCTAssertNotEqual(counts, .zero)
+        func catchUp(validate: Bool) -> Bool {
+            scope.observation.catchUpDerivedTranscriptIfNeeded(for: session, reason: .liveMutation, validateProjectionIntegrity: validate, publishPresentation: false)
+        }
+        XCTAssertFalse(catchUp(validate: true))
+        session.transcriptProjectionCounts = .zero
+        XCTAssertTrue(session.permitsBoundOperationAndSave)
+        XCTAssertFalse(catchUp(validate: false))
+        XCTAssertTrue(catchUp(validate: true))
+        XCTAssertEqual(session.transcriptProjectionCounts, counts)
+    }
+}
+
 final class AppPlatformUtilityRecoveryTests: XCTestCase {
     @MainActor
     func testMissingAgentLinkTabDoesNotTouchAnyWindow() async {
@@ -478,7 +631,8 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
         for existing in [false, true] {
             let workspace = 100
             let chats = Array(0 ..< 300)
-            var windows = (0 ..< 35).map { Window(id: $0, activeWorkspace: existing && $0 == 34 ? workspace : $0, chats: chats) }
+            let windowCount = 51
+            var windows = (0 ..< windowCount).map { Window(id: $0, activeWorkspace: existing && $0 == windowCount - 1 ? workspace : $0, chats: chats) }
             var reads = 0
             var inspections = 0
             var opened = 0
@@ -495,7 +649,7 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
                 }
             }, open: { id in
                 opened += 1
-                let window = Window(id: 35, activeWorkspace: id, chats: chats)
+                let window = Window(id: windowCount, activeWorkspace: id, chats: chats)
                 windows.append(window)
                 return window
             }, show: { window in
@@ -504,10 +658,10 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
             })
             XCTAssertLessThanOrEqual(start.duration(to: clock.now), .seconds(1))
             XCTAssertEqual(reads, 1)
-            XCTAssertEqual(inspections, 35)
+            XCTAssertEqual(inspections, windowCount)
             XCTAssertEqual(opened, existing ? 0 : 1)
-            XCTAssertEqual(windows.count, existing ? 35 : 36)
-            XCTAssertEqual(focused, [existing ? 34 : 35])
+            XCTAssertEqual(windows.count, windowCount + opened)
+            XCTAssertEqual(focused, [existing ? windowCount - 1 : windowCount])
         }
     }
 

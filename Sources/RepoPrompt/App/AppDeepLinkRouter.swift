@@ -46,7 +46,7 @@ final class AppDeepLinkRouter {
         await route(url: url, preferredLegacyWindow: nil)
     }
 
-    func route(url: URL, preferredLegacyWindow: WindowState?) async {
+    func route(url: URL, preferredLegacyWindow: WindowState?, receivedAt: TimeInterval? = nil) async {
         switch AppDeepLinkRoute.parse(url: url) {
         case let .route(.legacyURL(legacyURL)):
             await routeLegacyURL(legacyURL, preferredWindow: preferredLegacyWindow)
@@ -61,7 +61,7 @@ final class AppDeepLinkRouter {
         case .invalidScopedRoute:
             NSApp.activate(ignoringOtherApps: true)
         case let .route(.workspace(route)):
-            await routeWorkspace(route, sourceURL: url)
+            await routeWorkspace(route, sourceURL: url, receivedAt: receivedAt)
         case let .route(.sessionLookup(route)):
             await routeSessionLookup(route, sourceURL: url)
         case .invalidSessionLookupRoute, .invalidOversightRoute, .invalidWorkspaceRoute, .unsupported:
@@ -541,19 +541,32 @@ final class AppDeepLinkRouter {
             && !workspace.stashedTabs.contains { $0.tab.id != target.tab.id && $0.tab.activeAgentSessionID == target.entry.id }
     }
 
-    private func routeWorkspace(_ route: WorkspaceDeepLinkRoute, sourceURL: URL) async {
+    private func routeWorkspace(_ route: WorkspaceDeepLinkRoute, sourceURL: URL, receivedAt: TimeInterval?) async {
         let id = route.workspaceID
-        guard !windowStatesManager.isTerminating, !Task.isCancelled else { return }
+        let timing = StartupPhaseLog.WorkspaceOpen(receivedAt: receivedAt)
+        guard !windowStatesManager.isTerminating, !Task.isCancelled else {
+            timing.fields["aborted"] = 1
+            return timing.finish()
+        }
         guard windowStatesManager.allWindows.contains(where: { !$0.isClosing }) else {
             windowStatesManager.pendingURLs.append(sourceURL)
-            return
+            timing.fields["queued"] = 1
+            return timing.finish()
         }
-        guard workspaceRoutesInFlight.insert(id).inserted else { return }
+        guard workspaceRoutesInFlight.insert(id).inserted else {
+            timing.fields["in_flight"] = 1
+            return timing.finish()
+        }
         defer { workspaceRoutesInFlight.remove(id) }
 
         func isShowing(_ window: WindowState) -> Bool {
             !window.isClosing && window.workspaceManager.isInitialized && !window.workspaceManager.isSwitchingWorkspace
                 && window.workspaceManager.activeWorkspaceSwitch == nil && window.workspaceManager.activeWorkspaceID == id
+        }
+        func displaysHint(_ window: WindowState) -> Bool {
+            Self.displaysWorkspaceHint(route, activeTabID: window.promptManager.activeComposeTabID) { tab, session in
+                window.agentModeViewModel.isAgentSessionDisplayed(tabID: tab, sessionID: session)
+            }
         }
         func matchingWindow() -> WindowState? {
             guard !windowStatesManager.isLoadingWindowRestoreSnapshot else { return nil }
@@ -565,22 +578,22 @@ final class AppDeepLinkRouter {
             }
             return Self.preferredWorkspaceWindow(windowStatesManager.allWindows) { window in
                 guard isShowing(window), !window.hasUnfinishedRestoreExecution, let native = window.nsWindow else { return nil }
-                let displaysHint = route.tabID.map { tab in
-                    window.promptManager.activeComposeTabID == tab && (
-                        route.sessionID == nil
-                            || window.agentModeViewModel.isAgentSessionDisplayed(tabID: tab, sessionID: route.sessionID)
-                    )
-                } ?? false
-                return (displaysHint ? 0 : 1, positions[ObjectIdentifier(native)] ?? Int.max, window.windowID)
+                return (displaysHint(window) ? 0 : 1, positions[ObjectIdentifier(native)] ?? Int.max, window.windowID)
             }
         }
 
-        await Self.routeWorkspaceTarget(resolve: { () -> WorkspaceModel? in
+        await Self.routeWorkspaceTarget(timing: timing, resolve: { () -> WorkspaceModel? in
             let store = AppDomainRuntimeComposition.shared.runtime.workspaceStore
-            guard let snapshot = await store.canonicalWorkspaceSnapshot(id), snapshot.health.acceptsMutations,
-                  let workspace = try? WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(
-                      documentBytes: snapshot.document.documentBytes, fileURL: snapshot.document.fileURL
-                  ), workspace.id == id, !workspace.isEphemeral, workspace.consolidatedIntoWorkspaceID == nil,
+            let readStart = StartupPhaseLog.uptime()
+            let snapshot = await store.canonicalWorkspaceSnapshot(id)
+            timing.fields["read_ms"] = timing.elapsed(since: readStart)
+            guard let snapshot, snapshot.health.acceptsMutations else { return nil }
+            let decodeStart = StartupPhaseLog.uptime()
+            let workspace = try? WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(
+                documentBytes: snapshot.document.documentBytes, fileURL: snapshot.document.fileURL
+            )
+            timing.fields["decode_ms"] = timing.elapsed(since: decodeStart)
+            guard let workspace, workspace.id == id, !workspace.isEphemeral, workspace.consolidatedIntoWorkspaceID == nil,
                   !self.windowStatesManager.isTerminating, !Task.isCancelled else { return nil }
             return workspace
         }, matchingWindow: matchingWindow, waitForRestore: {
@@ -612,20 +625,36 @@ final class AppDeepLinkRouter {
             }
             keepOpened = true
             return opened
+        }, isCurrent: { target in
+            isShowing(target) && !windowStatesManager.isTerminating
+        }, navigate: { target in
+            guard let tabID = route.tabID else { return nil }
+            timing.fields["session_hint"] = route.sessionID == nil ? 0 : 1
+            timing.fields["hint_displayed"] = displaysHint(target) ? 1 : 0
+            return await target.navigateAgentDeepLinkTab(tabID, sessionID: route.sessionID, workspaceID: id, workspaceLink: true)
+        }, isRegistered: { target in
+            windowStatesManager.allWindows.contains { $0 === target }
         }, show: { target in
-            guard isShowing(target), !windowStatesManager.isTerminating, !Task.isCancelled else { return }
-            if let tabID = route.tabID {
-                _ = await target.navigateAgentDeepLinkTab(tabID, sessionID: route.sessionID, workspaceID: id, workspaceLink: true)
-            }
-            guard isShowing(target), windowStatesManager.allWindows.contains(where: { $0 === target }),
-                  !windowStatesManager.isTerminating, !Task.isCancelled else { return }
             if MCPBackgroundModeCoordinator.shared.backgroundedWindowID == target.windowID {
+                timing.fields["background_restore"] = 1
                 MCPBackgroundModeCoordinator.shared.restore()
                 return
             }
-            if target.nsWindow?.isMiniaturized == true { target.nsWindow?.deminiaturize(nil) }
+            if target.nsWindow?.isMiniaturized == true {
+                timing.fields["deminiaturize"] = 1
+                target.nsWindow?.deminiaturize(nil)
+            }
             target.focusWindowIfPossible()
         })
+    }
+
+    static func displaysWorkspaceHint(
+        _ route: WorkspaceDeepLinkRoute, activeTabID: @autoclosure () -> UUID?,
+        displaysSession: (UUID, UUID) -> Bool
+    ) -> Bool {
+        guard let tab = route.tabID, activeTabID() == tab else { return false }
+        guard let session = route.sessionID else { return true }
+        return displaysSession(tab, session)
     }
 
     static func preferredWorkspaceWindow<Window>(
@@ -640,21 +669,66 @@ final class AppDeepLinkRouter {
     }
 
     static func routeWorkspaceTarget<Workspace, Window>(
+        timing: StartupPhaseLog.WorkspaceOpen = .init(),
         resolve: () async -> Workspace?, matchingWindow: () -> Window?,
         waitForRestore: () async -> Bool = { false },
-        open: (Workspace) async -> Window?, show: (Window) async -> Void
+        open: (Workspace) async -> Window?,
+        isCurrent: (Window) -> Bool = { _ in true },
+        navigate: (Window) async -> AgentSessionRouteResult? = { _ in nil },
+        isRegistered: (Window) -> Bool = { _ in true },
+        show: (Window) -> Void
     ) async {
-        guard let workspace = await resolve(), !Task.isCancelled else { return }
+        defer { timing.finish() }
+        let resolveStart = StartupPhaseLog.uptime()
+        let workspace = await resolve()
+        timing.fields["resolve_ms"] = timing.elapsed(since: resolveStart)
+        timing.fields["resolved"] = workspace == nil ? 0 : 1
+        guard let workspace, !Task.isCancelled else { return }
+
+        let matchStart = StartupPhaseLog.uptime()
         var existing = matchingWindow()
-        if existing == nil, await waitForRestore() {
-            existing = matchingWindow()
+        timing.fields["match_ms"] = timing.elapsed(since: matchStart)
+        timing.fields["immediate"] = existing == nil ? 0 : 1
+        if existing == nil {
+            let waitStart = StartupPhaseLog.uptime()
+            let rematch = await waitForRestore()
+            timing.fields["restore_gate_ms"] = timing.elapsed(since: waitStart)
+            if rematch {
+                let rematchStart = StartupPhaseLog.uptime()
+                existing = matchingWindow()
+                timing.fields["rematch_ms"] = timing.elapsed(since: rematchStart)
+            }
         }
         guard !Task.isCancelled else { return }
+        let target: Window
         if let existing {
-            await show(existing)
-        } else if let opened = await open(workspace), !Task.isCancelled {
-            await show(opened)
+            target = existing
+        } else {
+            // The open path can itself find an existing window after restore.
+            let openStart = StartupPhaseLog.uptime()
+            let opened = await open(workspace)
+            timing.fields["open_path_ms"] = timing.elapsed(since: openStart)
+            timing.fields["open_target"] = opened == nil ? 0 : 1
+            guard let opened else { return }
+            target = opened
         }
+        guard !Task.isCancelled, isCurrent(target) else {
+            timing.fields["aborted"] = 1
+            return
+        }
+        // A missing chat hint does not invalidate the workspace itself.
+        let navigationStart = StartupPhaseLog.uptime()
+        if let result = await navigate(target) {
+            timing.fields["navigation_ms"] = timing.elapsed(since: navigationStart)
+            timing.fields["routed"] = result == .routed ? 1 : 0
+        }
+        guard isCurrent(target), isRegistered(target), !Task.isCancelled else {
+            timing.fields["aborted"] = 1
+            return
+        }
+        let focusStart = StartupPhaseLog.uptime()
+        show(target)
+        timing.fields["focus_ms"] = timing.elapsed(since: focusStart)
     }
 
     @discardableResult
