@@ -262,7 +262,10 @@ final class AgentSessionLinkRunnerHarness {
         resources = AgentRunProviderComposition(
             headless: headlessProviderFactory, acp: acpProviderFactory,
             controller: { provider, request in
-                try ACPAgentSessionController(provider: provider, runRequest: request, allowsProviderProcessLaunchForTesting: true)
+                try ACPAgentSessionController(
+                    provider: provider, runRequest: request, host: ACPAgentSessionAppHost(allowsModelCatalogPublication: false),
+                    allowsProviderProcessLaunchForTesting: true
+                )
             }
         )
         let dependencies = AgentModeRunService.Dependencies(

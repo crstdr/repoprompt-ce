@@ -1727,7 +1727,10 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             route: route, codexCoordinator: codex,
             claudeCoordinator: .init(windowID: route.identity.routeID, workspacePathProvider: { _ in directory.path }),
             providerResources: .init(headless: { _, _ in preconditionFailure("ACP must not construct headless provider") }, acp: { _, _ in provider }, controller: {
-                try ACPAgentSessionController(provider: $0, runRequest: $1, allowsProviderProcessLaunchForTesting: true)
+                try ACPAgentSessionController(
+                    provider: $0, runRequest: $1, host: ACPAgentSessionAppHost(allowsModelCatalogPublication: false),
+                    allowsProviderProcessLaunchForTesting: true
+                )
             }), runRoutingCleaner: { _, _, _ in }, runToolCanceller: { _, _ in 0 }
         )
         let workspaceDirectory = directory.appendingPathComponent("saved", isDirectory: true)
@@ -8906,16 +8909,14 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
     }
 
     func testUnlinkedKeepAliveReachesNativeProviderWithoutCatalog() async throws {
-        // Startup can reload connection flags. Use the test runner's isolated defaults, never
-        // a real CLI connection or the user's defaults, and restore the fixture flag on exit.
-        let defaults = UserDefaults.standard
-        let previousConnection = defaults.object(forKey: "ClaudeCodeConnected")
-        defaults.set(true, forKey: "ClaudeCodeConnected")
-        defer { defaults.set(previousConnection, forKey: "ClaudeCodeConnected") }
         let tabID = UUID()
         let controller = MonitorFakeNativeController()
         await controller.setImmediateReplyDuringSend(true)
         let manager = AgentSessionLinkEndpointTestSupport.makeWorkspace(tabID: tabID, name: "Unlinked Keep-alive")
+        // Startup reloads connection flags. Set availability only on the fixture after it finishes.
+        await manager.promptViewModel.awaitInitialModelRefreshCompletion()
+        let api = try XCTUnwrap(manager.promptViewModel.apiSettingsViewModel)
+        api.isClaudeCodeConnected = true
         let viewModel = AgentModeViewModel(
             testWindowID: 41,
             codexControllerFactory: { _, _, _, _, _, _ in fatalError("Unexpected Codex startup") },
