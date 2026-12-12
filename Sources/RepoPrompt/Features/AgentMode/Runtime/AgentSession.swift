@@ -284,6 +284,7 @@ struct AgentSession: Codable, Identifiable {
 
     enum ComputerUseIntent: String, Codable {
         case codexPromptingOnly
+        case codexFullAccess
         case helperPromptingOnly
     }
 
