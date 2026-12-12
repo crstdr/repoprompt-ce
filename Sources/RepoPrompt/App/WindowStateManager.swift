@@ -767,6 +767,23 @@ class WindowStatesManager: ObservableObject {
         return indexedRegisteredWindow(withID: id)
     }
 
+    /// Batch equivalent of `modelRoutingWindow(withID:)` for a synchronous, read-only candidate pass.
+    /// Validate carriers once, preserving the first open prepared owner and every routed occurrence.
+    func routedSessionRuntimeWindows() -> [WindowState] {
+        guard !isTerminating else { return [] }
+        let windows = sessionRuntimeWindows
+        var preparedByID: [Int: WindowState] = [:]
+        if !preparedOversightWindows.isEmpty {
+            for window in windows where window.isPreparedSessionOwner && !window.isClosing {
+                if preparedByID[window.windowID] == nil { preparedByID[window.windowID] = window }
+            }
+        }
+        return windows.filter { window in
+            guard !window.isClosing else { return false }
+            return (preparedByID[window.windowID] ?? indexedRegisteredWindow(withID: window.windowID)) === window
+        }
+    }
+
     private func indexedRegisteredWindow(withID id: Int) -> WindowState? {
         guard !isTerminating, let index = modelRoutingWindowIndexes[id],
               allWindows.indices.contains(index), allWindows[index].windowID == id,

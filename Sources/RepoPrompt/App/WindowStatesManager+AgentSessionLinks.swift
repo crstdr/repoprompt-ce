@@ -660,9 +660,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
             }
         #endif
         var result = Dictionary(uniqueKeysWithValues: sessionIDs.map { ($0, [AgentSessionLinkEndpointCandidate]()) })
-        guard !isTerminating else { return result }
-        for window in sessionRuntimeWindows where !window.isClosing {
-            guard modelRoutingWindow(withID: window.windowID) === window else { continue }
+        for window in routedSessionRuntimeWindows() {
             let local = window.agentModeViewModel.agentSessionLinkCandidates(
                 forSessionIDs: sessionIDs, includeLocation: includeLocation
             )

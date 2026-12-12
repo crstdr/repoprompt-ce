@@ -432,6 +432,7 @@ final class AgentModeRunService {
                 origin: origin,
                 providerLaunchInput: providerLaunchInput,
                 dispatchObservation: startOutcome?.dispatchObservation,
+                recoverRejectedCodexStart: startOutcome?.recoverRejectedCodexStart,
                 initialMessageForRun: initialMessageForRun,
                 attachments: attachments,
                 fallbackContext: codexFallbackContext,

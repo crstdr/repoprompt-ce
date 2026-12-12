@@ -22,6 +22,7 @@ final class CodexIntegratedAgentModeRunner {
         origin: AgentSessionRuntimeStore.Command,
         providerLaunchInput: AgentProviderLaunchInput? = nil,
         dispatchObservation: AgentRunDispatchObservation? = nil,
+        recoverRejectedCodexStart: (@MainActor (AgentRunOwnership, String) async -> Void)? = nil,
         initialMessageForRun: String,
         attachments: [AgentFileAttachment],
         fallbackContext: AgentTabSession.CodexFallbackSubmissionContext?,
@@ -125,7 +126,8 @@ final class CodexIntegratedAgentModeRunner {
                     selfCompactDispatchID: selfCompactDispatchID,
                     providerLaunchInput: providerLaunchInput,
                     dispatchObservation: dispatchObservation,
-                    computerUseAttempt: computerUseAttempt
+                    computerUseAttempt: computerUseAttempt,
+                    recoverRejectedCodexStart: createdOwnership ? recoverRejectedCodexStart : nil
                 )
                 // Explicit cancellation can terminalize the original run before its
                 // suspended send observes CancellationError. Preserve the caller-level

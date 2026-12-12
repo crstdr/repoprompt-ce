@@ -5976,6 +5976,150 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             }
         }
 
+        /// Count a real witness read without a production hook. The carrier's index is not
+        /// used for the prepared session's candidate (that lives in the other window).
+        @MainActor
+        private final class WitnessReads: AgentWorkspaceSessionIndexStoreDelegate {
+            let source: AgentModeViewModel
+            var reads = 0
+
+            init(_ source: AgentModeViewModel) {
+                self.source = source
+            }
+
+            var activeWorkspaceIDForSessionIndexOwnership: UUID? {
+                reads += 1
+                return source.activeWorkspaceIDForSessionIndexOwnership
+            }
+
+            var activeWorkspaceIDForWorkspaceUnloadValidation: UUID? {
+                source.activeWorkspaceIDForWorkspaceUnloadValidation
+            }
+
+            var enforcesActiveWorkspaceIDForSessionIndexOwnership: Bool {
+                source.enforcesActiveWorkspaceIDForSessionIndexOwnership
+            }
+
+            func makeSidebarRestoreBaseline(
+                for workspace: WorkspaceModel, owner: AgentWorkspaceSessionIndexStore.SessionIndexOwner,
+                now: Date, calendar: Calendar
+            ) -> AgentSidebarRestoreBaseline {
+                source.makeSidebarRestoreBaseline(for: workspace, owner: owner, now: now, calendar: calendar)
+            }
+
+            func sessionIndexStore(_: AgentWorkspaceSessionIndexStore, didChangeStateWithReason _: SessionIndexStateChangeReason) {
+                XCTFail("Candidate collection must not mutate the session index")
+            }
+        }
+
+        func testPreparedCandidateBatchMatchesExactRoutingAndValidatesCarrierOnce() async throws {
+            var witnessReads: [Bool: Int] = [:]
+            try await withFixture { fixture in
+                let manager = WindowStatesManager.makeForTesting(windowSessionFileURL: fixture.rootURL.appendingPathComponent("routing.json"))
+                manager.allWindows = [fixture.window]
+                let sourceID = try XCTUnwrap(fixture.sourceSession.activeAgentSessionID)
+                let workspaces = fixture.window.workspaceManager
+                let index = try XCTUnwrap(workspaces.workspaces.firstIndex { $0.id == fixture.workspace.id })
+                let savedID = UUID()
+                let tab = ComposeTabState(name: "Batch owner", activeAgentSessionID: savedID)
+                _ = try await AgentSessionDataService.shared.saveAgentSession(
+                    AgentSession(id: savedID, workspaceID: fixture.workspace.id, composeTabID: tab.id, name: tab.name, items: []),
+                    for: workspaces.workspaces[index]
+                )
+                workspaces.workspaces[index].stashedTabs.append(StashedTab(tab: tab))
+                workspaces.activeWorkspace = workspaces.workspaces[index]
+                manager.beginPreparedOversightPreparation(savedID)
+                let result = await manager.prepareSavedOversightTarget(savedID, isStillAuthorized: { true })
+                if case let .success(owner) = result, owner.isPreparedSessionOwner,
+                   let location = manager.preparedOversightOwnerLocations[savedID]
+                {
+                    witnessReads = verifyPreparedCandidateBatch(fixture, manager: manager, owner: owner, sourceID: sourceID, savedID: savedID, location: location, workspaceIndex: index)
+                } else {
+                    XCTFail("Expected a prepared owner for the stashed session: \(result)")
+                }
+                manager.preparedOversightRunObservations.removeValue(forKey: savedID)?.invalidate()
+                manager.preparedOversightCarrierSubscriptions.removeValue(forKey: savedID)
+                if let owner = manager.preparedOversightWindows.removeValue(forKey: savedID) {
+                    if !owner.isClosing { owner.beginClose() }
+                    let retired = await owner.tearDownPreparedSessionOwner()
+                    XCTAssertTrue(retired)
+                }
+                manager.endPreparedOversightPreparation(savedID)
+            }
+            // Failure reporting must not delay an owner with a pending save.
+            for includeLocation in [false, true] {
+                XCTAssertEqual(witnessReads[includeLocation], 1, "Validate the carrier once per batch (includeLocation: \(includeLocation))")
+            }
+        }
+
+        private func verifyPreparedCandidateBatch(
+            _ fixture: Fixture, manager: WindowStatesManager, owner: WindowState, sourceID: UUID, savedID: UUID,
+            location: SavedOversightSessionLocation, workspaceIndex: Int
+        ) -> [Bool: Int] {
+            var witnessReads: [Bool: Int] = [:]
+            let absent = UUID()
+            let ids: Set<UUID> = [sourceID, savedID, absent]
+
+            // Reference: exact routing for each occurrence, including ambiguous and missing IDs.
+            func check(_ label: String, file: StaticString = #filePath, line: UInt = #line) {
+                for includeLocation in [false, true] {
+                    var expected = Dictionary(uniqueKeysWithValues: ids.map { ($0, [AgentSessionLinkEndpointCandidate]()) })
+                    for window in manager.sessionRuntimeWindows where !window.isClosing {
+                        guard manager.modelRoutingWindow(withID: window.windowID) === window else { continue }
+                        let local = window.agentModeViewModel.agentSessionLinkCandidates(forSessionIDs: ids, includeLocation: includeLocation)
+                        for id in ids {
+                            expected[id, default: []] += local[id] ?? []
+                        }
+                    }
+                    XCTAssertEqual(manager.agentSessionLinkCandidates(forSessionIDs: ids, includeLocation: includeLocation), expected, label, file: file, line: line)
+                }
+            }
+
+            check("registered and prepared")
+            let index = fixture.viewModel.sessionIndexStore
+            let reads = WitnessReads(fixture.viewModel)
+            let original = index.delegate
+            index.delegate = reads
+            defer { index.delegate = original }
+            for includeLocation in [false, true] {
+                reads.reads = 0
+                let result = manager.agentSessionLinkCandidates(forSessionIDs: [savedID], includeLocation: includeLocation)
+                XCTAssertEqual(result[savedID]?.map(\.windowID), [owner.windowID])
+                witnessReads[includeLocation] = reads.reads
+            }
+            index.delegate = original
+            manager.preparedOversightHandoffs.insert(savedID)
+            check("handoff")
+            manager.preparedOversightHandoffs.remove(savedID)
+            manager.preparedOversightLocations[savedID] = nil
+            check("missing provenance")
+            manager.preparedOversightLocations[savedID] = location
+            let workspaces = fixture.window.workspaceManager
+            let stash = workspaces.workspaces[workspaceIndex].stashedTabs
+            workspaces.workspaces[workspaceIndex].stashedTabs.removeAll()
+            workspaces.activeWorkspace = workspaces.workspaces[workspaceIndex]
+            XCTAssertFalse(location.isCurrent)
+            check("stale carrier")
+            workspaces.workspaces[workspaceIndex].stashedTabs = stash
+            workspaces.activeWorkspace = workspaces.workspaces[workspaceIndex]
+            XCTAssertTrue(location.isCurrent)
+            check("restored carrier")
+            manager.allWindows = [fixture.window, fixture.window, owner, owner]
+            check("ambiguous registered ID and repeated prepared occurrence")
+            manager.allWindows = [fixture.window]
+            manager.preparedOversightWindows[savedID] = nil
+            manager.retiringPreparedOversightWindows[savedID] = owner
+            check("retiring")
+            manager.setTerminatingForTesting(true)
+            check("terminating")
+            manager.setTerminatingForTesting(false)
+            manager.retiringPreparedOversightWindows[savedID] = nil
+            manager.preparedOversightWindows[savedID] = owner
+            owner.beginClose()
+            check("closing")
+            return witnessReads
+        }
+
         func testSwitchExactOwnerProbeUsesFreshPreparedOwnerWitness() async throws {
             try await withFixture { fixture in
                 let manager = WindowStatesManager.shared
