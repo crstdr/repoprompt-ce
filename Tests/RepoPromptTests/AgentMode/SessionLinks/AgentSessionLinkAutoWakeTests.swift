@@ -1727,10 +1727,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             route: route, codexCoordinator: codex,
             claudeCoordinator: .init(windowID: route.identity.routeID, workspacePathProvider: { _ in directory.path }),
             providerResources: .init(headless: { _, _ in preconditionFailure("ACP must not construct headless provider") }, acp: { _, _ in provider }, controller: {
-                try ACPAgentSessionController(
-                    provider: $0, runRequest: $1, host: ACPAgentSessionAppHost(allowsModelCatalogPublication: false),
-                    allowsProviderProcessLaunchForTesting: true
-                )
+                try ACPAgentSessionController(provider: $0, runRequest: $1, allowsProviderProcessLaunchForTesting: true)
             }), runRoutingCleaner: { _, _, _ in }, runToolCanceller: { _, _ in 0 }
         )
         let workspaceDirectory = directory.appendingPathComponent("saved", isDirectory: true)

@@ -55,10 +55,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
             agentKind: .openCode, modelString: nil, workspacePath: directory.path,
             resumeSessionID: nil, attachments: [], taskLabelKind: nil
         )
-        let controller = try ACPAgentSessionController(
-            provider: provider, runRequest: request, host: ACPAgentSessionAppHost(allowsModelCatalogPublication: false),
-            allowsProviderProcessLaunchForTesting: true
-        )
+        let controller = try ACPAgentSessionController(provider: provider, runRequest: request, allowsProviderProcessLaunchForTesting: true)
         _ = try await controller.bootstrap()
 
         let tabID = UUID()
@@ -1998,8 +1995,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
             resumeSessionID: nil, attachments: [], taskLabelKind: nil
         )
         let controller = try ACPAgentSessionController(
-            provider: provider, runRequest: request, host: ACPAgentSessionAppHost(allowsModelCatalogPublication: false),
-            allowsProviderProcessLaunchForTesting: true
+            provider: provider, runRequest: request, allowsProviderProcessLaunchForTesting: true
         )
         _ = try await controller.bootstrap()
 
