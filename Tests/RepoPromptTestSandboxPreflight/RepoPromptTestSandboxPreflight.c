@@ -277,5 +277,10 @@ static void rp_test_sandbox_preflight(void) {
         fflush(stderr);
         _exit(78);
     }
+    extern bool rp_test_install_defaults(void);
+    if (!rp_test_install_defaults()) {
+        fputs("RepoPromptTests refused to start: cannot isolate standard preferences.\n", stderr);
+        _exit(78);
+    }
     gPreflightPassed = true;
 }
