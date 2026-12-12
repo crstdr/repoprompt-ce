@@ -128,6 +128,17 @@ struct AgentSessionOversightState {
         let producerWakeID: UUID
     }
 
+    /// Exact message suppression can outlive several failed wakes, but only while still pending.
+    private(set) var suppressedOverseerMessageOccurrences: Set<AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity> = []
+
+    mutating func reconcileOverseerMessageSuppression(
+        pending: [AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity],
+        suppressing attempted: [AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity] = []
+    ) {
+        suppressedOverseerMessageOccurrences.formUnion(attempted)
+        suppressedOverseerMessageOccurrences.formIntersection(pending)
+    }
+
     private var wakeSuppression: WakeSuppression?
     var suppressedWakeFingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint? {
         wakeSuppression?.fingerprint
