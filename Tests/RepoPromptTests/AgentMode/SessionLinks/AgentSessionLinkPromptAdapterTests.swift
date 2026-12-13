@@ -590,7 +590,7 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         XCTAssertEqual(replacement.startedTurns.count, 1, file: file, line: line)
     }
 
-    private func prepareAutoWake(_ fixture: Fixture, revision: UInt64 = 1) throws -> UUID {
+    private func makeWakeSnapshot(_ fixture: Fixture, revision: UInt64) throws -> AgentSessionLinkPassiveStatusNotices.Snapshot {
         let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(
             fixture.viewModel,
             tabID: fixture.tabID
@@ -605,10 +605,9 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
             persistentBindingGeneration: UUID(),
             bindingTransitionGeneration: 1
         )
-        let queueEpoch = UUID()
-        let snapshot = AgentSessionLinkPassiveStatusNotices.Snapshot(
+        return AgentSessionLinkPassiveStatusNotices.Snapshot(
             observerEndpoint: endpoint,
-            queueEpoch: queueEpoch,
+            queueEpoch: UUID(),
             queueRevision: 1,
             linkSetRevision: revision,
             isEnabled: true,
@@ -633,13 +632,18 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
                 isEffectivelySelected: true
             )]
         )
+    }
+
+    private func prepareAutoWake(_ fixture: Fixture, revision: UInt64 = 1) throws -> UUID {
+        let snapshot = try makeWakeSnapshot(fixture, revision: revision)
+        let endpoint = snapshot.observerEndpoint
         fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(snapshot, to: endpoint)
         fixture.session.oversight.autoWakeOnUpdates = true
         let wakeID = UUID()
         fixture.session.oversight.pendingAutoWake = AgentSessionLinkAutoWakeAttempt(
             wakeID: wakeID,
             observerEndpoint: endpoint,
-            queueEpoch: queueEpoch,
+            queueEpoch: snapshot.queueEpoch,
             queueRevision: 1,
             wakeFingerprint: snapshot.wakeEligibilityFingerprint,
             admissionBasis: .routineStatusOrOverflow,
@@ -649,6 +653,756 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
             task: nil
         )
         return wakeID
+    }
+
+    func testScheduledCompletionBeforeSuccessfulReceiptHandsOffManagedQueue() async throws {
+        try await checkCompletionHandoff(.scheduled, lostReceipt: false)
+    }
+
+    func testScheduledCompletionHandsOffManagedQueueDespiteLostReceipt() async throws {
+        try await checkCompletionHandoff(.scheduled, lostReceipt: true)
+    }
+
+    func testOrdinaryCompletionBeforeSuccessfulReceiptHandsOffManualQueue() async throws {
+        try await checkCompletionHandoff(.ordinary, lostReceipt: false)
+    }
+
+    func testOrdinaryCompletionHandsOffManualQueueDespiteLostReceipt() async throws {
+        try await checkCompletionHandoff(.ordinary, lostReceipt: true)
+    }
+
+    func testQueuedArrivalDuringCompletionWithSuccessfulReceipt() async throws {
+        try await checkCompletionHandoff(.ordinary, lostReceipt: false, mutation: .append)
+    }
+
+    func testQueuedArrivalDuringCompletionWithLostReceipt() async throws {
+        try await checkCompletionHandoff(.ordinary, lostReceipt: true, mutation: .append)
+    }
+
+    func testQueuedHeadCancellationDuringCompletionWithSuccessfulReceipt() async throws {
+        try await checkCompletionHandoff(.ordinary, lostReceipt: false, mutation: .cancelHead)
+    }
+
+    func testQueuedHeadCancellationDuringCompletionWithLostReceipt() async throws {
+        try await checkCompletionHandoff(.ordinary, lostReceipt: true, mutation: .cancelHead)
+    }
+
+    func testCompletionGateRefusesChangedHead() async throws {
+        try await checkCompletionHandoff(.ordinary, lostReceipt: false, control: .changed)
+    }
+
+    func testCompletionGateRefusesCopiedSiblingWithoutWithdrawal() async throws {
+        try await checkCompletionHandoff(.ordinary, lostReceipt: false, control: .replaced)
+    }
+
+    func testCompletionGateStopRestoresManualQueue() async throws {
+        try await checkCompletionHandoff(.ordinary, lostReceipt: false, control: .stop)
+    }
+
+    func testCompletionGateStalePublicationRestoresManualQueue() async throws {
+        try await checkCompletionHandoff(.ordinary, lostReceipt: false, control: .stale)
+    }
+
+    func testCompletionGateRejectsIdleReadReturningAfterCompletion() async throws {
+        try await checkCompletionHandoff(.scheduled, lostReceipt: false, control: .idleRead)
+    }
+
+    func testCompletionGateFailureCancelsUnrelatedWaiter() async throws {
+        try await checkCompletionHandoff(.ordinary, lostReceipt: true, control: .waiter)
+    }
+
+    func testCompletionGateSenderReturnsDuringQuietFlush() async throws {
+        try await checkCompletionHandoff(.ordinary, lostReceipt: true, control: .flush)
+    }
+
+    func testCompletionGateStopWinsDuringQuietFlush() async throws {
+        try await checkCompletionHandoff(.ordinary, lostReceipt: true, control: .flushStop)
+    }
+
+    func testCompletionGateCancelledListenerRestoresQueue() async throws {
+        try await checkCompletionHandoff(.ordinary, lostReceipt: true, control: .cancelListener)
+    }
+
+    func testCompletionGateReviewCancellationRestoresQueue() async throws {
+        try await checkCompletionHandoff(.ordinary, lostReceipt: true, control: .cancelGate)
+    }
+
+    func testCompletionGateInvalidatedMemoCannotAuthorizeStart() async throws {
+        try await checkCompletionHandoff(.ordinary, lostReceipt: true, control: .memo)
+    }
+
+    func testCompletionGateLostReceiptCannotConsumeReplacement() async throws {
+        try await checkCompletionHandoff(.ordinary, lostReceipt: true, control: .replaced)
+    }
+
+    func testCompletionGateReacquiredWriterRetainsQueue() async throws {
+        try await checkCompletionHandoff(.ordinary, lostReceipt: true, control: .writer)
+    }
+
+    func testCompletionGateReboundSessionRetainsQueue() async throws {
+        try await checkCompletionHandoff(.ordinary, lostReceipt: true, control: .binding)
+    }
+
+    func testCompletionGateReplacementControllerRetainsQueue() async throws {
+        try await checkCompletionHandoff(.ordinary, lostReceipt: true, control: .controller)
+    }
+
+    func testCompletionGateRejectedPublicationRestoresQueue() async throws {
+        try await checkCompletionHandoff(.ordinary, lostReceipt: true, control: .rejected)
+    }
+
+    func testCompletionGateTransientPublicationRetriesOnce() async throws {
+        try await checkCompletionHandoff(.ordinary, lostReceipt: true, control: .retry)
+    }
+
+    func testCompletionGateSoleCancellationWithSuccessfulReceipt() async throws {
+        try await checkCompletionHandoff(.ordinary, lostReceipt: false, control: .cancelOnly)
+    }
+
+    func testCompletionGateSoleCancellationWithLostReceipt() async throws {
+        try await checkCompletionHandoff(.ordinary, lostReceipt: true, control: .cancelOnly)
+    }
+
+    func testCompletionGateManagedArrivalAtQuietFlushWithSuccessfulReceipt() async throws {
+        try await checkCompletionHandoff(.ordinary, lostReceipt: false, control: .flushArrival)
+    }
+
+    func testCompletionGateManagedArrivalAtQuietFlushWithLostReceipt() async throws {
+        try await checkCompletionHandoff(.ordinary, lostReceipt: true, control: .flushArrival)
+    }
+
+    func testCompletionGateResetInvalidatesLastCancellation() async throws {
+        try await checkCompletionHandoff(.ordinary, lostReceipt: true, control: .cancelReset)
+    }
+
+    func testCompletionGatePromotionThenCancellationCannotCede() async throws {
+        try await checkCompletionHandoff(.ordinary, lostReceipt: true, control: .promoteCancel)
+    }
+
+    func testCompletionGateQuietArrivalStale() async throws {
+        try await checkQuietArrival(.stale)
+    }
+
+    func testCompletionGateQuietArrivalPermanentRefusal() async throws {
+        try await checkQuietArrival(.permanent)
+    }
+
+    func testCompletionGateQuietArrivalRetryAccepted() async throws {
+        try await checkQuietArrival(.retryAccepted)
+    }
+
+    func testCompletionGateQuietArrivalRetryRefused() async throws {
+        try await checkQuietArrival(.retryRefused)
+    }
+
+    func testCompletionGateQuietArrivalPrepublicationRetry() async throws {
+        try await checkQuietArrival(.deferred)
+    }
+
+    func testCompletionGateQuietArrivalStop() async throws {
+        try await checkQuietArrival(.stop)
+    }
+
+    func testCompletionGateQuietArrivalChangedHead() async throws {
+        try await checkQuietArrival(.changedHead)
+    }
+
+    func testCompletionGateQuietArrivalChangedSibling() async throws {
+        try await checkQuietArrival(.changedSibling)
+    }
+
+    func testCompletionGateQuietArrivalReacquiredWriter() async throws {
+        try await checkQuietArrival(.writer)
+    }
+
+    func testCompletionGateQuietArrivalReplacedController() async throws {
+        try await checkQuietArrival(.controller)
+    }
+
+    private enum QuietArrival {
+        case accepted, stale, permanent, retryAccepted, retryRefused, deferred, stop
+        case changedHead, changedSibling, writer, controller
+    }
+
+    private func checkQuietArrival(_ disposition: QuietArrival) async throws {
+        try await checkCompletionHandoff(.ordinary, lostReceipt: true, control: .flushArrival, arrival: disposition)
+    }
+
+    private enum GateControl {
+        case cancelOnly, cancelReset, promoteCancel, flushArrival
+        case changed, replaced, stop, stale, idleRead, waiter, flush, flushStop, cancelListener, cancelGate
+        case memo, writer, binding, controller, rejected, retry
+    }
+
+    private enum QueueMutation { case append, cancelHead }
+    private enum FirstStart { case ordinary, scheduled }
+
+    private func scheduleFirstWake(_ fixture: Fixture) throws -> Task<Void, Never> {
+        let snapshot = try makeWakeSnapshot(fixture, revision: 1)
+        let entry = try XCTUnwrap(snapshot.entries.first)
+        let runtime = fixture.viewModel.linkExecutionRuntime
+        runtime.agentSessionLinkPublishPromptInventory(.init(
+            observerSessionID: fixture.sessionID, linkSetRevision: snapshot.linkSetRevision,
+            items: [.init(
+                targetSessionID: entry.targetSessionID,
+                displayName: entry.displayName,
+                capabilityNames: ["poll", "read", "send_when_idle", "wait"],
+                reference: entry.reference
+            )]
+        ), to: snapshot.observerEndpoint)
+        fixture.session.oversight.autoWakeOnUpdates = true
+        runtime.agentSessionLinkPublishPassiveStatusNotices(snapshot, to: snapshot.observerEndpoint)
+        return try XCTUnwrap(fixture.session.oversight.pendingAutoWake?.task)
+    }
+
+    private func queueManagedFollowUp(_ text: String, in fixture: Fixture) async throws {
+        let vm = fixture.viewModel
+        let candidate = try XCTUnwrap(vm.agentSessionLinkCandidate(
+            tabID: fixture.tabID, sessionID: fixture.sessionID, tabName: "Observer", isWindowClosing: false
+        ))
+        var calls = 0
+        fixture.controller.steerHandler = { @MainActor payload, expected in
+            calls += 1
+            XCTAssertEqual(expected, "turn-1")
+            XCTAssertTrue(payload.contains(text))
+            throw CodexTurnSteerError.noActiveTurn(.init(method: "turn/steer", code: nil, message: "no active turn to steer", data: nil))
+        }
+        defer { fixture.controller.steerHandler = nil }
+        var commits = 0
+        let result = await vm.linkExecutionRuntime.agentSessionLinkPerformSteer(
+            to: candidate, request: .init(linkID: UUID(), linkGeneration: 1, observerEndpoint: AgentSessionLinkIdentityTestSupport.endpoint(sessionID: UUID()), observerDisplayName: "Manager", message: text, workflow: nil),
+            liveness: { .init(observerEndpointIsLive: true, targetEndpointIsLive: true, targetWindowIsClosing: false) },
+            commitAuthorization: { commits += 1
+                return .committed
+            }
+        )
+        await vm.linkExecutionRuntime.drainPendingManagedInputEffects(for: fixture.session)
+        guard case let .delivered(receipt) = result else { return XCTFail("Expected a queued receipt") }
+        XCTAssertEqual(receipt.deliveryState, .queuedFollowUp)
+        XCTAssertEqual(commits, 1)
+        XCTAssertEqual(calls, 1)
+        let row = try XCTUnwrap(fixture.session.codexFallbackQueue.first?.optimisticUserItemID)
+        XCTAssertEqual(receipt.targetItemID, row)
+        let audit = try XCTUnwrap(fixture.session.automationTurnAudit.first { $0.turnID == row })
+        XCTAssertEqual(audit.codexDelivery, .queuedFallback)
+        XCTAssertFalse(audit.providerTurnAccepted)
+        XCTAssertEqual(Self.mismatchSnapshot(fixture.session).turns.last?.request?.id, row)
+    }
+
+    private func checkCompletionHandoff(
+        _ start: FirstStart, lostReceipt: Bool, mutation: QueueMutation? = nil,
+        control: GateControl? = nil, arrival: QuietArrival = .accepted
+    ) async throws {
+        let sandbox = try XCTUnwrap(ProcessInfo.processInfo.environment["REPOPROMPT_TEST_SANDBOX_ROOT"])
+        guard FileManager.default.fileExists(atPath: sandbox + "/.issue944-test-sandbox") else { return XCTFail("No test sandbox") }
+        let fixture = try makeFixture()
+        let session = fixture.session
+        let vm = fixture.viewModel
+        let controller = fixture.controller
+        let coordinator = fixture.coordinator
+        let gate = CatalogAuthorityGate()
+        addTeardownBlock { await gate.open() }
+        await fixture.inventory.publishCodex(revision: 1, targetCount: 1)
+        XCTAssertNil(session.activeRunOwnership)
+        XCTAssertNil(session.oversight.pendingAutoWake)
+        if lostReceipt { controller.loseNextStartResponse(at: gate) }
+        else { controller.setStartGate(gate, fail: false) }
+        var senderReturned = false
+        let producer: Task<Void, Never> = switch start {
+        case .scheduled:
+            try scheduleFirstWake(fixture)
+        case .ordinary:
+            Task { @MainActor in
+                let result = await vm.startAgentRun(tabID: fixture.tabID, initialMessage: "ordinary first start")
+                senderReturned = true
+                if control != .stop { XCTAssertEqual(result?.didSend, !lostReceipt) }
+            }
+        }
+        defer {
+            vm.test_setTerminalPublicationOverride(nil)
+            producer.cancel()
+            session.codexFallbackPumpTask?.cancel()
+            session.codexFallbackSuccessorRetryTask?.cancel()
+            session.oversight.pendingAutoWake?.task?.cancel()
+            session.oversight.snoozeDeadlineTask?.cancel()
+        }
+        try await gate.waitUntilEntered(timeout: 8)
+        let owner = try XCTUnwrap(session.activeRunOwnership)
+        let token = try XCTUnwrap(session.codexHookGateDispatchOwnerToken)
+        XCTAssertEqual(session.codexHookGateOrigin?.runAttemptID, owner.attemptID)
+        XCTAssertEqual(fixture.startedTurns.count, 1)
+        if start == .scheduled { XCTAssertEqual(session.oversight.pendingAutoWake?.phase, .dispatching) }
+        controller.markActiveTurn(id: "turn-1")
+        controller.threadRuntimeStatus = .active(activeFlags: ["turn"])
+        await coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: "turn-1"), session: session, sourceController: controller)
+        XCTAssertEqual(session.codexAuthoritativeActiveTurn?.turnID, "turn-1")
+        let idleRead = CatalogAuthorityGate()
+        if control == .idleRead {
+            addTeardownBlock { await idleRead.open() }
+            controller.setSnapshotGate(idleRead)
+        }
+        let initialUserRows = session.items.filter { $0.kind == .user }.map(\.text)
+        let text = "second queued request"
+        let next = "third queued request"
+        func enqueue(_ text: String) {
+            let turn = AgentQueuedComposerTurn(
+                rawDraftText: text, displayText: text, composedBaseText: text, taggedFileAttachments: [],
+                selectedWorkflow: nil, bubbleWorkflow: nil, workflowMutationGeneration: nil,
+                repromptedText: nil, repromptAudit: nil, skipsSlashExpansion: false
+            )
+            guard case .queued = coordinator.enqueueUserQueuedTurn(session: session, turn: turn, stopFence: .init(session: session)) else {
+                return XCTFail("Manual Queue was not admitted")
+            }
+        }
+        switch start {
+        case .scheduled: try await queueManagedFollowUp(text, in: fixture)
+        case .ordinary: enqueue(text)
+        }
+        if control == .idleRead { try await idleRead.waitUntilEntered(timeout: 5) }
+        let twoQueued = mutation == .cancelHead || control == .replaced || control == .promoteCancel
+        if twoQueued { enqueue(next) }
+        let before = session.codexFallbackQueue
+        let head = try XCTUnwrap(before.first)
+        XCTAssertEqual(before.count, twoQueued ? 2 : 1)
+        XCTAssertEqual(before.last?.blockingTurn, head.blockingTurn)
+        XCTAssertEqual(head.blockingTurn?.turnID, "turn-1")
+        XCTAssertEqual(head.blockingTurn?.runAttemptID, owner.attemptID)
+        XCTAssertFalse(head.writeAttempted)
+        XCTAssertTrue(session.codexHookGateCoalescedContinuations.isEmpty)
+        vm.storeDraftText(for: fixture.tabID, "newer typing")
+        var publications: [AgentRunTerminalCommitRevision] = []
+        let flush = CatalogAuthorityGate()
+        let retryCut = CatalogAuthorityGate()
+        var enteredFlush = false
+        if control == .flush || control == .flushStop || control == .flushArrival {
+            addTeardownBlock { await flush.open()
+                await retryCut.open()
+            }
+            session.test_flushQuietToolObservations = {
+                if enteredFlush, arrival == .deferred { return await retryCut.requirement() }
+                enteredFlush = true
+                return await flush.requirement()
+            }
+        }
+        defer { session.test_flushQuietToolObservations = nil }
+        var retriedCommit: UUID?
+        var atTurnover: [AgentTabSession.CodexFallbackQueueEntry]?
+        let retrying = control == .retry || arrival == .retryAccepted || arrival == .retryRefused
+        vm.test_setTerminalPublicationOverride { revision, _, target in
+            if retrying, retriedCommit == nil {
+                retriedCommit = revision.commitID
+                return .rejected(reason: "temporary")
+            }
+            publications.append(revision)
+            if revision.ownership == owner, revision.terminalState == .completed {
+                switch arrival {
+                case .changedHead, .changedSibling:
+                    var entries = target.codexFallbackQueue
+                    guard entries.count == 2 else { XCTFail("Missing cohort")
+                        return .stale
+                    }
+                    entries[arrival == .changedHead ? 0 : 1].autoEffortApplied.toggle()
+                    target.codexFallbackQueue = entries
+                    atTurnover = entries
+                    return .stale
+                case .writer:
+                    guard let command = try? vm.runtimeCommand(sessionID: fixture.sessionID) else {
+                        XCTFail("Missing writer")
+                        return .stale
+                    }
+                    let scope = command.writer.scope
+                    var members = scope.sessions
+                    members.removeValue(forKey: target.tabID)
+                    scope.replaceSessions(members)
+                    members[target.tabID] = target
+                    scope.replaceSessions(members)
+                    XCTAssertFalse(command.isCurrent)
+                    atTurnover = target.codexFallbackQueue
+                    return .stale
+                case .controller:
+                    target.codexController = MonitorFakeCodexController(dispatches: fixture.dispatches)
+                    atTurnover = target.codexFallbackQueue
+                    return .stale
+                case .stale: return .stale
+                case .permanent, .retryRefused, .deferred: return .rejected(reason: "activation_replaced")
+                default: break
+                }
+            }
+            if control == .rejected { return .rejected(reason: "activation_replaced") }
+            return control == .stale ? .stale : .accepted(successorEpoch: nil)
+        }
+        var completed = false
+        let completion = Task { @MainActor in
+            await coordinator.test_handleCodexNativeEvent(.turnCompleted(turnID: "turn-1", status: .completed), session: session, sourceController: controller)
+            completed = true
+        }
+        defer { completion.cancel() }
+        // Observe T1 consumption, not how the hook gate represents its waiters.
+        try await AsyncTestWait.waitUntil("completion observed before start receipt", timeout: 5) {
+            session.codexAuthoritativeActiveTurn == nil
+        }
+        if !completed {
+            XCTAssertEqual(session.codexHookGateDispatchOwnerToken, token)
+            XCTAssertEqual(session.activeRunOwnership, owner)
+            XCTAssertNil(session.codexAuthoritativeActiveTurn)
+            XCTAssertEqual(session.codexFallbackQueue, before)
+            XCTAssertTrue(publications.isEmpty)
+        }
+        if let mutation {
+            guard !completed, session.activeRunOwnership == owner, session.codexHookGateDispatchOwnerToken == token,
+                  publications.isEmpty, fixture.startedTurns.count == 1 else { return XCTFail("Missed overlap") }
+            switch mutation {
+            case .append:
+                enqueue(next)
+                XCTAssertEqual(session.codexFallbackQueue.count, 2)
+                XCTAssertEqual(session.codexFallbackQueue.first, head)
+            case .cancelHead:
+                XCTAssertTrue(vm.cancelQueuedComposerMessage(tabID: fixture.tabID, id: head.id))
+                XCTAssertEqual(session.codexFallbackQueue, Array(before.dropFirst()))
+                XCTAssertEqual(vm.draftRuntime.text(for: fixture.tabID), text + "\nnewer typing")
+            }
+            XCTAssertNotEqual(session.codexFallbackQueue.last?.id, head.id)
+            XCTAssertEqual(session.codexFallbackQueue.last?.draftText, next)
+            XCTAssertEqual(session.codexFallbackQueue.last?.originRunAttemptID, owner.attemptID)
+        }
+        var waiter: Task<Bool, Never>?
+        switch control {
+        case .changed:
+            // Synthetic drift: same ticket, blocker and admission stamp, changed payload identity.
+            var changed = head
+            changed.setMaterializedUserItemID(UUID())
+            session.codexFallbackQueue = [changed]
+        case .replaced:
+            // A direct replacement is not a legitimate cancellation of the first entry.
+            session.codexFallbackQueue = Array(before.dropFirst())
+        case .idleRead:
+            controller.threadRuntimeStatus = .idle
+            await idleRead.open()
+            try await AsyncTestWait.waitUntil("old idle read exits without claiming", timeout: 5) { session.codexFallbackPumpTask == nil }
+            XCTAssertEqual(session.codexFallbackQueue, before)
+            XCTAssertNil(session.codexFallbackDispatchInFlight)
+            XCTAssertEqual(fixture.startedTurns.count, 1)
+        case .stop:
+            await vm.cancelAgentRun(tabID: fixture.tabID)
+            XCTAssertEqual(session.runState, .cancelled)
+        case .waiter:
+            let previous = session.codexHookGateCoalescedContinuations.count
+            waiter = Task { @MainActor in
+                do { try await coordinator.test_gateFirstTurnForProjectHooks(session: session, controller: controller) }
+                catch is CancellationError { return true }
+                catch { return false }
+                return false
+            }
+            try await AsyncTestWait.waitUntil("independent hook waiter joined", timeout: 5) {
+                session.codexHookGateCoalescedContinuations.count == previous + 1
+            }
+        case .cancelListener, .cancelGate:
+            if control == .cancelListener { completion.cancel() }
+            else { XCTAssertTrue(session.cancelCodexHookReview()) }
+            try await AsyncTestWait.waitUntil("completion waiter removed", timeout: 5) {
+                session.codexHookGateCoalescedContinuations.isEmpty
+            }
+        case .memo:
+            XCTAssertNotNil(session.codexHookGateBindingMemo)
+            session.codexHookGateBindingMemo = nil
+        case .writer:
+            let command = try XCTUnwrap(vm.runtimeCommand(sessionID: fixture.sessionID))
+            let scope = command.writer.scope
+            var members = scope.sessions
+            members.removeValue(forKey: session.tabID)
+            scope.replaceSessions(members)
+            members[session.tabID] = session
+            scope.replaceSessions(members)
+            XCTAssertFalse(command.isCurrent)
+            XCTAssertTrue(try XCTUnwrap(vm.runtimeCommand(sessionID: fixture.sessionID)).isCurrent)
+        case .binding:
+            session.beginPersistentBindingTransition()
+        case .controller:
+            session.codexController = MonitorFakeCodexController(dispatches: fixture.dispatches)
+        case .promoteCancel:
+            let sibling = try XCTUnwrap(before.last)
+            XCTAssertNotNil(coordinator.takeUnreservedUserQueuedTurnForPromotion(id: head.id, session: session))
+            XCTAssertTrue(vm.cancelQueuedComposerMessage(tabID: fixture.tabID, id: sibling.id))
+            XCTAssertTrue(session.codexFallbackQueue.isEmpty)
+            XCTAssertEqual(session.codexTurnState.completionGate?.cancelledLastAdmission, false)
+        case .cancelOnly, .cancelReset:
+            XCTAssertFalse(completed)
+            XCTAssertEqual(session.codexHookGateDispatchOwnerToken, token)
+            XCTAssertEqual(session.codexFallbackQueue, [head])
+            XCTAssertTrue(vm.cancelQueuedComposerMessage(tabID: fixture.tabID, id: head.id))
+            XCTAssertTrue(session.codexFallbackQueue.isEmpty)
+            XCTAssertTrue(session.codexTurnState.completionGate?.intact == true)
+            XCTAssertEqual(session.codexTurnState.completionGate?.cancelledLastAdmission, true)
+            if control == .cancelReset {
+                coordinator.handleMCPControlReset(for: session, reason: "reset after cancellation")
+                XCTAssertEqual(session.codexTurnState.completionGate?.cancelledLastAdmission, false)
+            }
+            XCTAssertEqual(vm.draftRuntime.text(for: fixture.tabID), text + "\nnewer typing")
+        case .stale, .flush, .flushStop, .flushArrival, .rejected, .retry, nil: break
+        }
+        var lateEntry: AgentTabSession.CodexFallbackQueueEntry?
+        let admitted = session.codexFallbackQueue
+        await gate.open()
+        if control == .flush || control == .flushStop || control == .flushArrival {
+            try await AsyncTestWait.waitUntil("sender returned and terminal cut observed", timeout: 5) {
+                senderReturned && (enteredFlush || completed)
+            }
+            if enteredFlush {
+                XCTAssertEqual(session.activeRunOwnership, owner)
+                XCTAssertFalse(session.terminalCommitInProgress)
+                XCTAssertNil(session.lastTerminalCommitRevision)
+                XCTAssertTrue(publications.isEmpty)
+                XCTAssertEqual(session.codexFallbackQueue.first?.state, .eligibleForSuccessor(completedTurnID: "turn-1"))
+                XCTAssertEqual(fixture.startedTurns.count, 1)
+                if control == .flushStop { await vm.cancelAgentRun(tabID: fixture.tabID) }
+                if control == .flushArrival {
+                    XCTAssertNil(session.codexHookGateDispatchOwnerToken)
+                    XCTAssertNil(session.codexAuthoritativeActiveTurn)
+                    XCTAssertEqual(session.codexFallbackQueue.map(\.id), [head.id])
+                    let candidate = try XCTUnwrap(vm.agentSessionLinkCandidate(
+                        tabID: fixture.tabID, sessionID: fixture.sessionID, tabName: "Observer", isWindowClosing: false
+                    ))
+                    var commits = 0
+                    var outcome: AgentSessionLinkSendTransactionOutcome?
+                    let send = Task { @MainActor in
+                        let result = await vm.linkExecutionRuntime.agentSessionLinkPerformSteer(
+                            to: candidate, request: .init(linkID: UUID(), linkGeneration: 1, observerEndpoint: AgentSessionLinkIdentityTestSupport.endpoint(sessionID: UUID()), observerDisplayName: "Manager", message: next, workflow: nil),
+                            liveness: { .init(observerEndpointIsLive: true, targetEndpointIsLive: true, targetWindowIsClosing: false) },
+                            commitAuthorization: { commits += 1
+                                return .committed
+                            }
+                        )
+                        await vm.linkExecutionRuntime.drainPendingManagedInputEffects(for: session)
+                        outcome = result
+                    }
+                    defer { send.cancel() }
+                    try await AsyncTestWait.waitUntil("managed send at quiet cut", timeout: 5) { outcome != nil }
+                    await send.value
+                    if case let .delivered(receipt)? = outcome {
+                        XCTAssertEqual(receipt.deliveryState, .queuedFollowUp)
+                        XCTAssertEqual(commits, 1)
+                        XCTAssertEqual(session.codexFallbackQueue.count, 2)
+                        let entry = try XCTUnwrap(session.codexFallbackQueue.last)
+                        XCTAssertNotEqual(entry.id, head.id)
+                        XCTAssertEqual(entry.optimisticUserItemID, receipt.targetItemID)
+                        XCTAssertFalse(entry.writeAttempted)
+                        XCTAssertEqual(entry.blockingTurn, head.blockingTurn)
+                        lateEntry = entry
+                    } else {
+                        return XCTFail("Managed follow-up was not queued at the quiet cut")
+                    }
+                    XCTAssertEqual(fixture.startedTurns.count, 1)
+                    XCTAssertTrue(controller.steeredTurns.isEmpty)
+                    XCTAssertTrue(publications.isEmpty)
+                    try assertMismatchReload(session)
+                    if arrival == .stop { await vm.cancelAgentRun(tabID: fixture.tabID) }
+                    if arrival == .deferred {
+                        // Only the busy phase is injected. The original barrier must return
+                        // nil, schedule its own retry, and keep the exact admission proof.
+                        XCTAssertTrue(session.runLifecycle.beginTerminalCommit())
+                        await flush.open()
+                        do {
+                            defer { session.runLifecycle.abortTerminalCommit() }
+                            try await AsyncTestWait.waitUntil("pre-publication deferral", timeout: 5) {
+                                completed && session.codexFallbackSuccessorRetryTask != nil
+                            }
+                            XCTAssertNil(session.lastTerminalCommitRevision)
+                            XCTAssertTrue(publications.isEmpty)
+                        }
+                        try await retryCut.waitUntilEntered(timeout: 5)
+                        XCTAssertEqual(session.activeRunOwnership, owner)
+                        XCTAssertEqual(session.codexTurnState.completionGate?.selection?.head.id, head.id)
+                        XCTAssertEqual(session.codexFallbackQueue.last, lateEntry)
+                        await retryCut.open()
+                    }
+                }
+            }
+            await flush.open()
+            XCTAssertTrue(enteredFlush, "T1 must reach the quiet cut even though its start receipt failed")
+        }
+        var joined = false
+        let join = Task { @MainActor in
+            await completion.value
+            await producer.value
+            await session.codexFallbackPumpTask?.value
+            joined = true
+        }
+        defer { join.cancel() }
+        try await AsyncTestWait.waitUntil("completion, producer and pump returned", timeout: 8) { joined }
+        await join.value
+        if let waiter {
+            let cancelled = await waiter.value
+            XCTAssertTrue(cancelled)
+        }
+        XCTAssertTrue(session.codexHookGateCoalescedContinuations.isEmpty)
+        XCTAssertNotEqual(session.codexHookGateDispatchOwnerToken, token)
+        if retrying || arrival == .deferred {
+            try await AsyncTestWait.waitUntil("terminal retry returned", timeout: 5) { session.codexFallbackSuccessorRetryTask == nil }
+        }
+        if retrying {
+            XCTAssertNotNil(retriedCommit)
+            XCTAssertEqual(publications.first?.commitID, retriedCommit)
+        }
+        XCTAssertNil(session.codexFallbackSuccessorRetryTask)
+        let refreshed = await fixture.authRecovery.didRefresh
+        XCTAssertFalse(refreshed)
+        XCTAssertNil(session.codexTurnState.completionGate)
+        if control == .flushArrival, arrival != .accepted, arrival != .retryAccepted {
+            XCTAssertEqual(publications.map(\.ownership), [owner])
+            XCTAssertEqual(publications.first?.terminalState, arrival == .stop ? .cancelled : .completed)
+            if arrival != .stop { XCTAssertEqual(publications.first?.providerSuccessorID, head.id) }
+            XCTAssertNil(session.activeRunOwnership)
+            XCTAssertNil(session.codexFallbackDispatchInFlight)
+            XCTAssertEqual(fixture.startedTurns.count, 1)
+            let lateRow = try XCTUnwrap(lateEntry?.optimisticUserItemID)
+            if let atTurnover {
+                let changedSibling = arrival == .changedSibling
+                XCTAssertEqual(session.codexFallbackQueue, changedSibling ? Array(atTurnover.dropFirst()) : atTurnover)
+                XCTAssertTrue(session.liveItemIDs.contains(lateRow))
+                XCTAssertEqual(vm.draftRuntime.text(for: fixture.tabID), changedSibling ? text + "\nnewer typing" : "newer typing")
+            } else {
+                XCTAssertTrue(session.codexFallbackQueue.isEmpty)
+                XCTAssertFalse(session.liveItemIDs.contains(lateRow))
+                XCTAssertEqual(vm.draftRuntime.text(for: fixture.tabID), text + "\nnewer typing")
+                XCTAssertEqual(session.items.count(where: { $0.text == "Queued Codex input was cancelled before dispatch." }), 1)
+            }
+            try assertMismatchReload(session)
+            return
+        }
+        if control == .cancelOnly || control == .cancelReset || control == .promoteCancel {
+            XCTAssertEqual(publications.map(\.ownership), [owner])
+            XCTAssertEqual(publications.map(\.terminalState), [control == .cancelOnly ? .completed : .failed])
+            XCTAssertNil(publications.first?.providerSuccessorID)
+            let cancelled = control == .promoteCancel ? next : text
+            XCTAssertEqual(vm.draftRuntime.text(for: fixture.tabID), cancelled + "\nnewer typing")
+            XCTAssertTrue(session.codexFallbackQueue.isEmpty)
+            XCTAssertNil(session.activeRunOwnership)
+            XCTAssertNil(session.codexFallbackDispatchInFlight)
+            XCTAssertEqual(fixture.startedTurns.count, 1)
+            XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.text), initialUserRows)
+            try assertMismatchReload(session)
+            return
+        }
+        if let control, ![GateControl.idleRead, .waiter, .flush, .flushArrival, .retry].contains(control) {
+            XCTAssertEqual(fixture.startedTurns.count, 1)
+            XCTAssertNil(session.codexFallbackDispatchInFlight)
+            if [GateControl.stop, .flushStop, .stale, .cancelListener, .cancelGate, .memo, .rejected].contains(control) {
+                XCTAssertTrue(session.codexFallbackQueue.isEmpty)
+                XCTAssertEqual(vm.draftRuntime.text(for: fixture.tabID), text + "\nnewer typing")
+                XCTAssertNil(session.activeRunOwnership)
+                if control == .stale || control == .rejected {
+                    XCTAssertEqual(publications.first?.terminalState, .completed)
+                    XCTAssertEqual(publications.first?.providerSuccessorID, head.id)
+                } else {
+                    XCTAssertNil(publications.first?.providerSuccessorID)
+                }
+                if control == .flushStop { XCTAssertEqual(session.runState, .cancelled) }
+            } else {
+                XCTAssertEqual(session.codexFallbackQueue, admitted)
+                XCTAssertNil(publications.first?.providerSuccessorID)
+                if control == .writer || control == .binding || control == .controller {
+                    XCTAssertTrue(publications.isEmpty)
+                    XCTAssertEqual(vm.draftRuntime.text(for: fixture.tabID), "newer typing")
+                }
+            }
+            try assertMismatchReload(session)
+            return
+        }
+        XCTAssertEqual(publications.map(\.ownership), [owner])
+        XCTAssertEqual(publications.first?.terminalState, .completed)
+        if let mutation {
+            let expected = mutation == .append ? [text, next] : [next]
+            let draft = mutation == .append ? "newer typing" : text + "\nnewer typing"
+            let ids = admitted.map(\.id)
+            XCTAssertEqual(ids.count, expected.count)
+            XCTAssertEqual(vm.draftRuntime.text(for: fixture.tabID), draft)
+            var owners = [owner]
+            for (index, id) in ids.enumerated() {
+                let chosen = publications.last?.providerSuccessorID == id
+                if chosen {
+                    try await AsyncTestWait.waitUntil("next queued receipt", timeout: 5) {
+                        session.codexFallbackDispatchInFlight?.id == id && session.codexFallbackDispatchInFlight?.state == .awaitingLifecycleStart
+                    }
+                }
+                let written = fixture.startedTurns.dropFirst().map { $0.contains(next) ? next : $0.contains(text) ? text : "unexpected" }
+                let rows = session.items.filter { $0.kind == .user }.map(\.text)
+                try assertMismatchReload(session)
+                XCTAssertEqual(written, Array(expected.prefix(index + 1)))
+                XCTAssertEqual(rows, initialUserRows + written)
+                XCTAssertEqual(session.codexFallbackQueue.map(\.id), Array(ids.dropFirst(index + 1)))
+                guard chosen else { return XCTFail("Expected the exact next admitted ID") }
+                let successor = try XCTUnwrap(session.activeRunOwnership)
+                XCTAssertFalse(owners.contains(successor))
+                owners.append(successor)
+                let turnID = "turn-\(index + 2)"
+                controller.markActiveTurn(id: turnID)
+                await coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: turnID), session: session, sourceController: controller)
+                await coordinator.test_handleCodexNativeEvent(.turnCompleted(turnID: turnID, status: .completed), session: session, sourceController: controller)
+            }
+            XCTAssertEqual(publications.map(\.ownership), owners)
+            XCTAssertTrue(publications.allSatisfy { $0.terminalState == .completed })
+            XCTAssertNil(session.activeRunOwnership)
+            XCTAssertNil(session.codexFallbackDispatchInFlight)
+            XCTAssertTrue(session.codexFallbackQueue.isEmpty)
+            XCTAssertEqual(fixture.startedTurns.count, expected.count + 1)
+            XCTAssertEqual(vm.draftRuntime.text(for: fixture.tabID), draft)
+            try assertMismatchReload(session)
+            return
+        }
+        XCTAssertEqual(publications.first?.providerSuccessorID, head.id)
+        XCTAssertEqual(vm.draftRuntime.text(for: fixture.tabID), "newer typing")
+        if publications.first?.providerSuccessorID == head.id {
+            try await AsyncTestWait.waitUntil("successor start returned", timeout: 5) {
+                session.codexFallbackDispatchInFlight?.state == .awaitingLifecycleStart
+            }
+        }
+        try assertMismatchReload(session)
+        XCTAssertEqual(fixture.startedTurns.count(where: { $0.contains(text) }), 1)
+        if lateEntry == nil { XCTAssertTrue(session.codexFallbackQueue.isEmpty, "Follow-up remains queued after the producer and pump exited") }
+        guard publications.first?.providerSuccessorID == head.id else { return }
+        let successor = try XCTUnwrap(session.activeRunOwnership)
+        XCTAssertNotEqual(successor.attemptID, owner.attemptID)
+        XCTAssertEqual(session.codexFallbackDispatchInFlight?.id, head.id)
+        XCTAssertEqual(session.items.count(where: { $0.kind == .user && $0.text.contains(text) }), 1)
+        if let row = head.optimisticUserItemID {
+            let audits = session.automationTurnAudit.filter { $0.turnID == row }
+            XCTAssertEqual(audits.map(\.codexDelivery), [.fallbackStart])
+            XCTAssertEqual(audits.first?.providerTurnAccepted, true)
+        }
+        controller.markActiveTurn(id: "turn-2")
+        await coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: "turn-2"), session: session, sourceController: controller)
+        if let lateEntry {
+            XCTAssertEqual(session.codexFallbackQueue.map(\.id), [lateEntry.id])
+            XCTAssertEqual(session.codexFallbackQueue.first?.blockingTurn?.turnID, "turn-2")
+            XCTAssertEqual(session.codexFallbackQueue.first?.blockingTurn?.runAttemptID, successor.attemptID)
+            XCTAssertEqual(fixture.startedTurns.count, 2)
+        }
+        await coordinator.test_handleCodexNativeEvent(.turnCompleted(turnID: "turn-2", status: .completed), session: session, sourceController: controller)
+        if let lateEntry {
+            let row = try XCTUnwrap(lateEntry.optimisticUserItemID)
+            guard publications.last?.providerSuccessorID == lateEntry.id else { return XCTFail("Missing managed successor") }
+            try await AsyncTestWait.waitUntil("exact B2 receipt", timeout: 5) {
+                session.codexFallbackDispatchInFlight?.id == lateEntry.id && session.codexFallbackDispatchInFlight?.state == .awaitingLifecycleStart
+            }
+            XCTAssertEqual(fixture.startedTurns.count(where: { $0.contains(next) }), 1)
+            XCTAssertEqual(session.items.count(where: { $0.id == row }), 1)
+            XCTAssertEqual(session.automationTurnAudit.filter { $0.turnID == row }.map(\.providerTurnAccepted), [true])
+            XCTAssertTrue(session.codexFallbackQueue.isEmpty)
+            controller.markActiveTurn(id: "turn-3")
+            await coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: "turn-3"), session: session, sourceController: controller)
+            await coordinator.test_handleCodexNativeEvent(.turnCompleted(turnID: "turn-3", status: .completed), session: session, sourceController: controller)
+            XCTAssertNil(session.activeRunOwnership)
+            XCTAssertNil(session.codexFallbackDispatchInFlight)
+            XCTAssertEqual(fixture.startedTurns.count, 3)
+            try assertMismatchReload(session)
+            return
+        }
+        XCTAssertEqual(publications.map(\.ownership), [owner, successor])
+        XCTAssertEqual(publications.map(\.terminalState), [.completed, .completed])
+        XCTAssertNil(session.activeRunOwnership)
+        XCTAssertNil(session.codexFallbackDispatchInFlight)
+        XCTAssertEqual(fixture.startedTurns.count, 2)
+        try assertMismatchReload(session)
     }
 
     func testManualMissingRouteRestoresExactOptimisticSubmission() async throws {
@@ -8171,6 +8925,11 @@ final class MonitorFakeCodexController: CodexSessionControllerPassiveStubDefault
     private var startGate: CatalogAuthorityGate?
     private var failStartAfterGate = false
     private var loseStartResponse = false
+    private var snapshotGate: CatalogAuthorityGate?
+
+    fileprivate func setSnapshotGate(_ gate: CatalogAuthorityGate) {
+        lock.withLock { snapshotGate = gate }
+    }
 
     fileprivate func loseNextStartResponse(at gate: CatalogAuthorityGate) {
         lock.withLock {
@@ -8340,7 +9099,8 @@ final class MonitorFakeCodexController: CodexSessionControllerPassiveStubDefault
         includeTurns _: Bool,
         timeout _: TimeInterval?
     ) async throws -> CodexNativeSessionController.ThreadSnapshot {
-        CodexNativeSessionController.ThreadSnapshot(
+        if let gate = lock.withLock({ snapshotGate }) { _ = await gate.requirement() }
+        return CodexNativeSessionController.ThreadSnapshot(
             conversationID: "monitor-thread",
             rolloutPath: nil,
             model: nil,

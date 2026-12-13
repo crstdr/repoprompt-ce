@@ -1,4 +1,5 @@
 import Foundation
+import os
 import RepoPromptCodexProvider
 
 /// Single storage owner for a session's Codex turn routing and fallback work.
@@ -202,8 +203,15 @@ final class CodexTurnRuntimeState {
         case deferredLocalComposer(AgentQueuedComposerTurn, materializedUserItemID: UUID?)
     }
 
+    enum HookAdmission: Equatable {
+        case owner(UUID)
+        case completion(UUID)
+        case selected(UUID)
+    }
+
     struct FallbackQueueEntry: Equatable, Identifiable {
         let id: UUID
+        let hookAdmission: HookAdmission?
         let providerText: String
         let attachments: [AgentFileAttachment]
         let taggedFileAttachments: [AgentTaggedFileAttachment]
@@ -280,9 +288,11 @@ final class CodexTurnRuntimeState {
             monitoringDispatchContext: AgentSessionLinkDispatchContext? = nil,
             stopFence: AgentRunStartStopFence? = nil,
             externalInputFence: AgentProviderLaunchInput.DispatchFence? = nil,
+            hookAdmission: HookAdmission? = nil,
             payload: FallbackEntryPayload? = nil
         ) {
             self.id = id
+            self.hookAdmission = hookAdmission
             self.providerText = providerText
             self.attachments = attachments
             self.taggedFileAttachments = taggedFileAttachments
@@ -324,8 +334,135 @@ final class CodexTurnRuntimeState {
     var anonymousActiveTurn: AnonymousTurnLiveness?
     var routingObservedTurnID: String?
     var pendingSteerLifecycleReconciliation: PendingSteerLifecycleReconciliation?
-    var fallbackQueue: [FallbackQueueEntry] = [] {
+    /// The event owns this until settlement. A pre-publication retry carries the
+    /// same selection, never a newly observed queue. The session holds it weakly.
+    @MainActor
+    final class CompletionGate {
+        let token: UUID
+        let owner: AgentRunOwnership
+        let blocker: FallbackBlockingTurn
+        let generation: UInt64
+        let origin: AgentTabSession.CodexHookGateOrigin
+        let waiterID = UUID()
+        // Cancellation can precede removal of the waiter on the main actor.
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        fileprivate(set) var intact = true
+        // Only explicit user cancellations may explain an empty dependency.
+        // Promotion or route withdrawal transfers work elsewhere, not to T1.
+        fileprivate var cancellationsOnly = true
+        fileprivate(set) var cancelledLastAdmission = false
+        private(set) var ownsTerminal = false
+        fileprivate(set) var selection: CodexAgentModeCoordinator.FallbackPublication?
+
+        func invalidateCancellation() {
+            cancellationsOnly = false
+            cancelledLastAdmission = false
+        }
+
+        init(token: UUID, owner: AgentRunOwnership, blocker: FallbackBlockingTurn, generation: UInt64, origin: AgentTabSession.CodexHookGateOrigin) {
+            self.token = token
+            self.owner = owner
+            self.blocker = blocker
+            self.generation = generation
+            self.origin = origin
+        }
+
+        func receiveTerminalOwnership() -> Bool {
+            guard !ownsTerminal, !cancelled.withLock({ $0 }) else { return false }
+            ownsTerminal = true
+            return true
+        }
+    }
+
+    weak var completionGate: CompletionGate?
+    private var queuedEntries: [FallbackQueueEntry] = [] {
         didSet { onMonitorObservationInputsChanged?() }
+    }
+
+    var fallbackQueue: [FallbackQueueEntry] {
+        get { queuedEntries }
+        set {
+            invalidateCompletion()
+            queuedEntries = newValue
+        }
+    }
+
+    func hookAdmission(owner: UUID?) -> HookAdmission? {
+        guard let owner else { return nil }
+        return completionGate?.token == owner ? .completion(owner) : .owner(owner)
+    }
+
+    /// Eligibility is the only permitted change to the head while the gate is open.
+    func selectFallback(_ head: FallbackQueueEntry) {
+        queuedEntries[0] = head
+    }
+
+    func trackSelection(_ publication: CodexAgentModeCoordinator.FallbackPublication, gate: CompletionGate) {
+        guard completionGate === gate, gate.intact, queuedEntries.first == publication.head else { return }
+        gate.selection = publication
+    }
+
+    /// Seal the last proven cohort once, before ownership ends or an unrelated
+    /// mutation replaces it. Sharing Array storage avoids copying on every admission.
+    func freezeSelection(_ gate: CompletionGate) {
+        guard completionGate === gate, let selection = gate.selection else { return }
+        gate.selection = nil
+        if gate.intact, queuedEntries.first == selection.head {
+            selection.freezeQueue(queuedEntries)
+        }
+    }
+
+    private func invalidateCompletion() {
+        guard let gate = completionGate else { return }
+        freezeSelection(gate)
+        gate.intact = false
+        gate.invalidateCancellation()
+    }
+
+    func admitFallback(_ entry: FallbackQueueEntry) {
+        if let gate = completionGate, gate.selection != nil, entry.hookAdmission != .selected(gate.token) {
+            invalidateCompletion()
+        }
+        completionGate?.cancelledLastAdmission = false
+        queuedEntries.append(entry)
+    }
+
+    func withdrawQueuedFallback(at index: Int, userCancellation: CompletionGate? = nil) {
+        if let gate = completionGate {
+            if userCancellation !== gate { gate.cancellationsOnly = false }
+            gate.cancelledLastAdmission = gate.intact && gate.cancellationsOnly && queuedEntries.count == 1
+        }
+        queuedEntries.remove(at: index)
+    }
+
+    func retargetFallbacks(from old: FallbackBlockingTurn?, to new: FallbackBlockingTurn?) {
+        func retarget(_ entries: inout [FallbackQueueEntry]) {
+            for index in entries.indices where entries[index].state == .queued && entries[index].blockingTurn == old {
+                entries[index].blockingTurn = new
+            }
+        }
+        guard queuedEntries.contains(where: { $0.state == .queued && $0.blockingTurn == old }) else { return }
+        invalidateCompletion()
+        retarget(&queuedEntries)
+    }
+
+    /// The gate has released. Bind only the suffix admitted during this exact wait.
+    func bindCompletionArrivals(_ gate: CompletionGate, to blocker: FallbackBlockingTurn, permits: (FallbackQueueEntry) -> Bool) -> Bool {
+        guard completionGate === gate, gate.intact else { return false }
+        var start = queuedEntries.endIndex
+        while start > 0, queuedEntries[start - 1].hookAdmission == .completion(gate.token) {
+            guard permits(queuedEntries[start - 1]) else { return false }
+            start -= 1
+        }
+        if start < queuedEntries.endIndex {
+            func bind(_ entries: inout [FallbackQueueEntry]) {
+                for index in start ..< entries.endIndex {
+                    entries[index].blockingTurn = blocker
+                }
+            }
+            bind(&queuedEntries)
+        }
+        return gate.intact
     }
 
     var fallbackDispatchInFlight: FallbackQueueEntry? {

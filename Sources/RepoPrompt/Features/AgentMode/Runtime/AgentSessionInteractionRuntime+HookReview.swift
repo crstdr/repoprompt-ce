@@ -254,9 +254,11 @@ extension AgentSessionInteractionRuntime {
 
     private func awaitActiveCodexHookGate(
         session: AgentTabSession,
-        binding: AgentTabSession.CodexHookGateBindingIdentity
+        binding: AgentTabSession.CodexHookGateBindingIdentity,
+        completion: CodexTurnRuntimeState.CompletionGate?
     ) async throws {
-        let waiterID = UUID()
+        let waiterID = completion?.waiterID ?? UUID()
+        let cancelled = completion?.cancelled
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 guard !Task.isCancelled,
@@ -272,6 +274,7 @@ extension AgentSessionInteractionRuntime {
                 #endif
             }
         } onCancel: { [weak session] in
+            cancelled?.withLock { $0 = true }
             Task { @MainActor in
                 session?.cancelCodexHookGateCoalescedWaiter(waiterID)
             }
@@ -281,7 +284,8 @@ extension AgentSessionInteractionRuntime {
     func gateFirstTurnForProjectHooks(
         command: AgentSessionRuntimeStore.Command,
         controller: any CodexSessionControlling,
-        executionCWD: String
+        executionCWD: String,
+        completion: CodexTurnRuntimeState.CompletionGate? = nil
     ) async throws -> UUID? {
         guard command.writer.scope === scope, command.isCurrent else {
             throw AgentCodexHookReviewResolutionError.staleWriter
@@ -296,7 +300,23 @@ extension AgentSessionInteractionRuntime {
             guard session.codexHookGateActiveBinding == binding, session.codexHookGateOrigin == origin else {
                 throw AgentCodexHookReviewResolutionError.staleController
             }
-            try await awaitActiveCodexHookGate(session: session, binding: binding)
+            do {
+                try await awaitActiveCodexHookGate(session: session, binding: binding, completion: completion)
+            } catch is CancellationError {
+                // A failed start receipt still cancels every ordinary waiter. Only the
+                // correlated completion can own an explicit transfer from that start.
+                guard let completion, completion.ownsTerminal else { throw CancellationError() }
+            }
+            if let completion {
+                guard !Task.isCancelled, completion.intact, completion.origin == origin,
+                      session.codexTurnState.completionGate === completion,
+                      session.codexHookGateGeneration == completion.generation,
+                      !session.hasActiveCodexHookGateOperation, session.codexHookGateBindingMemo == binding,
+                      isCurrentCodexHookGateBinding(binding, session: session, controller: controller),
+                      session.isCurrentRunAttemptForCurrentBinding(completion.owner, expectedRunID: completion.blocker.runID),
+                      session.codexConversationID == completion.blocker.threadID
+                else { throw CancellationError() }
+            }
             guard command.isCurrent, session.runID == origin.runID,
                   session.activeRunAttemptID == origin.runAttemptID else { throw CancellationError() }
             synchronizeCodexThreadReferenceAfterHookGate(
