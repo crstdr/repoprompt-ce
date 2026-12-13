@@ -352,6 +352,9 @@ final class CodexTurnRuntimeState {
         fileprivate var cancellationsOnly = true
         fileprivate(set) var cancelledLastAdmission = false
         private(set) var ownsTerminal = false
+        // The owner clears its token before the listener resumes. Token absence
+        // alone cannot distinguish a real release from cancellation or reset.
+        var ownerReleased = false
         fileprivate(set) var selection: CodexAgentModeCoordinator.FallbackPublication?
 
         func invalidateCancellation() {

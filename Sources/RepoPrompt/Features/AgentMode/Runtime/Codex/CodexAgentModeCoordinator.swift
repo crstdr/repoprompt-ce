@@ -3297,28 +3297,22 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             session.oversight.pendingAutoWake = attempt
         }
         @MainActor func appendFallback(deferredPromotion: AgentQueuedComposerTurn?) {
-            // During the quiet observation cut there is no steerable turn. Only a
-            // new, proven admission behind the already selected head can follow T1.
-            let selected: CodexTurnRuntimeState.CompletionGate? = if case .mcp = submission.origin, deferredPromotion == nil, dispatchObservation?.promotedQueueID == nil,
-                                                                     !Task.isCancelled, (submission.stopFence ?? stopFence).permitsStart(of: session),
-                                                                     let window = session.codexTurnState.completionGate, window.intact,
-                                                                     let publication = window.selection, publication.owner == window.owner,
-                                                                     session.codexFallbackQueue.first == publication.head,
-                                                                     publication.head.state == .eligibleForSuccessor(completedTurnID: window.blocker.turnID),
-                                                                     Self.follows(publication.head, blocker: window.blocker),
-                                                                     publication.head.stopFence?.permitsStart(of: session) == true,
-                                                                     !session.hasActiveCodexHookGateOperation, session.codexHookGateGeneration == window.generation,
-                                                                     session.codexHookGateBindingMemo == .init(
-                                                                         controllerInstanceID: window.blocker.controllerInstanceID,
-                                                                         controllerGeneration: window.blocker.controllerGeneration
-                                                                     ),
-                                                                     window.blocker.controllerInstanceID == ObjectIdentifier(controller),
-                                                                     window.blocker.runAttemptID == runAttemptID, window.blocker.runID == runID,
-                                                                     window.blocker.threadID == threadID, ownsCompletionWindow(window, session: session)
+            let window: CodexTurnRuntimeState.CompletionGate? = if case .mcp = submission.origin,
+                                                                   deferredPromotion == nil, dispatchObservation?.promotedQueueID == nil
             {
-                window
-            } else {
-                nil
+                releasedCompletionWindow(
+                    session: session,
+                    controller: controller,
+                    runID: runID,
+                    attemptID: runAttemptID,
+                    threadID: threadID,
+                    stopFence: submission.stopFence ?? stopFence
+                )
+            } else { nil }
+            // Before selection, the listener still has to validate the gate and
+            // bind its arrivals together. Only an eligible head supplies T1 now.
+            let admission = window.map { gate -> CodexTurnRuntimeState.HookAdmission in
+                gate.selection == nil ? .completion(gate.token) : .selected(gate.token)
             }
             let entry = AgentTabSession.CodexFallbackQueueEntry(
                 id: submission.queueID,
@@ -3339,12 +3333,12 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                 originControllerGeneration: session.codexControllerGeneration,
                 originRunID: runID,
                 originRunAttemptID: runAttemptID,
-                blockingTurn: selected?.blocker ?? recoverableCodexFallbackBlockingTurn(session: session),
+                blockingTurn: window?.selection?.head.blockingTurn ?? recoverableCodexFallbackBlockingTurn(session: session),
                 state: .queued,
                 monitoringDispatchContext: deferredPromotion == nil ? AgentSessionLinkDispatchContext(session: session, dispatchID: .codexFallback(queueID: submission.queueID)) : nil,
                 stopFence: submission.stopFence ?? stopFence,
                 externalInputFence: externalInputFence,
-                hookAdmission: selected.map { .selected($0.token) } ?? session.codexTurnState.hookAdmission(owner: session.codexHookGateDispatchOwnerToken),
+                hookAdmission: admission ?? session.codexTurnState.hookAdmission(owner: session.codexHookGateDispatchOwnerToken),
                 payload: deferredPromotion.map { .deferredLocalComposer($0, materializedUserItemID: nil) }
                     ?? .materialized(optimisticUserItemID: submission.optimisticUserItemID, manualPublication: submission.manualPublication)
             )
@@ -4762,21 +4756,51 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             && !session.stopState.isStopping(binding: session.persistentSessionBindingIdentity)
     }
 
+    private func releasedCompletionWindow(
+        session: AgentTabSession, controller: any CodexSessionControlling, runID: UUID, attemptID: UUID,
+        threadID: String, stopFence: AgentRunStartStopFence
+    ) -> CodexTurnRuntimeState.CompletionGate? {
+        guard let window = session.codexTurnState.completionGate, window.intact, window.ownerReleased,
+              !Task.isCancelled, stopFence.permitsStart(of: session),
+              !session.hasActiveCodexHookGateOperation, session.codexHookGateGeneration == window.generation,
+              session.codexHookGateBindingMemo == .init(
+                  controllerInstanceID: window.blocker.controllerInstanceID,
+                  controllerGeneration: window.blocker.controllerGeneration
+              ),
+              window.blocker.controllerInstanceID == ObjectIdentifier(controller),
+              window.blocker.runAttemptID == attemptID, window.blocker.runID == runID,
+              window.blocker.threadID == threadID, ownsCompletionWindow(window, session: session),
+              let head = session.codexFallbackQueue.first, head.stopFence?.permitsStart(of: session) == true
+        else { return nil }
+        if let publication = window.selection {
+            guard publication.owner == window.owner, head == publication.head,
+                  head.state == .eligibleForSuccessor(completedTurnID: window.blocker.turnID),
+                  Self.follows(head, blocker: window.blocker) else { return nil }
+        } else if !ownsCompletionEntry(head, window: window, session: session) {
+            return nil
+        }
+        return window
+    }
+
+    private func ownsCompletionEntry(
+        _ entry: FallbackEntry, window: CodexTurnRuntimeState.CompletionGate, session: AgentTabSession
+    ) -> Bool {
+        guard entry.state == .queued, !entry.writeAttempted, !session.isQueuedComposerWriteAttempted(id: entry.id),
+              entry.originRunAttemptID == window.owner.attemptID,
+              entry.stopFence?.permitsStart(of: session) == true else { return false }
+        if entry.hookAdmission == .owner(window.token) { return Self.follows(entry, blocker: window.blocker) }
+        guard entry.hookAdmission == .completion(window.token), entry.blockingTurn == nil else { return false }
+        var bound = entry
+        bound.blockingTurn = window.blocker
+        return Self.follows(bound, blocker: window.blocker)
+    }
+
     /// A receipt error must never extend to mixed or substituted work. Only entries
     /// admitted by this first turn, still unwritten and on its exact boundary, qualify.
     private func ownsCompletionQueue(_ window: CodexTurnRuntimeState.CompletionGate, session: AgentTabSession) -> Bool {
         guard window.intact, ownsCompletionWindow(window, session: session),
               session.codexFallbackSuccessorRetryTask == nil, !session.codexFallbackQueue.isEmpty else { return false }
-        return session.codexFallbackQueue.allSatisfy { entry in
-            guard entry.state == .queued, !entry.writeAttempted, !session.isQueuedComposerWriteAttempted(id: entry.id),
-                  entry.originRunAttemptID == window.owner.attemptID,
-                  entry.stopFence?.permitsStart(of: session) == true else { return false }
-            if entry.hookAdmission == .owner(window.token) { return Self.follows(entry, blocker: window.blocker) }
-            guard entry.hookAdmission == .completion(window.token), entry.blockingTurn == nil else { return false }
-            var bound = entry
-            bound.blockingTurn = window.blocker
-            return Self.follows(bound, blocker: window.blocker)
-        }
+        return session.codexFallbackQueue.allSatisfy { ownsCompletionEntry($0, window: window, session: session) }
     }
 
     private func ownsCompletionDependency(_ window: CodexTurnRuntimeState.CompletionGate, session: AgentTabSession) -> Bool {
@@ -4856,12 +4880,8 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                   authoritativeCodexTurnIsCurrent(completedIdentity, session: session)
             else { return nil }
             // Bind arrivals only after this waiter has passed the reviewed gate.
-            guard session.codexTurnState.bindCompletionArrivals(window, to: blocker, permits: { entry in
-                guard entry.blockingTurn == nil, entry.state == .queued, !entry.writeAttempted,
-                      entry.originRunAttemptID == owner.attemptID, entry.stopFence?.permitsStart(of: session) == true else { return false }
-                var bound = entry
-                bound.blockingTurn = blocker
-                return Self.follows(bound, blocker: blocker)
+            guard session.codexTurnState.bindCompletionArrivals(window, to: blocker, permits: {
+                ownsCompletionEntry($0, window: window, session: session)
             }) else { return nil }
         } else if session.codexFallbackQueue.first != queuedHead {
             return nil
@@ -9529,6 +9549,15 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                                     session: session,
                                     reason: "Codex queued follow-ups were cancelled because the active turn failed before starting."
                                 )
+                            }
+                            if dispatched || cededCompletion,
+                               let window = session.codexTurnState.completionGate, window.token == hookGateDispatchOwnerToken,
+                               session.codexHookGateDispatchOwnerToken == hookGateDispatchOwnerToken,
+                               session.codexHookGateOrigin == window.origin, window.owner == ownership,
+                               session.codexHookGateCoalescedContinuations[window.waiterID] != nil,
+                               !window.cancelled.withLock({ $0 })
+                            {
+                                window.ownerReleased = true
                             }
                             session.finishCodexHookGateOwnerDispatch(
                                 token: hookGateDispatchOwnerToken,
