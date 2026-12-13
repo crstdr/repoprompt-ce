@@ -3255,7 +3255,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         return turn
     }
 
-    private typealias IssuedManagedSteer = (token: UUID, blocker: FallbackBlocker, ticket: UInt64)
+    private typealias IssuedSteer = (token: UUID, blocker: FallbackBlocker, ticket: UInt64)
 
     private func enqueueCodexFallback(
         session: AgentTabSession,
@@ -3270,7 +3270,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         stopFence: AgentRunStartStopFence,
         launchFence: AgentProviderLaunchInput.DispatchFence?,
         dispatchObservation: AgentRunDispatchObservation? = nil,
-        issuedSteer: IssuedManagedSteer? = nil
+        issuedSteer: IssuedSteer? = nil
     ) -> NativeSendOutcome {
         guard stopFence.permitsStart(of: session) else { return .stale(reason: "Codex queued fallback was invalidated by Stop.") }
         guard let threadID = session.codexConversationID,
@@ -3301,9 +3301,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             session.oversight.pendingAutoWake = attempt
         }
         @MainActor func appendFallback(deferredPromotion: AgentQueuedComposerTurn?) {
-            let window: CodexTurnRuntimeState.CompletionGate? = if case .mcp = submission.origin,
-                                                                   deferredPromotion == nil, dispatchObservation?.promotedQueueID == nil
-            {
+            let window: CodexTurnRuntimeState.CompletionGate? = if deferredPromotion == nil, dispatchObservation?.promotedQueueID == nil {
                 releasedCompletionWindow(
                     session: session,
                     controller: controller,
@@ -3311,7 +3309,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                     attemptID: runAttemptID,
                     threadID: threadID,
                     stopFence: submission.stopFence ?? stopFence,
-                    issuedSteer: issuedSteer
+                    submission: submission, reason: reason, issuedSteer: issuedSteer
                 )
             } else { nil }
             // Before selection, the listener still has to validate the gate and
@@ -4763,7 +4761,8 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
 
     private func releasedCompletionWindow(
         session: AgentTabSession, controller: any CodexSessionControlling, runID: UUID, attemptID: UUID,
-        threadID: String, stopFence: AgentRunStartStopFence, issuedSteer: IssuedManagedSteer?
+        threadID: String, stopFence: AgentRunStartStopFence,
+        submission: AgentTabSession.CodexFallbackSubmissionContext, reason: CodexTurnFallbackDecision, issuedSteer: IssuedSteer?
     ) -> CodexTurnRuntimeState.CompletionGate? {
         guard let window = session.codexTurnState.completionGate, window.intact, window.ownerReleased,
               !Task.isCancelled, stopFence.permitsStart(of: session),
@@ -4776,6 +4775,22 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
               window.blocker.runAttemptID == attemptID, window.blocker.runID == runID,
               window.blocker.threadID == threadID, ownsCompletionWindow(window, session: session)
         else { return nil }
+        // A manual Send must still own its own serial ticket and the original
+        // materialized publication. A manual origin alone can also be a fallback default.
+        if case .manual = submission.origin {
+            guard submission.isLocalUserInput, let publication = submission.manualPublication,
+                  submission.optimisticUserItemID == publication.anchor.id, session.liveItemIDs.contains(publication.anchor.id),
+                  let ticket = submission.dispatchTicket, session.codexDispatchSerialGate.isServing(ticket),
+                  !window.cancelled.withLock({ $0 }) else { return nil }
+            // A direct fallback has no prior write. A returning steer must prove
+            // it was issued against this exact owner and turn, not a retry target.
+            if case .activeWithoutAuthoritativeIdentity = reason {
+                guard issuedSteer == nil else { return nil }
+            } else {
+                guard let issuedSteer, issuedSteer.ticket == ticket, issuedSteer.token == window.token,
+                      issuedSteer.blocker == window.blocker else { return nil }
+            }
+        }
         guard let head = session.codexFallbackQueue.first else {
             // Cancellation explains the missing head, not permission to send. Only
             // the independently issued steer of this exact turn can still join it.
@@ -9539,7 +9554,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                 && linkExecutionRuntime?.agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: routeReadiness) == true
         }
 
-        var issuedSteer: IssuedManagedSteer?
+        var issuedSteer: IssuedSteer?
         var cededCompletion = false
         var missingPrimaryReceipt = false
         var primaryWakeID: UUID?
@@ -9816,8 +9831,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                         thread: identity.threadID, prior: identity.turnID, generation: identity.controllerGeneration,
                         run: identity.runID, attempt: identity.runAttemptID
                     )
-                    if let context = fallbackContext, case .mcp = context.origin,
-                       let ticket = context.dispatchTicket, session.codexDispatchSerialGate.isServing(ticket),
+                    if let ticket = fallbackContext?.dispatchTicket, session.codexDispatchSerialGate.isServing(ticket),
                        let token = session.codexHookGateDispatchOwnerToken,
                        session.codexAuthoritativeActiveTurn == identity, authoritativeCodexTurnIsCurrent(identity, session: session)
                     {

@@ -6,6 +6,7 @@ import RepoPromptCodexProvider
 @testable import RepoPromptMCPServer
 import RepoPromptSecureStorage
 import RepoPromptShared
+import RepoPromptTestSandboxPreflight
 @_spi(TestSupport) @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import XCTest
@@ -340,7 +341,7 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         }
     }
 
-    private func makeFixture(rejectFirstNativeStartForAuth: Bool = false, shouldManageCodexTooling: Bool = false, configureReplacement: ((MonitorFakeCodexController) -> Void)? = nil) throws -> Fixture {
+    private func makeFixture(rejectFirstNativeStartForAuth: Bool = false, shouldManageCodexTooling: Bool = false, isolatedRoot: URL? = nil, configureReplacement: ((MonitorFakeCodexController) -> Void)? = nil) throws -> Fixture {
         let dispatches = MonitorCodexDispatchRecorder()
         let controller = MonitorFakeCodexController(dispatches: dispatches, rejectFirstStartForAuth: rejectFirstNativeStartForAuth)
         var initialController: MonitorFakeCodexController? = controller
@@ -349,7 +350,9 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         let tabID = UUID()
         let viewModel = AgentModeViewModel(
             testWindowID: 1,
-            testWorkspacePath: FileManager.default.temporaryDirectory.path,
+            testWorkspacePath: isolatedRoot?.path ?? FileManager.default.temporaryDirectory.path,
+            testWorkspaceDirectory: isolatedRoot,
+            attachmentPersistenceIsSuppressed: { isolatedRoot != nil },
             shouldManageCodexTooling: shouldManageCodexTooling,
             codexControllerFactory: { _, _, _, _, _, _ in
                 // Controllers are single-use: shutdown permanently finishes their event stream.
@@ -363,6 +366,10 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
             mcpServerEnabler: { true },
             testCodexManagedAuthRecovery: authRecovery
         )
+        if let isolatedRoot {
+            viewModel.test_setAgentSessionSaver { _, _, _ in isolatedRoot.appendingPathComponent("inert.json") }
+            viewModel.test_autoWorkflowCatalog = []
+        }
         retained.append(viewModel)
         // The supplement is scoped to an exact incarnation, so the tab needs a real workspace
         // binding rather than a bare `session(for:)` tab.
@@ -1651,6 +1658,224 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         XCTAssertNil(session.codexFallbackSuccessorRetryTask)
         XCTAssertTrue(publications.allSatisfy { $0.terminalState == .completed })
         let row = try XCTUnwrap(b3.optimisticUserItemID)
+        XCTAssertEqual(session.items.count(where: { $0.id == row }), 1)
+        XCTAssertEqual(session.automationTurnAudit.filter { $0.turnID == row }.map(\.providerTurnAccepted), [true])
+    }
+
+    func testScheduledManualPreselectionSuccessfulReceipt() async throws {
+        try await checkScheduledManualPreselection(lost: false)
+    }
+
+    func testScheduledManualPreselectionLostReceipt() async throws {
+        try await checkScheduledManualPreselection(lost: true)
+    }
+
+    private func checkScheduledManualPreselection(lost: Bool) async throws {
+        guard rp_test_sandbox_preflight_passed(),
+              rp_test_is_isolated_defaults(Unmanaged.passUnretained(UserDefaults.standard).toOpaque())
+        else { return XCTFail("Missing guarded UUID defaults") }
+        let sandbox = try WorkspaceTestProcessSandbox.validate()
+        let fm = FileManager.default
+        let tmp = try URL(fileURLWithPath: XCTUnwrap(ProcessInfo.processInfo.environment["TMPDIR"]), isDirectory: true).resolvingSymlinksInPath()
+        let root = tmp.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        guard fm.fileExists(atPath: sandbox.appendingPathComponent(".issue944-test-sandbox").path),
+              [fm.homeDirectoryForCurrentUser, tmp, root].allSatisfy({ $0.resolvingSymlinksInPath().path.hasPrefix(sandbox.path + "/") }),
+              tmp.path == sandbox.appendingPathComponent("tmp").path,
+              !fm.fileExists(atPath: root.path) else { return XCTFail("Unisolated home or effective fixture temp") }
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        guard root.resolvingSymlinksInPath().deletingLastPathComponent().path == tmp.path else { return XCTFail("Unisolated UUID") }
+        let data = AgentSessionDataService.shared
+        await data.test_setWorkspaceRootOverride(root)
+        addTeardownBlock { await data.test_setWorkspaceRootOverride(nil) }
+        let effective = await data.test_workspaceRootURL()
+        guard effective.resolvingSymlinksInPath().path == root.path else { return XCTFail("Data root mismatch") }
+        let fixture = try makeFixture(isolatedRoot: root)
+        guard fixture.workspaceManager.activeWorkspace?.repoPaths.isEmpty == true,
+              fixture.workspaceManager.activeWorkspace?.isEphemeral == true else { return XCTFail("Workspace must be empty and ephemeral") }
+        let prompt = fixture.workspaceManager.promptViewModel
+        await prompt.awaitInitialModelRefreshCompletion()
+        fixture.viewModel.promptManager = prompt
+        let api = try XCTUnwrap(prompt.apiSettingsViewModel)
+        api.isCodexConnected = true
+        let vm = fixture.viewModel
+        let session = fixture.session
+        let coordinator = fixture.coordinator
+        let controller = fixture.controller
+        await fixture.inventory.publishCodex(revision: 1, targetCount: 1)
+        var startReply: CheckedContinuation<Void, Never>?
+        var steerReply: CheckedContinuation<Void, Never>?
+        let firstText = "first manual queued followup"
+        let secondText = "manual arrival behind completion"
+        let lastText = "manual during start overlap"
+        controller.firstStartResponse = {
+            await withCheckedContinuation { startReply = $0 }
+            if lost { throw CodexAppServerClient.ClientError.invalidResponse }
+        }
+        var publications = [AgentRunTerminalCommitRevision]()
+        vm.test_setTerminalPublicationOverride { revision, _, _ in
+            publications.append(revision)
+            return .accepted(successorEpoch: nil)
+        }
+        defer {
+            startReply?.resume()
+            steerReply?.resume()
+            controller.firstStartResponse = nil
+            controller.steerHandler = nil
+            vm.test_setTerminalPublicationOverride(nil)
+            session.codexFallbackPumpTask?.cancel()
+            session.codexFallbackSuccessorRetryTask?.cancel()
+        }
+        let producer = try scheduleFirstWake(fixture)
+        defer { producer.cancel() }
+        try await AsyncTestWait.waitUntil("scheduled start issued", timeout: 8) { startReply != nil }
+        XCTAssertEqual(session.oversight.pendingAutoWake?.phase, .dispatching)
+        let owner = try XCTUnwrap(session.activeRunOwnership)
+        let token = try XCTUnwrap(session.codexHookGateDispatchOwnerToken)
+        controller.markActiveTurn(id: "turn-1")
+        controller.threadRuntimeStatus = .active(activeFlags: ["turn"])
+        await coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: "turn-1"), session: session, sourceController: controller)
+        func queue(_ text: String) throws -> UUID {
+            let turn = AgentQueuedComposerTurn(
+                rawDraftText: text, displayText: text, composedBaseText: text, taggedFileAttachments: [],
+                selectedWorkflow: nil, bubbleWorkflow: nil, workflowMutationGeneration: nil,
+                repromptedText: nil, repromptAudit: nil, skipsSlashExpansion: false
+            )
+            guard case let .queued(id) = coordinator.enqueueUserQueuedTurn(session: session, turn: turn, stopFence: .init(session: session))
+            else { throw CancellationError() }
+            return id
+        }
+        let b1 = try queue(firstText)
+        XCTAssertEqual(session.codexFallbackQueue.first?.blockingTurn?.turnID, "turn-1")
+        var steerCalls = 0
+        controller.steerHandler = { text, expected in
+            steerCalls += 1
+            XCTAssertEqual(expected, "turn-1")
+            XCTAssertTrue(text.contains(lastText))
+            await withCheckedContinuation { steerReply = $0 }
+            let cut = session.codexTurnState.completionGate
+            XCTAssertEqual(cut?.ownerReleased, true)
+            XCTAssertEqual(cut?.bindingClosed, false)
+            XCTAssertNil(cut?.selection)
+            throw CodexTurnSteerError.noActiveTurn(.init(method: "turn/steer", code: nil, message: "no active turn to steer", data: nil))
+        }
+        let serial = session.codexDispatchSerialGate
+        api.isCodexConnected = true
+        guard vm.agentAvailabilityContext.codexAvailable else { return XCTFail("Fake not available") }
+        vm.storeDraftText(for: fixture.tabID, lastText)
+        guard vm.submitUserTurn(text: lastText, tabID: fixture.tabID, rawDraftText: lastText) == .submitted else {
+            return XCTFail("Manual Send not admitted")
+        }
+        vm.storeDraftText(for: fixture.tabID, "newer typing")
+        let row = try XCTUnwrap(session.items.last { $0.kind == .user && $0.text == lastText }?.id)
+        try await AsyncTestWait.waitUntil("manual steer on wire while scheduled Start held", timeout: 8) { steerReply != nil }
+        XCTAssertNotNil(startReply)
+        XCTAssertEqual(steerCalls, 1)
+        XCTAssertEqual(session.activeRunOwnership, owner)
+        XCTAssertEqual(session.codexHookGateDispatchOwnerToken, token)
+        XCTAssertTrue(session.codexController === controller)
+        XCTAssertEqual(fixture.startedTurns.count, 1)
+        let tail = serial.issueTicket()
+        let served = serial.isServing(tail &- 1)
+        XCTAssertTrue(served)
+        var ticketDrained = false
+        defer { if !ticketDrained { serial.cancel(tail) } }
+        let event = Task { @MainActor in
+            await coordinator.test_handleCodexNativeEvent(.turnCompleted(turnID: "turn-1", status: .completed), session: session, sourceController: controller)
+        }
+        defer { event.cancel() }
+        try await AsyncTestWait.waitUntil("exact T1 waiter parked", timeout: 5) {
+            guard let window = session.codexTurnState.completionGate else { return false }
+            return session.codexHookGateCoalescedContinuations[window.waiterID] != nil
+        }
+        let window = try XCTUnwrap(session.codexTurnState.completionGate)
+        XCTAssertEqual(window.token, token)
+        XCTAssertEqual(window.owner, owner)
+        XCTAssertNil(session.codexAuthoritativeActiveTurn)
+        let b2 = try queue(secondText)
+        let preceding = [b1, b2]
+        XCTAssertEqual(session.codexFallbackQueue.map(\.id), preceding)
+        XCTAssertEqual(session.codexFallbackQueue.last?.hookAdmission, .completion(token))
+        var exactCut = false
+        var observed: [AgentTabSession.CodexFallbackQueueEntry]?
+        let previous = session.codexTurnState.onMonitorObservationInputsChanged
+        session.codexTurnState.onMonitorObservationInputsChanged = { [weak session] in
+            defer { previous?() }
+            guard let session, observed == nil, session.codexFallbackQueue.count == preceding.count + 1,
+                  session.codexFallbackQueue.last?.id != b1 else { return }
+            observed = session.codexFallbackQueue
+            exactCut = window.ownerReleased && !window.bindingClosed && session.codexHookGateDispatchOwnerToken == nil
+                && session.codexTurnState.completionGate === window && window.selection == nil
+                && session.codexHookGateCoalescedContinuations[window.waiterID] == nil
+                && window.ownsTerminal == lost && session.activeRunOwnership == owner
+                && session.codexFallbackQueue.first?.state == .queued
+                && session.codexAuthoritativeActiveTurn == nil && session.codexFallbackDispatchInFlight == nil
+                && publications.isEmpty && !session.terminalCommitInProgress
+        }
+        defer { session.codexTurnState.onMonitorObservationInputsChanged = previous }
+        let a = try XCTUnwrap(startReply)
+        let b = try XCTUnwrap(steerReply)
+        startReply = nil
+        steerReply = nil
+        a.resume()
+        b.resume()
+        var joined = false
+        let join = Task { @MainActor in
+            await producer.value
+            await event.value
+            ticketDrained = await serial.awaitTurn(tail)
+            if ticketDrained { serial.finish(tail) }
+            await session.codexFallbackPumpTask?.value
+            joined = true
+        }
+        defer { join.cancel() }
+        try await AsyncTestWait.waitUntil("producer event serial and pump joined", timeout: 8) { joined }
+        await join.value
+        guard exactCut, let observed, let b3 = observed.last, ticketDrained else { return XCTFail("Inconclusive ordering or serial drain") }
+        guard case .manual = b3.origin, b3.deferredComposerTurn == nil, b3.optimisticUserItemID == row else { return XCTFail("Not materialized manual Send") }
+        let audit = try XCTUnwrap(session.automationTurnAudit.first { $0.turnID == row })
+        XCTAssertEqual(audit.codexDelivery, .queuedFallback)
+        XCTAssertFalse(audit.providerTurnAccepted)
+        let expectedIDs = preceding + [b3.id]
+        let expectedTexts = [firstText, secondText, lastText]
+        let expectedDraft = "newer typing"
+        XCTAssertEqual(observed.map(\.id), expectedIDs)
+        XCTAssertEqual(steerCalls, 1)
+        XCTAssertTrue(window.bindingClosed)
+        XCTAssertEqual(b3.hookAdmission, .completion(token))
+        XCTAssertEqual(b3.draftText, lastText)
+        guard case let .materialized(_, publication?) = b3.payload else { return XCTFail("Missing manual publication") }
+        XCTAssertEqual(publication.anchor.id, row)
+        XCTAssertNil(b3.blockingTurn)
+        XCTAssertFalse(b3.writeAttempted)
+        XCTAssertEqual(publications.map(\.ownership), [owner])
+        XCTAssertEqual(publications.first?.terminalState, .completed)
+        for (index, id) in expectedIDs.enumerated() {
+            guard publications.last?.providerSuccessorID == id else {
+                try assertMismatchReload(session)
+                return XCTFail("Missing exact FIFO successor at index \(index)")
+            }
+            try await AsyncTestWait.waitUntil("FIFO receipt", timeout: 5) {
+                session.codexFallbackDispatchInFlight?.id == id && session.codexFallbackDispatchInFlight?.state == .awaitingLifecycleStart
+            }
+            XCTAssertEqual(fixture.startedTurns.count, index + 2)
+            XCTAssertTrue(fixture.startedTurns.last?.contains(expectedTexts[index]) == true)
+            let turnID = "turn-\(index + 2)"
+            controller.markActiveTurn(id: turnID)
+            await coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: turnID), session: session, sourceController: controller)
+            XCTAssertEqual(session.codexFallbackQueue.map(\.id), Array(expectedIDs.dropFirst(index + 1)))
+            XCTAssertTrue(session.codexFallbackQueue.allSatisfy { $0.blockingTurn?.turnID == turnID })
+            await coordinator.test_handleCodexNativeEvent(.turnCompleted(turnID: turnID, status: .completed), session: session, sourceController: controller)
+            try assertMismatchReload(session)
+        }
+        XCTAssertTrue(session.codexFallbackQueue.isEmpty)
+        XCTAssertNil(session.codexFallbackDispatchInFlight)
+        XCTAssertNil(session.activeRunOwnership)
+        XCTAssertEqual(vm.draftRuntime.text(for: fixture.tabID), expectedDraft)
+        XCTAssertEqual(fixture.startedTurns.count, expectedIDs.count + 1)
+        XCTAssertEqual(publications.count, expectedIDs.count + 1)
+        XCTAssertNil(session.codexFallbackPumpTask)
+        XCTAssertNil(session.codexFallbackSuccessorRetryTask)
+        XCTAssertTrue(publications.allSatisfy { $0.terminalState == .completed })
         XCTAssertEqual(session.items.count(where: { $0.id == row }), 1)
         XCTAssertEqual(session.automationTurnAudit.filter { $0.turnID == row }.map(\.providerTurnAccepted), [true])
     }
