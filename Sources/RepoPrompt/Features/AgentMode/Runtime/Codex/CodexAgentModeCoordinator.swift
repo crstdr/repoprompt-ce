@@ -2985,6 +2985,46 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         }
     }
 
+    /// A lifecycle event can consume the provisional retry marker before the receipt arrives.
+    /// The controller still needs the receipt to apply its buffered observation. Settlement
+    /// may finish under the original suspended writer, but never authorizes another write.
+    private func reconcileAcceptedCodexSteerRetry(
+        _ retry: AgentTabSession.CodexPendingSteerLifecycleReconciliation,
+        acceptedTurnID: String, controller: any CodexSessionControlling, session: AgentTabSession,
+        writerReceipt: AgentSessionRuntimeStore.WriterReceipt, ownership: AgentRunOwnership
+    ) async {
+        let prior = retry.priorIdentity
+        guard writerReceipt.disposition(for: session) != .claimLost,
+              session.codexController.map(ObjectIdentifier.init) == ObjectIdentifier(controller),
+              prior.controllerInstanceID == ObjectIdentifier(controller),
+              session.codexControllerGeneration == prior.controllerGeneration,
+              session.codexConversationID == prior.threadID else { return }
+
+        if let current = session.codexAuthoritativeActiveTurn {
+            guard session.activeRunOwnership == ownership, authoritativeCodexTurnIsCurrent(prior, session: session) else { return }
+            if current == prior, session.codexPendingSteerLifecycleReconciliation == retry {
+                session.codexPendingSteerLifecycleReconciliation = acceptedTurnID == prior.turnID ? nil : .init(
+                    priorIdentity: prior, acceptedDispatchTurnID: acceptedTurnID
+                )
+            } else {
+                guard session.codexPendingSteerLifecycleReconciliation == nil,
+                      acceptedTurnID == retry.acceptedDispatchTurnID, current.turnID == acceptedTurnID,
+                      current.turnKind == prior.turnKind, authoritativeCodexTurnIsCurrent(current, session: session) else { return }
+            }
+        } else {
+            guard session.activeRunOwnership == nil, session.codexAnonymousActiveTurn == nil,
+                  session.codexPendingSteerLifecycleReconciliation == nil,
+                  acceptedTurnID == retry.acceptedDispatchTurnID,
+                  let terminal = session.lastTerminalCommitRevision, terminal.ownership == ownership,
+                  terminal.expectedRunID == prior.runID, terminal.terminalState == .completed else { return }
+        }
+        guard acceptedTurnID != prior.turnID else { return }
+        // Do not re-arm a consumed marker or clear a successor's state after suspension.
+        _ = await controller.prepareLifecycleAuthorityReconciliationAfterAcceptedMismatch(
+            expectedCurrentTurnID: prior.turnID, acceptedDispatchTurnID: acceptedTurnID
+        )
+    }
+
     private func codexFallbackBlockingTurn(
         for identity: AgentTabSession.CodexAuthoritativeTurnIdentity
     ) -> AgentTabSession.CodexFallbackBlockingTurn {
@@ -9278,17 +9318,10 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                         )
                         session.oracleBackgroundAwareness.accept(oracleAwareness)
                         recordAcceptedSteer()
-                        // Receipt proves delivery even if lifecycle authority cannot be rebound.
-                        if writerReceipt.disposition(for: session) == .current,
-                           session.codexPendingSteerLifecycleReconciliation == reconciliation
-                        {
-                            session.codexPendingSteerLifecycleReconciliation = nil
-                            if receipt.acceptedTurnID != identity.turnID {
-                                await reconcileAcceptedCodexSteerMismatch(
-                                    from: identity, acceptedTurnID: receipt.acceptedTurnID, controller: controller, session: session
-                                )
-                            }
-                        }
+                        await reconcileAcceptedCodexSteerRetry(
+                            reconciliation, acceptedTurnID: receipt.acceptedTurnID, controller: controller,
+                            session: session, writerReceipt: writerReceipt, ownership: ownership
+                        )
                     } catch {
                         if writerReceipt.disposition(for: session) != .claimLost,
                            session.codexPendingSteerLifecycleReconciliation == reconciliation

@@ -1659,10 +1659,239 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         }
     }
 
-    private func assertMismatchRetry(_ scenario: MismatchScenario, managed: Bool = false) async throws {
+    func testRetryReceiptCurrentWriter() async throws {
+        try await assertRetryReceipt(.current)
+    }
+
+    func testRetryReceiptSuspendedWriter() async throws {
+        try await assertRetryReceipt(.suspended)
+    }
+
+    func testRetryReceiptSuspendedWriterDifferentAcceptedID() async throws {
+        try await assertRetryReceipt(.suspendedDifferentID)
+    }
+
+    func testRetryReceiptDuringBindingTransition() async throws {
+        try await assertRetryReceipt(.binding)
+    }
+
+    func testRetryReceiptAfterMatchingStart() async throws {
+        try await assertRetryReceipt(.started)
+    }
+
+    func testRetryReceiptAfterMatchingCompletion() async throws {
+        try await assertRetryReceipt(.completed)
+    }
+
+    func testRetryReceiptAfterUnrelatedStart() async throws {
+        try await assertRetryReceipt(.unrelated)
+    }
+
+    func testRetryReceiptAfterWriterLoss() async throws {
+        try await assertRetryReceipt(.writerLost)
+    }
+
+    func testRetryReceiptAfterSuccessor() async throws {
+        try await assertRetryReceipt(.successor)
+    }
+
+    private enum ReceiptRace {
+        case current, suspended, suspendedDifferentID, binding, started, completed, unrelated, writerLost, successor
+    }
+
+    private func assertRetryReceipt(_ race: ReceiptRace) async throws {
+        let fixture = try await makeMismatchFixture()
+        let session = fixture.session
+        let vm = fixture.viewModel
+        let command = try XCTUnwrap(vm.runtimeCommand(sessionID: fixture.sessionID))
+        let writer = try XCTUnwrap(AgentSessionRuntimeStore.WriterReceipt(command))
+        let owner = try XCTUnwrap(session.activeRunOwnership)
+        let initial = try XCTUnwrap(session.codexAuthoritativeActiveTurn)
+        let accepted = race == .suspendedDifferentID || race == .binding ? "turn-3" : "turn-2"
+        // Only the native event decoder and reconciliation state are real. Every request
+        // is served by this closure; the client never starts or attaches to a transport.
+        let decoder = try CodexNativeSessionController(
+            client: CodexAppServerClient(), runID: XCTUnwrap(initial.runID), tabID: session.tabID, windowID: -1,
+            workspacePaths: .uniform(nil), requestExecutor: { method, params, _ in
+                XCTAssertEqual(params?["threadId"] as? String, initial.threadID)
+                if method == "turn/steer" {
+                    XCTAssertEqual(params?["expectedTurnId"] as? String, "turn-2")
+                    return ["turnId": accepted]
+                }
+                XCTAssertEqual(method, "turn/interrupt")
+                XCTAssertEqual(params?["turnId"] as? String, accepted)
+                return [:]
+            }
+        )
+        decoder.test_installThreadState(threadID: initial.threadID, authoritativeTurnID: "turn-1", routingTurnID: "turn-1")
+        var observed = 0
+        let pump = Task { @MainActor in
+            for await event in decoder.events {
+                switch event {
+                case .turnStarted, .turnCompleted:
+                    await fixture.coordinator.test_handleCodexNativeEvent(event, session: session, sourceController: fixture.controller)
+                    observed += 1
+                default: break
+                }
+            }
+        }
+        @MainActor func notify(_ id: String, completed: Bool = false) async throws {
+            let count = observed + 1
+            await decoder.test_handleNotification(method: completed ? "turn/completed" : "turn/started", params: [
+                "threadId": .string(initial.threadID), "turn": .object([
+                    "id": .string(id), "status": .string(completed ? "completed" : "inProgress"), "items": .array([])
+                ])
+            ])
+            try await AsyncTestWait.waitUntil("native lifecycle \(id)", timeout: 5) {
+                await MainActor.run { observed == count }
+            }
+        }
+        var preparations: [String] = []
+        var turns: [String] = []
+        var transition: UInt64?
+        var markerAtReceipt: AgentTabSession.CodexPendingSteerLifecycleReconciliation?
+        fixture.controller.reconcileHandler = { prior, target in
+            preparations.append("\(prior)->\(target)")
+            let prepared = await decoder.prepareLifecycleAuthorityReconciliationAfterAcceptedMismatch(
+                expectedCurrentTurnID: prior, acceptedDispatchTurnID: target
+            )
+            XCTAssertTrue(prepared)
+            return prepared
+        }
+        defer {
+            pump.cancel()
+            command.writer.scope.setWorkspaceAdoptionPending(false)
+            fixture.controller.steerHandler = nil
+            fixture.controller.reconcileHandler = nil
+        }
+        fixture.controller.steerHandler = { @MainActor text, expected in
+            turns.append(expected)
+            if turns.count == 1 {
+                throw CodexTurnSteerError.expectedTurnMismatch(
+                    expectedTurnID: expected, actualTurnID: "turn-2",
+                    failure: .init(method: "turn/steer", code: nil, message: "expected turn mismatch", data: nil)
+                )
+            }
+            XCTAssertEqual(turns.count, 2)
+            XCTAssertEqual(session.codexPendingSteerLifecycleReconciliation?.priorIdentity, initial)
+            XCTAssertEqual(session.codexPendingSteerLifecycleReconciliation?.acceptedDispatchTurnID, "turn-2")
+            switch race {
+            case .suspended, .suspendedDifferentID:
+                command.writer.scope.setWorkspaceAdoptionPending(true)
+                XCTAssertEqual(writer.disposition(for: session), .ownedSuspended)
+            case .binding:
+                transition = session.beginPersistentBindingTransition()
+                XCTAssertEqual(writer.disposition(for: session), .ownedSuspended)
+            case .started, .completed:
+                try await notify(accepted, completed: race == .completed)
+                XCTAssertNil(session.codexPendingSteerLifecycleReconciliation)
+                XCTAssertEqual(session.codexAuthoritativeActiveTurn?.turnID, race == .completed ? nil : accepted)
+                XCTAssertEqual(decoder.test_authoritativeLifecycleTurnID, "turn-1")
+            case .unrelated:
+                try await notify("unrelated")
+                XCTAssertEqual(session.codexAuthoritativeActiveTurn, initial)
+            case .writerLost:
+                let scope = command.writer.scope
+                let original = scope.sessions
+                scope.replaceSessions(original.filter { $0.key != session.tabID })
+                scope.replaceSessions(original)
+                XCTAssertEqual(writer.disposition(for: session), .claimLost)
+            case .successor:
+                session.beginRunAttempt(source: "test.receipt.successor")
+                XCTAssertNotEqual(session.activeRunOwnership, owner)
+            case .current: break
+            }
+            markerAtReceipt = session.codexPendingSteerLifecycleReconciliation
+            return try await decoder.steerUserTurn(text: text, attachments: [], expectedTurnID: expected)
+        }
+        XCTAssertEqual(vm.submitUserTurn(text: "receipt race", tabID: session.tabID), .submitted)
+        let gate = session.codexDispatchSerialGate
+        let ticket = gate.issueTicket()
+        guard await gate.awaitTurn(ticket) else { return XCTFail("Lost settlement barrier") }
+        gate.finish(ticket)
+        XCTAssertEqual(turns, ["turn-1", "turn-2"])
+        XCTAssertEqual(fixture.startedTurns.count, 1)
+        XCTAssertTrue(session.codexFallbackQueue.isEmpty)
+        XCTAssertNil(session.codexFallbackDispatchInFlight)
+        XCTAssertNil(vm.draftRestorationEvent)
+        XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.text), ["receipt race"])
+        if race == .writerLost || race == .successor {
+            XCTAssertEqual(session.codexPendingSteerLifecycleReconciliation, markerAtReceipt)
+            XCTAssertTrue(preparations.isEmpty)
+            XCTAssertEqual(decoder.test_authoritativeLifecycleTurnID, "turn-1")
+            return
+        }
+        XCTAssertEqual(session.automationTurnAudit.filter(\.providerTurnAccepted).count, 1)
+        command.writer.scope.setWorkspaceAdoptionPending(false)
+        if let transition {
+            session.finishPersistentBindingTransition(generation: transition)
+            session.recordRestorationAuthoritative(.persistedPayloadApplied)
+            await fixture.inventory.publishCodex(revision: 3, targetCount: 1)
+            // Restoration does not transfer the old run's authority to the new generation.
+            XCTAssertEqual(session.bindingTransitionGeneration, transition)
+            XCTAssertNotEqual(transition, owner.binding.bindingTransitionGeneration)
+            XCTAssertFalse(session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: initial.runID))
+        } else {
+            XCTAssertEqual(writer.disposition(for: session), .current)
+        }
+        XCTAssertTrue(command.writer.ownsPersistentClaim)
+        XCTAssertEqual(preparations, ["turn-1->\(accepted)"])
+        if race != .completed {
+            XCTAssertEqual(session.activeRunOwnership, owner)
+            XCTAssertTrue(session.codexController === fixture.controller)
+            XCTAssertEqual(session.codexControllerGeneration, initial.controllerGeneration)
+            XCTAssertEqual(session.runID, initial.runID)
+            if race != .started {
+                XCTAssertEqual(session.codexPendingSteerLifecycleReconciliation?.acceptedDispatchTurnID, accepted)
+                try await notify(accepted)
+            }
+            XCTAssertNil(session.codexPendingSteerLifecycleReconciliation)
+            XCTAssertEqual(session.codexAuthoritativeActiveTurn?.turnID, accepted)
+            XCTAssertEqual(decoder.test_authoritativeLifecycleTurnID, accepted)
+            do {
+                let result = try await decoder.interruptUserTurn(expectedTurnID: accepted)
+                XCTAssertEqual(result.interruptedTurnID, accepted)
+            } catch { XCTFail("Accepted turn not interruptible: \(error)") }
+            if race != .binding {
+                fixture.controller.steerHandler = { text, expected in
+                    XCTAssertTrue(text.hasPrefix("next input"))
+                    turns.append(expected)
+                    return .init(acceptedTurnID: expected)
+                }
+                let next = await fixture.coordinator.test_sendCodexNativeMessage(session: session, ownership: owner, text: "next input", attachments: [])
+                XCTAssertEqual(next, .sent)
+                XCTAssertEqual(turns, ["turn-1", "turn-2", accepted])
+            }
+            XCTAssertTrue(session.codexFallbackQueue.isEmpty)
+            try await notify(accepted, completed: true)
+        }
+        XCTAssertNil(session.codexPendingSteerLifecycleReconciliation)
+        XCTAssertNil(session.codexAuthoritativeActiveTurn)
+        if race == .binding {
+            XCTAssertEqual(session.activeRunOwnership, owner)
+            XCTAssertNotEqual(session.lastTerminalCommitRevision?.ownership, owner)
+            XCTAssertFalse(session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: initial.runID))
+            XCTAssertEqual(session.runID, initial.runID)
+            XCTAssertEqual(session.codexControllerGeneration, initial.controllerGeneration)
+            XCTAssertTrue(session.codexController === fixture.controller)
+            XCTAssertEqual(turns, ["turn-1", "turn-2"])
+            XCTAssertEqual(fixture.startedTurns.count, 1)
+            XCTAssertTrue(session.codexFallbackQueue.isEmpty)
+        } else {
+            XCTAssertNil(session.activeRunOwnership)
+        }
+        XCTAssertNil(decoder.test_authoritativeLifecycleTurnID)
+        do {
+            _ = try await decoder.interruptUserTurn(expectedTurnID: accepted)
+            XCTFail("Completed turn still interruptible")
+        } catch let CodexTurnInterruptError.reconciliationFailed(_, current) {
+            XCTAssertNil(current)
+        }
+    }
+
+    private func makeMismatchFixture() async throws -> Fixture {
         let fixture = try makeFixture()
         let session = fixture.session
-        let runtime = fixture.viewModel.linkExecutionRuntime
         await fixture.inventory.publishCodex(revision: 1, targetCount: 1)
         let owner = session.beginRunAttempt(source: "test.codex.mismatch")
         let prime = await fixture.coordinator.test_sendCodexNativeMessage(session: session, ownership: owner, text: "prime", attachments: [])
@@ -1671,6 +1900,14 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         fixture.controller.markActiveTurn(id: "turn-1")
         await fixture.coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: "turn-1"), session: session, sourceController: fixture.controller)
         fixture.controller.threadRuntimeStatus = .active(activeFlags: ["turn"])
+        return fixture
+    }
+
+    private func assertMismatchRetry(_ scenario: MismatchScenario, managed: Bool = false) async throws {
+        let fixture = try await makeMismatchFixture()
+        let session = fixture.session
+        let owner = try XCTUnwrap(session.activeRunOwnership)
+        let runtime = fixture.viewModel.linkExecutionRuntime
         let qualification = await runtime.qualifyProviderInputRoute(for: session)
         XCTAssertTrue(runtime.agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: qualification))
         let identity = try XCTUnwrap(session.codexAuthoritativeActiveTurn)
@@ -5668,11 +5905,14 @@ final class MonitorFakeCodexController: CodexSessionControllerPassiveStubDefault
         )
     }
 
+    var reconcileHandler: (@MainActor @Sendable (String, String) async -> Bool)?
+
     func prepareLifecycleAuthorityReconciliationAfterAcceptedMismatch(
-        expectedCurrentTurnID _: String,
-        acceptedDispatchTurnID _: String
+        expectedCurrentTurnID: String,
+        acceptedDispatchTurnID: String
     ) async -> Bool {
-        canReconcile
+        if let reconcileHandler { return await reconcileHandler(expectedCurrentTurnID, acceptedDispatchTurnID) }
+        return canReconcile
     }
 
     func reconcileAndInterruptCurrentTurn() async throws -> CodexTurnInterruptReceipt {
