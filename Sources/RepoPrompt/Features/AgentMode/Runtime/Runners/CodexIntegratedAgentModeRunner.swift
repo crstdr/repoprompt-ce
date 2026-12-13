@@ -166,6 +166,11 @@ final class CodexIntegratedAgentModeRunner {
             if execution.didStartProviderRun {
                 session.recordRunProgress(ownership: ownership, kind: .stageTransition, stage: .running)
             } else if createdOwnership, execution.shouldReleaseCreatedOwnership {
+                // A missing RPC receipt does not retire the exact lifecycle event
+                // settling this attempt, even before quiet observations have drained.
+                if coordinatorEntered, case .failed = outcome,
+                   let completion = session.codexTurnState.completionGate,
+                   completion.ownsTerminal, completion.owner == ownership { return outcome }
                 if let dedicatedNoteID {
                     AgentSelfCompactParkedPrefix.reparkUnattemptedDedicatedNote(dedicatedNoteID, session: session) {
                         hooks.persistence.scheduleSave(session)

@@ -11504,6 +11504,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         let activeDispatchWakeIdentity = delivery.isActiveRunDispatch
             ? mcpActiveDispatchWakeIdentity(for: session, sessionID: sessionID)
             : nil
+        // Registration can predate a restoration retry. Pin both the original claim
+        // and this dispatch's restoration before the workflow override notifies observers.
+        let controlledOrigin: ControlledCodexOrigin? = codexAttemptID.map { _ in (originalWriter.identity, dispatchBindingToken) }
         let ackCancellationTarget = codexAttemptID.map {
             (tracker: session.codexSteerAckTracker, attemptID: $0)
         }
@@ -11531,6 +11534,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                         activeWorkflow: nativePreparedTurn.bubbleWorkflow,
                         nativePreparedTurn: nativePreparedTurn,
                         codexAttemptID: codexAttemptID,
+                        controlledOrigin: controlledOrigin,
                         autoEffortAudit: submittedAutoEffortAudit,
                         isLocalComposerInput: false,
                         scheduledProviderSwitchSubmission: { pendingSwitchSubmission = $0 }
@@ -11540,6 +11544,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                     text: trimmedText,
                     tabID: session.tabID,
                     codexAttemptID: codexAttemptID,
+                    controlledOrigin: controlledOrigin,
                     autoEffortSelection: submittedAutoEffortSelection,
                     autoEffortAudit: submittedAutoEffortAudit,
                     isLocalComposerInput: false,
@@ -15384,11 +15389,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     }
 
+    typealias ControlledCodexOrigin = (writer: AgentSessionRuntimeStore.WriterIdentity, restoration: AgentSessionRestorationBindingToken?)
+
     @discardableResult
     func submitUserTurn(
         text: String,
         tabID: UUID,
         codexAttemptID: UUID? = nil,
+        controlledOrigin: ControlledCodexOrigin? = nil,
         rawDraftText: String? = nil,
         composerOrigin: AgentUserInputOrigin? = nil,
         autoEffortSelection: AutoEffortTurnSelection? = nil,
@@ -15403,6 +15411,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     ) -> UserTurnSubmissionResult {
         let session = session(for: tabID)
         if session.purpose != nil { return .blocked(message: ComputerUseHelperCoordinator.exactParentMessage) }
+        let controlledOrigin = controlledOrigin ?? codexAttemptID.flatMap { _ -> ControlledCodexOrigin? in
+            guard let id = session.activeAgentSessionID, let writer = try? runtimeWriter(sessionID: id),
+                  writer.session === session, writer.scope === runtimeSessionStore else { return nil }
+            return (writer.identity, session.currentRestorationBindingToken)
+        }
         let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard repromptedText == nil || isLocalComposerInput else { return .blocked(message: "Re-prompt is local composer input only.") }
         // A text-only MCP steer does not own the human composer's staged files.
@@ -15607,6 +15620,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                     activeWorkflow: bubbleWorkflow,
                     nativePreparedTurn: nativePreparedTurn,
                     codexAttemptID: codexAttemptID,
+                    controlledOrigin: controlledOrigin,
                     rawDraftText: rawDraftText,
                     composerOrigin: composerOrigin,
                     autoEffortSelection: autoEffortSelection,
@@ -15634,6 +15648,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             activeWorkflow: bubbleWorkflow,
             nativePreparedTurn: nativePreparedTurn,
             codexAttemptID: codexAttemptID,
+            controlledOrigin: controlledOrigin,
             rawDraftText: rawDraftText,
             composerOrigin: composerOrigin,
             autoEffortSelection: autoEffortSelection,
@@ -15665,6 +15680,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         activeWorkflow: AgentWorkflowDefinition?,
         nativePreparedTurn: NativeSlashPreparedUserTurn? = nil,
         codexAttemptID: UUID? = nil,
+        controlledOrigin: ControlledCodexOrigin? = nil,
         rawDraftText: String? = nil,
         composerOrigin: AgentUserInputOrigin? = nil,
         autoEffortSelection: AutoEffortTurnSelection? = nil,
@@ -15728,6 +15744,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             activeWorkflow: activeWorkflow,
             nativePreparedTurn: nativePreparedTurn,
             codexAttemptID: codexAttemptID,
+            controlledOrigin: controlledOrigin,
             rawDraftText: rawDraftText,
             composerOrigin: composerOrigin,
             autoEffortSelection: autoEffortSelection,
@@ -15800,6 +15817,34 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             )
         }
     #endif
+
+    /// A controlled refusal owes no composer recovery. Only the original writer may
+    /// withdraw the published row and any matching request seeded by an intervening save.
+    private func withdrawRefusedControlledCodexInput(
+        _ item: AgentChatItem, session: TabSession, membership: AgentSessionRuntimeStore.MembershipIdentity?,
+        origin: ControlledCodexOrigin?
+    ) {
+        guard let membership, let origin, let restoration = origin.restoration else { return }
+        func stillOwnsInput() -> Bool {
+            guard runtimeSessionStore.holds(membership, for: session), !runtimeSessionStore.isRetiring,
+                  runtimeSessionStore.originatingWriter(identity: origin.writer, session: session) != nil,
+                  case let .unique(current) = runtimeSessionStore.resolveWriter(sessionID: origin.writer.sessionID)
+            else { return false }
+            return current.session === session && current.scope === runtimeSessionStore && current.restoration == restoration
+        }
+        guard stillOwnsInput(), session.items.lazy.filter({ $0.id == item.id }).prefix(2).count == 1,
+              !session.automationTurnAudit.contains(where: { $0.turnID == item.id && $0.providerTurnAccepted }) else { return }
+        let anchor = AgentTranscriptRequestAnchor(from: item)
+        var seeded = false
+        for turn in session.transcript.turns where turn.request?.id == item.id {
+            guard !seeded, turn.retentionTier == .full, turn.request == anchor else { return }
+            seeded = true
+        }
+        guard AgentSessionTranscriptRefreshRuntime.discardUndispatchedRequest(item, from: session), stillOwnsInput() else { return }
+        session.deferredActiveAgentRunTimerRollback = nil
+        requestUIRefresh(tabID: session.tabID, urgent: true)
+        persistenceRuntime.scheduleSave(for: session.tabID)
+    }
 
     private func removeUnconfirmedOptimisticCodexUserItem(
         session: TabSession,
@@ -16311,6 +16356,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         activeWorkflow: AgentWorkflowDefinition?,
         nativePreparedTurn: NativeSlashPreparedUserTurn? = nil,
         codexAttemptID: UUID? = nil,
+        controlledOrigin: ControlledCodexOrigin? = nil,
         rawDraftText: String? = nil,
         composerOrigin: AgentUserInputOrigin? = nil,
         autoEffortSelection: AutoEffortTurnSelection? = nil,
@@ -16520,7 +16566,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                         tabID: tabID, session: session, trimmedText: originalText,
                         attachmentsToSend: attachmentsToSend, taggedFilesToSend: taggedFilesToSend,
                         activeWorkflow: activeWorkflow, nativePreparedTurn: nativePreparedTurn,
-                        codexAttemptID: codexAttemptID, rawDraftText: rawDraftText, composerOrigin: composerOrigin,
+                        codexAttemptID: codexAttemptID, controlledOrigin: controlledOrigin, rawDraftText: rawDraftText, composerOrigin: composerOrigin,
                         autoEffortSelection: autoEffortSelection, autoEffortAudit: autoEffortAudit, routerAudit: routerAudit,
                         repromptedText: repromptedText, repromptAudit: repromptAudit,
                         restorationSelectedWorkflow: restorationSelectedWorkflow,
@@ -16874,6 +16920,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                             )
                         }
                     }
+                    return
+                }
+                if let codexAttemptID, managedSteerAttemptID != nil, case let .preDispatchRejected(message)? = sendOutcome {
+                    self.withdrawRefusedControlledCodexInput(
+                        userItem, session: session, membership: originatingMembership, origin: controlledOrigin
+                    )
+                    // A changed writer or row vetoes cleanup, not the original failure receipt.
+                    session.codexSteerAckTracker.resolve(attemptID: codexAttemptID, state: .failed(message: message))
                     return
                 }
                 if sendOutcome?.didSend != true {
