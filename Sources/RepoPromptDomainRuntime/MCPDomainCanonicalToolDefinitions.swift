@@ -1118,6 +1118,7 @@ package enum MCPDomainCanonicalToolDefinitions {
         definitions.insert(agentSelfDefinition, at: insertion)
         if let linkIndex = definitions.firstIndex(where: { $0.name == MCPWindowToolName.agentSessionLink }) {
             definitions.insert(MCPDomainSessionAdminToolDefinition.definition, at: linkIndex + 1)
+            definitions.insert(agentMessageDefinition, at: linkIndex + 2)
         }
         guard let bootstrapInsertion = definitions.firstIndex(where: { $0.name == MCPWindowToolName.agentSelf }) else {
             preconditionFailure("Missing oversight bootstrap insertion point")
@@ -1203,6 +1204,21 @@ package enum MCPDomainCanonicalToolDefinitions {
             isEnabledByDefault: definition.isEnabledByDefault
         )
     }
+
+    private static let agentMessageDefinition = MCPDomainToolDefinition(
+        name: MCPWindowToolName.agentMessage,
+        description: "List live peer Agent sessions or send a message to one. May start a turn when the recipient is idle; no status or transcript access.",
+        inputSchema: .object([
+            "type": .string("object"), "additionalProperties": .bool(false),
+            "properties": .object([
+                "op": .object(["type": .string("string"), "enum": .array([.string("list"), .string("send")]), "description": .string("list: reachable peers. send: requires session_id and message.")]),
+                "session_id": .object(["type": .string("string"), "description": .string("Target session UUID (send).")]),
+                "message": .object(["type": .string("string"), "description": .string("Body, max 16000 UTF-8 bytes (send).")])
+            ]),
+            "required": .array([.string("op")])
+        ]),
+        annotations: .init(readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false)
+    )
 
     private static let becomeOverseerDefinition = MCPDomainToolDefinition(
         name: MCPWindowToolName.becomeOverseer,

@@ -27,6 +27,7 @@ final class AgentSessionProviderInputRuntime {
     let skillCatalog: AgentSkillCatalog
     private let perfRecorder: any AgentModePerfRecording
     #if DEBUG
+        var test_onUserInputAugmentation: (() -> Void)?
         var test_afterProviderInputAugmentation: (@MainActor () async -> Void)?
     #endif
 

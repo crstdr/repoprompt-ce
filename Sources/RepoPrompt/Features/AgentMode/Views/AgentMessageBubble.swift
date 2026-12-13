@@ -750,8 +750,9 @@ struct AgentMessageBubble: View {
     }
 
     private func externalClientBadge(_ metadata: AgentExternalInputMetadata) -> some View {
-        let label = metadata.clientLabel.map { "From \($0)" } ?? "Local client"
-        let tooltip = "Delivered by an external local client (caller unverified)."
+        let isPeer = metadata.origin == .peerAgent
+        let label = isPeer ? metadata.clientLabel.map { "Message from \($0)" } ?? "Message from peer agent" : metadata.clientLabel.map { "From \($0)" } ?? "Local client"
+        let tooltip = isPeer ? "Delivered by another Agent session (untrusted peer input)." : "Delivered by an external local client (caller unverified)."
         return HStack(spacing: 4) {
             Image(systemName: "arrow.up.right.square")
                 .font(fontPreset.swiftUIFont(sizeAtNormal: 10))

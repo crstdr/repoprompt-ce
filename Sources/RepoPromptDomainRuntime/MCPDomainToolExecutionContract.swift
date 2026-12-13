@@ -2,12 +2,12 @@ import Foundation
 import MCP
 import RepoPromptShared
 
-package enum MCPToolExecutionCleanupDisposition: String, Equatable, Sendable {
+package enum MCPToolExecutionCleanupDisposition: String, Equatable {
     case forceDisconnect = "force_disconnect"
     case detachAndSettle = "detach_and_settle"
 }
 
-package enum MCPToolExecutionContract: Equatable, Sendable {
+package enum MCPToolExecutionContract: Equatable {
     case bounded(
         deadline: Duration,
         cancellationGrace: Duration,
@@ -48,7 +48,7 @@ package enum MCPToolExecutionContract: Equatable, Sendable {
         return cleanupDisposition
     }
 
-    package enum Kind: String, Sendable {
+    package enum Kind: String {
         case bounded
         case longSynchronousCancellable = "long_synchronous_cancellable"
         case lifecycleManagedCancellable = "lifecycle_managed_cancellable"
@@ -57,7 +57,7 @@ package enum MCPToolExecutionContract: Equatable, Sendable {
     }
 }
 
-package enum MCPToolExecutionDispatchError: Error, Equatable, Sendable {
+package enum MCPToolExecutionDispatchError: Error, Equatable {
     case missingContract(toolName: String)
     case structureSettlementBusy(windowID: Int, context: MCPCodeStructureSettlementRegistry.BusyContext)
     case structureSettlementWindowUnresolved
@@ -164,7 +164,7 @@ package enum MCPToolExecutionContractCatalog {
                 cleanupDisposition: .detachAndSettle
             )
         }
-        if toolName == MCPWindowToolName.sessionAdmin {
+        if toolName == MCPWindowToolName.sessionAdmin || toolName == MCPWindowToolName.agentMessage {
             // Session/worktree lifecycle mutations can suspend for cancellation, persistence,
             // or git settlement, just like their dedicated agent/worktree surfaces. VCS
             // inventory/preview share the worktree owner; ordinary session reads and

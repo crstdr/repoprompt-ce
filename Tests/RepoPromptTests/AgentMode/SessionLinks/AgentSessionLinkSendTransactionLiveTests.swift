@@ -482,6 +482,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     @MainActor
     final class LiveSendDriftHook {
         var duringDeliveryFlush: (() -> Void)?
+        var duringProviderConstruction: (() -> Void)?
     }
 
     private var retainedViewModels: [AgentModeViewModel] = []
@@ -495,12 +496,14 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         saverBehavior: LiveSendEventLog.SaverBehavior = .succeed,
         acpProvider: AgentSessionLinkCapturingACPProvider? = nil,
         claudeSendFailure: NativeAgentRuntimeControllerError? = nil,
-        claudeSupportsPhysicalSend: Bool = false
+        claudeSupportsPhysicalSend: Bool = false,
+        restoredWorkspace: WorkspaceModel? = nil,
+        restoredSessionID: UUID? = nil
     ) throws -> Fixture {
         let events = LiveSendEventLog()
         let codexEvents = LifecycleRecorder()
         let driftHook = LiveSendDriftHook()
-        let tabID = UUID()
+        let tabID = restoredWorkspace?.activeComposeTabID ?? UUID()
         let fileManager = WorkspaceFilesViewModel()
         let keyManager = KeyManager(
             secureService: SecureKeysService(secureStorage: TestSecureStorageBackend())
@@ -522,7 +525,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             promptViewModel: prompt,
             performInitialWorkspaceActivation: false
         )
-        let workspace = WorkspaceModel(
+        let workspace = restoredWorkspace ?? WorkspaceModel(
             name: "Cross-session send",
             repoPaths: [],
             ephemeralFlag: true,
@@ -541,9 +544,11 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             },
             claudeControllerFactory: { _, _, _, _ in
                 events.record(.providerControllerCreated)
+                driftHook.duringProviderConstruction?()
                 return LiveSendStubNativeController(
                     supportsPhysicalSend: claudeSupportsPhysicalSend, sendFailure: claudeSendFailure,
-                    onSendEntry: { events.record(.providerSendEntered) }, onSend: { events.record(.providerMessageSent) }
+                    onSendEntry: { events.record(.providerSendEntered) }, onSend: { events.record(.providerMessageSent) },
+                    onPayload: { events.recordPayload($0) }
                 )
             },
             acpProviderFactory: { _, _ in acpProvider },
@@ -581,16 +586,15 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         session.selectedAgent = .claudeCode
         session.hasLoadedPersistedState = true
         // This transaction starts from an existing restored session, not an unfinished allocation.
-        let sessionID = UUID()
+        let sessionID = restoredSessionID ?? UUID()
         _ = try XCTUnwrap(viewModel.test_installPersistentSessionBinding(
             sessionID: sessionID, on: session, updateWorkspaceMetadata: true
         ))
         XCTAssertNotNil(session.operationAdmissionFailureMessage)
-        session.recordRestorationAuthoritative(.persistedPayloadApplied)
-        _ = try XCTUnwrap(
-            session.operationAdmissionFailureMessage == nil ? session : nil,
-            "The restored fixture must admit operations before exercising transaction gates"
-        )
+        if restoredSessionID == nil {
+            session.recordRestorationAuthoritative(.persistedPayloadApplied)
+            XCTAssertNil(session.operationAdmissionFailureMessage)
+        }
         let candidate = try XCTUnwrap(
             viewModel.agentSessionLinkCandidate(
                 tabID: tabID,
@@ -878,6 +882,332 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             XCTAssertEqual(fixture.events.contains(.providerSendEntered), scenario != .closeDuringConstruction)
         }
         await model.runService.cancelRun(tabID: fixture.tabID, session: fixture.session, completion: .terminalTeardownCompleted)
+    }
+
+    func testPeerQueueCapacityAndPausedBudgetRefusalDoNotPersistRows() async throws {
+        let fixture = try makeFixture()
+        let runtime = fixture.viewModel.linkExecutionRuntime
+        let recipient = try XCTUnwrap(runtime.agentSessionLinkObserverEndpoint(tabID: fixture.tabID))
+        let settings = GlobalSettingsStore.shared
+        let wasPaused = settings.automaticWakesPaused()
+        let wasEnabled = settings.agentMessagingEnabled()
+        settings.setAgentMessagingEnabled(true)
+        settings.setAutomaticWakesPaused(true, commit: false)
+        defer {
+            runtime.dropAllPeerMessages()
+            settings.setAgentMessagingEnabled(wasEnabled)
+            settings.setAutomaticWakesPaused(wasPaused, commit: false)
+        }
+        runtime.peerEndpointIsEligible = { _ in true }
+        func makeEntry() -> AgentPeerMessageEntry {
+            let sender = DomainAgentSessionLinkEndpointIdentity(
+                windowID: recipient.windowID + 1, workspaceID: recipient.workspaceID,
+                tabID: UUID(), sessionID: UUID(), persistentBindingGeneration: recipient.persistentBindingGeneration,
+                bindingTransitionGeneration: recipient.bindingTransitionGeneration
+            )
+            return .init(sender: sender, recipient: recipient, metadata: .init(origin: .peerAgent, sourceSessionID: sender.sessionID), body: "Peer input")
+        }
+        let first = makeEntry()
+        let queued = await runtime.submitPeerMessage(first)
+        XCTAssertEqual(queued, .queued(paused: true))
+        let duplicate = await runtime.submitPeerMessage(first)
+        XCTAssertEqual(duplicate, .refused(.messagePending))
+        for _ in 1 ..< 8 {
+            let outcome = await runtime.submitPeerMessage(makeEntry())
+            XCTAssertEqual(outcome, .queued(paused: true))
+        }
+        let overCapacity = await runtime.submitPeerMessage(makeEntry())
+        XCTAssertEqual(overCapacity, .refused(.messageQueueFull))
+        for _ in 0 ..< 8 {
+            XCTAssertTrue(runtime.peerTurnBudgets[recipient, default: AgentPeerTurnBudget()].reserve(currentEpoch: fixture.session.peerTurnBudgetEpoch))
+        }
+        let exhausted = await runtime.submitPeerMessage(makeEntry())
+        XCTAssertEqual(exhausted, .refused(.turnBudgetExhausted))
+        settings.setAgentMessagingEnabled(false)
+        XCTAssertTrue(runtime.peerMessages.isEmpty)
+        XCTAssertFalse(fixture.session.items.contains { $0.kind == .user })
+    }
+
+    func testPeerBudgetSurvivesReloadUntilRetainedComposerInput() async throws {
+        for compacted in [false, true] {
+            try await assertReloadedPeerBudget(compacted: compacted)
+        }
+    }
+
+    func testReloadedPeerBudgetStopsAtCompactedComposerBoundary() async throws {
+        try await assertReloadedPeerBudget(compacted: true, hasSavedHumanBoundary: true)
+    }
+
+    func testReloadedSevenPeerTurnsAndAgentsMapInputAllowOnlyOnePhysicalDispatch() async throws {
+        for compacted in [false, true] {
+            try await assertReloadedPeerBudget(compacted: compacted, dispatchEighth: true)
+        }
+    }
+
+    private func assertReloadedPeerBudget(compacted: Bool, hasSavedHumanBoundary: Bool = false, dispatchEighth: Bool = false) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("PeerBudget-\(UUID())")
+        let tabID = UUID(), sessionID = UUID()
+        let workspace = WorkspaceModel(
+            name: "Peer budget",
+            repoPaths: [],
+            customStoragePath: root,
+            composeTabs: [ComposeTabState(id: tabID)],
+            activeComposeTabID: tabID
+        )
+        let service = AgentSessionDataService()
+        let peer = AgentExternalInputMetadata(origin: .peerAgent, sourceSessionID: Self.observerEndpoint.sessionID)
+        let requests = (0 ... 9).map { index in
+            if dispatchEighth, index == 7 {
+                return AgentChatItem.user("Agents Map input", sequenceIndex: index * 2, externalInputMetadata: .init(origin: .agentsMap))
+            }
+            return AgentChatItem.user(
+                "Request \(index)", sequenceIndex: index * 2,
+                userInputOrigin: hasSavedHumanBoundary && index == 8 ? .localComposer : nil,
+                externalInputMetadata: index < 8 || (hasSavedHumanBoundary && index == 9) ? peer : nil
+            )
+        }
+        let rows = requests.flatMap { [$0, AgentChatItem.assistant("Response", sequenceIndex: $0.sequenceIndex + 1)] }
+        var transcript = AgentTranscriptIO.buildTranscript(from: rows, terminalState: .completed)
+        if compacted {
+            for index in 0 ..< (hasSavedHumanBoundary ? 9 : 6) {
+                transcript.turns[index].retentionTier = .archived
+            }
+            transcript = AgentTranscriptCompactor.compact(transcript)
+        }
+        let saved = AgentSession(
+            id: sessionID,
+            workspaceID: workspace.id,
+            composeTabID: tabID,
+            name: "Peer budget",
+            transcript: transcript,
+            agentKind: "claudeCode",
+            lastRunState: "completed"
+        )
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = try await service.saveAgentSession(saved, for: workspace, preparation: .alreadyCanonicalTranscript)
+        let loaded = try await service.preparePersistedHydration(.init(
+            workspace: workspace, tabID: tabID, sessionID: sessionID, resolvedDisplayName: "Peer budget",
+            hasPendingQuestionUI: false, transcriptViewportState: .init(isDetachedFromLiveBottom: false),
+            isCompressedHistoryRevealed: false, initialPerformanceSnapshot: .empty
+        ))
+        let payload = try XCTUnwrap(loaded)
+        let fixture = try makeFixture(claudeSupportsPhysicalSend: dispatchEighth, restoredWorkspace: workspace, restoredSessionID: sessionID)
+        let session = fixture.session
+        let runtime = fixture.viewModel.linkExecutionRuntime
+        let scope = try XCTUnwrap(runtime.scope)
+        defer {
+            runtime.dropAllPeerMessages()
+            session.saveDebounceTask?.cancel()
+            scope.replaceSessions([:])
+        }
+        let attempt = try XCTUnwrap(AgentSessionHydrationRuntime.Attempt.capture(
+            session, in: scope, transition: session.persistentBindingTransitionToken()
+        ))
+        let applied = try XCTUnwrap(AgentSessionHydrationRuntime.apply(
+            payload, attempt: attempt, selection: .init(agent: .claudeCode, modelRaw: "sonnet", explicitReasoningEffortRaw: nil),
+            codexPolicy: .init(options: [], defaultEffort: nil, lastUsed: nil), indexedPlacement: nil, usage: scope.usage
+        ))
+        XCTAssertTrue(applied.commitReadiness())
+        XCTAssertTrue(runtime.peerTurnBudgets.isEmpty, "Hydration must not seed the budget")
+        let peerCount = dispatchEighth ? 7 : (hasSavedHumanBoundary ? 9 : 8)
+        XCTAssertEqual(session.transcript.turns.count(where: { $0.request?.externalInputMetadata?.origin == .peerAgent }), peerCount)
+        XCTAssertEqual(session.items.count(where: { $0.externalInputMetadata?.origin == .peerAgent }), hasSavedHumanBoundary ? 1 : peerCount - (compacted ? 6 : 0))
+
+        let recipient = try XCTUnwrap(runtime.agentSessionLinkObserverEndpoint(tabID: tabID))
+        let entry = AgentPeerMessageEntry(sender: Self.observerEndpoint, recipient: recipient, metadata: peer, body: "After reload")
+        let settings = GlobalSettingsStore.shared
+        let wasEnabled = settings.agentMessagingEnabled(), wasPaused = settings.automaticWakesPaused()
+        settings.setAgentMessagingEnabled(true)
+        settings.setAutomaticWakesPaused(true, commit: false)
+        defer {
+            runtime.dropAllPeerMessages()
+            settings.setAgentMessagingEnabled(wasEnabled)
+            settings.setAutomaticWakesPaused(wasPaused, commit: false)
+        }
+        runtime.peerEndpointIsEligible = { _ in true }
+        if dispatchEighth {
+            XCTAssertEqual(session.transcript.turns[7].request?.externalInputMetadata?.origin, .agentsMap)
+            let events = fixture.events
+            fixture.viewModel.test_setAgentSessionSaver { payload, _, count in
+                _ = events.recordSave(items: payload.toLiveItems())
+                return try await service.saveAgentSession(payload, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count)
+            }
+            configurePeerPhysicalRoute(fixture, recipient: recipient)
+            settings.setAutomaticWakesPaused(false, commit: false)
+            let eighth = await runtime.submitPeerMessage(entry)
+            XCTAssertEqual(eighth, .sent)
+            XCTAssertTrue(events.saveHappenedBeforeProviderStart())
+            XCTAssertEqual(events.count(.providerMessageSent), 1)
+            XCTAssertTrue(runtime.peerInFlight.isEmpty)
+            XCTAssertTrue(runtime.peerMessages.isEmpty)
+            XCTAssertEqual(runtime.peerTurnBudgets[recipient]?.count(currentEpoch: session.peerTurnBudgetEpoch), 8)
+            let saves = events.count(.save)
+            let ninth = await runtime.submitPeerMessage(.init(sender: entry.sender, recipient: recipient, metadata: peer, body: "Ninth peer request"))
+            XCTAssertEqual(ninth, .refused(.turnBudgetExhausted))
+            XCTAssertEqual(events.count(.save), saves)
+            XCTAssertEqual(events.count(.providerMessageSent), 1)
+            XCTAssertFalse(session.items.contains { $0.text == "Ninth peer request" })
+            let persisted = try await service.loadAgentSession(from: file)
+            let anchors = try XCTUnwrap(persisted.transcript).turns.compactMap(\.request)
+            XCTAssertEqual(anchors.count(where: { $0.externalInputMetadata?.origin == .peerAgent }), 8)
+            XCTAssertEqual(anchors.count(where: { $0.text == entry.body }), 1)
+            XCTAssertFalse(anchors.contains { $0.text == "Ninth peer request" })
+            await fixture.viewModel.runService.cancelRun(tabID: tabID, session: session, completion: .terminalTeardownCompleted)
+            settings.setAutomaticWakesPaused(true, commit: false)
+        } else {
+            let outcome = await runtime.submitPeerMessage(entry)
+            if hasSavedHumanBoundary {
+                XCTAssertFalse(session.items.contains { $0.userInputOrigin == .localComposer })
+                XCTAssertEqual(outcome, .queued(paused: true))
+                XCTAssertEqual(runtime.peerTurnBudgets[recipient]?.count(currentEpoch: session.peerTurnBudgetEpoch), 1)
+                return
+            }
+            XCTAssertEqual(outcome, .refused(.turnBudgetExhausted), "Compacted: \(compacted)")
+            XCTAssertTrue(runtime.peerMessages.isEmpty)
+        }
+
+        let composer = AgentChatItem.user("Human follow-up", sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(composer)
+        let candidate = session.registerLocalComposerCandidate(itemID: composer.id, at: session.items.count - 1)
+        XCTAssertTrue(session.settleLocalComposerOrigin(candidate, disposition: .retained))
+        let afterHuman = await runtime.submitPeerMessage(entry)
+        XCTAssertEqual(afterHuman, .queued(paused: true))
+        XCTAssertEqual(runtime.peerTurnBudgets[recipient]?.count(currentEpoch: session.peerTurnBudgetEpoch), 0)
+    }
+
+    func testPeerFileMentionStaysLiteralAtPhysicalProviderBoundaryAndEighthTurnIsLast() async throws {
+        try await assertPeerPhysicalBoundary(addInteractionDuringPreparation: false)
+    }
+
+    func testPeerInteractionArrivingDuringProviderPreparationPreventsPhysicalDispatch() async throws {
+        try await assertPeerPhysicalBoundary(addInteractionDuringPreparation: true)
+    }
+
+    private func configurePeerPhysicalRoute(_ fixture: Fixture, recipient: DomainAgentSessionLinkEndpointIdentity) {
+        let model = fixture.viewModel
+        model.test_initializeRunService(connectionPolicyInstaller: { _, _, _, _, _, _, _, runID, _, _, _, _, _ in
+            if let runID { await MCPRoutingWaiter.notifyRouted(runID: runID) }
+        }, expectedPIDPolicyArmer: { _ in true })
+        let connectionID = UUID()
+        model.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = { runID, windowID, tabID in
+            guard windowID == recipient.windowID, tabID == recipient.tabID else { return nil }
+            return .init(runID: runID, observerEndpoint: recipient, connectionID: connectionID, routingAuthorityGeneration: 1, connectionLifecycleGeneration: 1)
+        }
+        model.test_agentSessionLinkCurrentRunCatalogRouteToken = { token, tabID in
+            token.connectionID == connectionID && tabID == recipient.tabID
+        }
+    }
+
+    private func assertPeerPhysicalBoundary(addInteractionDuringPreparation: Bool) async throws {
+        let fixture = try makeFixture(claudeSupportsPhysicalSend: true)
+        let model = fixture.viewModel
+        let runtime = model.linkExecutionRuntime
+        let recipient = try XCTUnwrap(runtime.agentSessionLinkObserverEndpoint(tabID: fixture.tabID))
+        let sender = Self.observerEndpoint
+        let settings = GlobalSettingsStore.shared
+        let priorEnabled = settings.agentMessagingEnabled()
+        let priorPaused = settings.automaticWakesPaused()
+        settings.setAgentMessagingEnabled(true)
+        settings.setAutomaticWakesPaused(false, commit: false)
+        defer {
+            settings.setAgentMessagingEnabled(priorEnabled)
+            settings.setAutomaticWakesPaused(priorPaused, commit: false)
+        }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let secret = "fixture-sentinel-\(UUID().uuidString)"
+        try secret.write(to: directory.appendingPathComponent("peer-readable.txt"), atomically: true, encoding: .utf8)
+        let workspaceIndex = try XCTUnwrap(fixture.manager.workspaces.firstIndex { $0.id == fixture.workspaceID })
+        fixture.manager.workspaces[workspaceIndex].repoPaths = [directory.path]
+        XCTAssertEqual(fixture.manager.activeWorkspace?.repoPaths, [directory.path])
+        configurePeerPhysicalRoute(fixture, recipient: recipient)
+        runtime.peerEndpointIsEligible = { $0 == recipient || $0 == sender }
+        var augmentationRan = false
+        runtime.commands.input.test_onUserInputAugmentation = { augmentationRan = true }
+        var interactionInjected = false
+        if addInteractionDuringPreparation {
+            fixture.driftHook.duringProviderConstruction = {
+                interactionInjected = true
+                fixture.session.waitingPrompt = "Wait for the user"
+            }
+        }
+        defer {
+            runtime.commands.input.test_onUserInputAugmentation = nil
+            fixture.driftHook.duringProviderConstruction = nil
+        }
+        let epoch = fixture.session.peerTurnBudgetEpoch
+        for _ in 0 ..< 7 {
+            XCTAssertTrue(runtime.peerTurnBudgets[recipient, default: AgentPeerTurnBudget()].reserve(currentEpoch: epoch))
+        }
+        let body = "Inspect @peer-readable.txt"
+        let metadata = AgentExternalInputMetadata(origin: .peerAgent, sourceSessionID: sender.sessionID)
+        let outcome = await runtime.submitPeerMessage(.init(sender: sender, recipient: recipient, metadata: metadata, body: body))
+        XCTAssertFalse(augmentationRan, "Peer text must never enter user-input enrichment")
+        XCTAssertEqual(interactionInjected, addInteractionDuringPreparation)
+        if addInteractionDuringPreparation {
+            XCTAssertEqual(outcome, .recordedNotStarted)
+            XCTAssertNil(fixture.events.lastPayload())
+        } else {
+            XCTAssertEqual(outcome, .sent)
+            let payload = try XCTUnwrap(fixture.events.lastPayload())
+            XCTAssertTrue(payload.contains("<body>\(body)</body>"))
+            XCTAssertFalse(payload.contains("<file_contents"))
+            XCTAssertFalse(payload.contains(secret))
+            let next = await runtime.submitPeerMessage(.init(sender: sender, recipient: recipient, metadata: metadata, body: body))
+            XCTAssertEqual(next, .refused(.turnBudgetExhausted))
+        }
+        XCTAssertEqual(runtime.peerTurnBudgets[recipient]?.count(currentEpoch: epoch), 8)
+        XCTAssertEqual(fixture.session.items.count(where: { $0.kind == .user }), 1)
+        await model.runService.cancelRun(tabID: fixture.tabID, session: fixture.session, completion: .terminalTeardownCompleted)
+    }
+
+    func testPeerPersistenceFenceRetainsEighthRowWhenPolicyChangesDuringFlush() async throws {
+        enum Drift: CaseIterable { case pause, disable, senderComputerUse, recipientComputerUse, interaction }
+        let settings = GlobalSettingsStore.shared
+        let wasPaused = settings.automaticWakesPaused()
+        let wasEnabled = settings.agentMessagingEnabled()
+        defer {
+            settings.setAgentMessagingEnabled(wasEnabled)
+            settings.setAutomaticWakesPaused(wasPaused, commit: false)
+        }
+        for drift in Drift.allCases {
+            settings.setAgentMessagingEnabled(true)
+            settings.setAutomaticWakesPaused(false, commit: false)
+            let fixture = try makeFixture()
+            let runtime = fixture.viewModel.linkExecutionRuntime
+            let recipient = try XCTUnwrap(runtime.agentSessionLinkObserverEndpoint(tabID: fixture.tabID))
+            let sender = Self.observerEndpoint
+            var senderIsEligible = true
+            runtime.peerEndpointIsEligible = { endpoint in
+                endpoint == sender ? senderIsEligible : !fixture.session.isExcludedFromOverseerMessages
+            }
+            defer { runtime.peerEndpointIsEligible = { _ in false } }
+            fixture.driftHook.duringDeliveryFlush = {
+                switch drift {
+                case .pause: settings.setAutomaticWakesPaused(true, commit: false)
+                case .disable: settings.setAgentMessagingEnabled(false)
+                case .senderComputerUse: senderIsEligible = false
+                case .recipientComputerUse: fixture.session.codexComputerUseArmingRequestID = UUID()
+                case .interaction: fixture.session.waitingPrompt = "Wait for the user"
+                }
+            }
+            let epoch = fixture.session.peerTurnBudgetEpoch
+            for _ in 0 ..< 7 {
+                XCTAssertTrue(runtime.peerTurnBudgets[recipient, default: AgentPeerTurnBudget()].reserve(currentEpoch: epoch))
+            }
+            let metadata = AgentExternalInputMetadata(origin: .peerAgent, sourceSessionID: sender.sessionID)
+            let outcome = await runtime.submitPeerMessage(.init(sender: sender, recipient: recipient, metadata: metadata, body: "Peer input"))
+            XCTAssertEqual(outcome, .recordedNotStarted, "\(drift)")
+            XCTAssertTrue(fixture.events.contains(.save))
+            XCTAssertFalse(fixture.events.contains(.providerControllerCreated))
+            XCTAssertEqual(runtime.peerTurnBudgets[recipient]?.count(currentEpoch: epoch), 8)
+            let rows = fixture.session.items.filter { $0.kind == .user }
+            XCTAssertEqual(rows.count, 1)
+            XCTAssertEqual(rows.first?.externalInputMetadata, metadata)
+            XCTAssertNil(rows.first?.userInputOrigin)
+            fixture.driftHook.duringDeliveryFlush = nil
+        }
     }
 
     func testDirectManagedHostPersistenceBoundarySurvivesRollbackAndCannotReopenSealedOwner() async throws {
@@ -1619,6 +1949,139 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     }
 }
 
+final class AgentPeerMessageTests: XCTestCase {
+    func testPeerHistoryBoundsRawVisitsAndFailsClosed() throws {
+        let cap = AgentPeerTurnBudget.historyVisitLimit
+        let neutral = AgentChatItem.assistant("Not a request")
+        let human = AgentChatItem.user("Retained input", userInputOrigin: .localComposer)
+        var transcript = AgentTranscriptIO.buildTranscript(from: [human], terminalState: .completed)
+        var boundary = try XCTUnwrap(transcript.turns.first)
+        boundary.retentionTier = .archived
+        var requestless = boundary
+        requestless.request = nil
+
+        for rawCount in [cap - 1, cap, cap + 1, cap * 20] {
+            let rows = Array(repeating: neutral, count: rawCount)
+            transcript.turns = []
+            let working = AgentPeerTurnBudget.retainedCount(
+                workingItems: rows, transcript: transcript, liveItemIDs: [], hiddenItemIDs: []
+            )
+            transcript.turns = Array(repeating: requestless, count: rawCount)
+            let canonical = AgentPeerTurnBudget.retainedCount(
+                workingItems: [], transcript: transcript, liveItemIDs: [], hiddenItemIDs: []
+            )
+            let expectedCount = rawCount > cap ? AgentPeerTurnBudget.limit : 0
+            XCTAssertEqual(working.count, expectedCount)
+            XCTAssertEqual(canonical.count, expectedCount)
+            XCTAssertEqual(working.workingVisits, min(rawCount, cap))
+            XCTAssertEqual(canonical.canonicalVisits, min(rawCount, cap))
+        }
+
+        transcript.turns = [requestless, boundary] + Array(repeating: requestless, count: cap - 1)
+        let proven = AgentPeerTurnBudget.retainedCount(
+            workingItems: [], transcript: transcript, liveItemIDs: [], hiddenItemIDs: []
+        )
+        XCTAssertEqual(proven.count, 0)
+        XCTAssertEqual(proven.canonicalVisits, cap)
+        transcript.turns.append(requestless)
+        let uncertain = AgentPeerTurnBudget.retainedCount(
+            workingItems: [], transcript: transcript, liveItemIDs: [], hiddenItemIDs: []
+        )
+        XCTAssertEqual(uncertain.count, AgentPeerTurnBudget.limit)
+        XCTAssertEqual(uncertain.canonicalVisits, cap)
+        var budget = AgentPeerTurnBudget(retainedCount: uncertain.count)
+        XCTAssertFalse(budget.reserve(currentEpoch: 0))
+        XCTAssertTrue(budget.reserve(currentEpoch: 1), "A retained composer settlement advances the epoch")
+    }
+
+    func testPeerHistoryDoesNotAdvanceLookaheadAfterEighthCharge() {
+        let peer = AgentChatItem.user("Peer input", externalInputMetadata: .init(origin: .peerAgent))
+        let rows = Array(repeating: AgentChatItem.assistant("Older activity"), count: AgentPeerTurnBudget.historyVisitLimit)
+            + Array(repeating: peer, count: AgentPeerTurnBudget.limit)
+        let scan = AgentPeerTurnBudget.retainedCount(
+            workingItems: rows, transcript: AgentTranscriptIO.buildTranscript(from: []), liveItemIDs: [], hiddenItemIDs: []
+        )
+        XCTAssertEqual(scan.count, AgentPeerTurnBudget.limit)
+        XCTAssertEqual(scan.workingVisits, AgentPeerTurnBudget.limit)
+        XCTAssertEqual(scan.canonicalVisits, 0)
+    }
+
+    func testRecipientBudgetStopsPingPongRingsAndFanIn() {
+        for route in [[0, 1], [0, 1, 2], [0]] {
+            var budgets = Array(repeating: AgentPeerTurnBudget(), count: route.count)
+            var accepted = 0
+            for index in 0 ..< 100 {
+                let recipient = route[index % route.count]
+                guard budgets[recipient].reserve(currentEpoch: 0) else { break }
+                accepted += 1
+            }
+            XCTAssertEqual(accepted, route.count * 8)
+            for budget in budgets {
+                XCTAssertEqual(budget.count(currentEpoch: 0), 8)
+            }
+        }
+    }
+
+    func testLateRefundCannotSpendASubsequentHumanEpoch() {
+        var budget = AgentPeerTurnBudget()
+        for _ in 0 ..< 8 {
+            XCTAssertTrue(budget.reserve(currentEpoch: 0))
+        }
+        XCTAssertFalse(budget.reserve(currentEpoch: 0))
+        budget.refund(reservationEpoch: 0, currentEpoch: 0)
+        XCTAssertTrue(budget.reserve(currentEpoch: 0))
+        XCTAssertTrue(budget.reserve(currentEpoch: 1))
+        budget.refund(reservationEpoch: 0, currentEpoch: 1)
+        XCTAssertEqual(budget.count(currentEpoch: 1), 1)
+    }
+
+    @MainActor
+    func testDiscoveryUsesOneCensusPerWindowAtScaleAndExcludesAmbiguousIDs() throws {
+        enum CensusError: Error { case ambiguous }
+        let ids = (0 ..< 300).map { _ in UUID() }
+        var windows = Array(repeating: [UUID: Result<Int?, Error>](), count: 35)
+        for (index, id) in ids.enumerated() {
+            windows[index % windows.count][id] = .success(index)
+        }
+        windows[1][ids[0]] = .success(300)
+        windows[2][ids[1]] = .failure(CensusError.ambiguous)
+        var censuses = 0
+        var rowsVisited = 0
+        let matches = AgentPeerMessageMCPToolService.uniqueLiveCandidates(in: Array(windows.indices)) { index in
+            censuses += 1
+            rowsVisited += windows[index].count
+            return windows[index]
+        }
+        XCTAssertEqual(censuses, 35)
+        XCTAssertEqual(rowsVisited, 302)
+        XCTAssertEqual(matches.count, 298)
+        XCTAssertNil(matches[ids[0]])
+        XCTAssertNil(matches[ids[1]])
+        XCTAssertEqual(try XCTUnwrap(matches[ids[299]]).1, 299)
+    }
+
+    func testOlderOriginDecoderRetainsNonHumanProvenance() throws {
+        // Model the previous release's tolerant origin decoder without loading an older app.
+        struct OlderMetadata: Decodable {
+            enum Origin: String, Decodable { case externalClient, agentsMap, mcpResident, unknownExternal }
+            enum CodingKeys: String, CodingKey { case origin, clientLabel }
+            let origin: Origin
+            let clientLabel: String?
+
+            init(from decoder: any Decoder) throws {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                origin = (try? container.decode(Origin.self, forKey: .origin)) ?? .unknownExternal
+                clientLabel = try? container.decode(String.self, forKey: .clientLabel)
+            }
+        }
+        let metadata = AgentExternalInputMetadata(origin: .peerAgent, clientLabel: "Planning", sourceSessionID: UUID())
+        let encoded = try JSONEncoder().encode(metadata)
+        let restored = try JSONDecoder().decode(OlderMetadata.self, from: encoded)
+        XCTAssertEqual(restored.origin, .unknownExternal)
+        XCTAssertEqual(restored.clientLabel, "Planning")
+    }
+}
+
 // MARK: - Event log
 
 /// Ordered record of the two side effects whose relative order is the transaction's contract.
@@ -1642,8 +2105,21 @@ final class LiveSendEventLog: @unchecked Sendable {
     private let lock = NSLock()
     private var events: [Event] = []
     private var saveCount = 0
+    private var payload: String?
     private var savedItemIDs: Set<UUID> = []
     private var savedAttributedItemIDs: Set<UUID> = []
+
+    func recordPayload(_ text: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        payload = text
+    }
+
+    func lastPayload() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return payload
+    }
 
     func record(_ event: Event) {
         lock.lock()
@@ -1704,6 +2180,7 @@ private actor LiveSendStubNativeController: NativeAgentRuntimeControlling {
     private var configuration = SessionLinkNativeConfigurationFixture()
     private let stream: AsyncStream<NativeAgentRuntimeEvent>
 
+    private let onPayload: @Sendable (String) -> Void
     private let onSend: @Sendable () -> Void
     private let onSendEntry: @Sendable () -> Void
     private let sendFailure: NativeAgentRuntimeControllerError?
@@ -1713,12 +2190,14 @@ private actor LiveSendStubNativeController: NativeAgentRuntimeControlling {
 
     init(
         supportsPhysicalSend: Bool = false, sendFailure: NativeAgentRuntimeControllerError? = nil,
-        onSendEntry: @escaping @Sendable () -> Void = {}, onSend: @escaping @Sendable () -> Void = {}
+        onSendEntry: @escaping @Sendable () -> Void = {}, onSend: @escaping @Sendable () -> Void = {},
+        onPayload: @escaping @Sendable (String) -> Void = { _ in }
     ) {
         self.supportsPhysicalSend = supportsPhysicalSend
         self.sendFailure = sendFailure
         self.onSendEntry = onSendEntry
         self.onSend = onSend
+        self.onPayload = onPayload
         (stream, continuation) = AsyncStream.makeStream()
         if !supportsPhysicalSend { continuation.finish() }
     }
@@ -1761,11 +2240,12 @@ private actor LiveSendStubNativeController: NativeAgentRuntimeControlling {
         configuration.apply()
     }
 
-    func sendUserMessage(_: String, configuration proof: NativeAgentRuntimeConfigurationProof) async throws -> UUID {
+    func sendUserMessage(_ text: String, configuration proof: NativeAgentRuntimeConfigurationProof) async throws -> UUID {
         onSendEntry()
         try configuration.validate(proof)
         if case .configurationNotCurrent? = sendFailure { throw NativeAgentRuntimeControllerError.configurationNotCurrent }
         onSend()
+        onPayload(text)
         if let sendFailure { throw sendFailure }
         return UUID()
     }

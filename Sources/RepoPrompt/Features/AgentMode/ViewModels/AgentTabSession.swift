@@ -108,6 +108,8 @@ final class AgentTabSession: ObservableObject {
         localComposerCandidates.values.contains { $0.itemID == itemID && $0.fence == fence }
     }
 
+    private(set) var peerTurnBudgetEpoch: UInt64 = 0
+
     enum LocalComposerDisposition { case retained, rolledBack }
 
     @discardableResult
@@ -142,6 +144,7 @@ final class AgentTabSession: ObservableObject {
             localInputCanonicalCommitPending = false
             finishIncrementalSourceItemsMutation(.structural)
         }
+        peerTurnBudgetEpoch += 1
         isDirty = true
         return true
     }
@@ -2134,16 +2137,34 @@ final class AgentTabSession: ObservableObject {
 
     // In-memory authority for this chat, never written to AgentSession persistence. Runtime
     // reconnects and ownership transitions may reuse it; session shutdown and explicit off revoke it.
-    var codexComputerUseArmingRequestID: UUID?
+    var onPeerComputerUseEligibilityChanged: (() -> Void)?
+    var codexComputerUseArmingRequestID: UUID? {
+        didSet {
+            if (oldValue == nil) != (codexComputerUseArmingRequestID == nil) {
+                onPeerComputerUseEligibilityChanged?()
+            }
+        }
+    }
+
     var pendingCodexComputerUseActivation: AgentModeViewModel.CodexComputerUseActivation? {
         didSet {
+            if (oldValue == nil) != (pendingCodexComputerUseActivation == nil) {
+                onPeerComputerUseEligibilityChanged?()
+            }
             if oldValue?.restoredWriter != nil, oldValue?.id != pendingCodexComputerUseActivation?.id {
                 codexController?.revokeComputerUseAutoApproval()
             }
         }
     }
 
-    var codexControllerFeatureState: CodexControllerFeatureState?
+    var codexControllerFeatureState: CodexControllerFeatureState? {
+        didSet {
+            if (oldValue?.computerUseEnabled == true) != (codexControllerFeatureState?.computerUseEnabled == true) {
+                onPeerComputerUseEligibilityChanged?()
+            }
+        }
+    }
+
     var isCodexComputerUseArmed: Bool {
         pendingCodexComputerUseActivation != nil
     }

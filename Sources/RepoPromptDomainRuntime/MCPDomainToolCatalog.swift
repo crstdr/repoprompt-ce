@@ -35,6 +35,7 @@ package enum MCPWindowToolName {
     package static let sessionAdmin = "session_admin"
     package static let becomeOverseer = "become_overseer"
     package static let agentSelf = "self_compact"
+    package static let agentMessage = "agent_message"
     package static let selfNoop = "self_noop"
     package static let selfConfigureWake = "self_configure_wake"
     package static let history = "history"
@@ -79,6 +80,7 @@ package enum MCPToolCapability: String, CaseIterable, Hashable {
     /// Delegation-scope administration (`session_admin`). Agent-session only: granted live from the
     /// exact caller's scope state, never by a static profile, and never to administrative principals.
     case agentSessionAdmin = "agent_session_admin"
+    case agentPeerMessaging = "agent_peer_messaging"
     case agentReasoningControl = "agent_reasoning_control"
     case fileContentEdit = "file_content_edit"
     case fileManagement = "file_management"
@@ -322,6 +324,9 @@ package enum MCPDomainToolCatalog {
         .init(name: MCPWindowToolName.sessionAdmin, scope: .window, capability: .agentSessionAdmin, admissionClass: .control, operationPolicy: .init(
             operations: MCPDomainSessionAdminToolDefinition.operations,
             normalization: .trimmedLowercased
+        )),
+        .init(name: MCPWindowToolName.agentMessage, scope: .window, capability: .agentPeerMessaging, admissionClass: .control, operationPolicy: .init(
+            operations: ["list", "send"], normalization: .trimmedLowercased
         )),
         .init(name: MCPWindowToolName.becomeOverseer, scope: .window, capability: .agentSessionLinkControl, admissionClass: .control),
 
