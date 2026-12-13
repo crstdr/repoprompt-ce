@@ -1041,13 +1041,13 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         try await AsyncTestWait.waitUntil("completion observed before start receipt", timeout: 5) {
             session.codexAuthoritativeActiveTurn == nil
         }
-        if !completed {
-            XCTAssertEqual(session.codexHookGateDispatchOwnerToken, token)
-            XCTAssertEqual(session.activeRunOwnership, owner)
-            XCTAssertNil(session.codexAuthoritativeActiveTurn)
-            XCTAssertEqual(session.codexFallbackQueue, before)
-            XCTAssertTrue(publications.isEmpty)
-        }
+        XCTAssertFalse(completed)
+        XCTAssertEqual(session.codexHookGateDispatchOwnerToken, token)
+        XCTAssertEqual(session.activeRunOwnership, owner)
+        XCTAssertNil(session.codexAuthoritativeActiveTurn)
+        XCTAssertEqual(session.codexFallbackQueue, before)
+        XCTAssertEqual(fixture.startedTurns.count, 1)
+        XCTAssertTrue(publications.isEmpty)
         if let mutation {
             guard !completed, session.activeRunOwnership == owner, session.codexHookGateDispatchOwnerToken == token,
                   publications.isEmpty, fixture.startedTurns.count == 1 else { return XCTFail("Missed overlap") }
@@ -1066,6 +1066,7 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
             XCTAssertEqual(session.codexFallbackQueue.last?.originRunAttemptID, owner.attemptID)
         }
         var waiter: Task<Bool, Never>?
+        defer { waiter?.cancel() }
         switch control {
         case .changed:
             // Synthetic drift: same ticket, blocker and admission stamp, changed payload identity.
@@ -1221,19 +1222,18 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
             XCTAssertTrue(enteredFlush, "T1 must reach the quiet cut even though its start receipt failed")
         }
         var joined = false
+        var waiterCancelled: Bool?
         let join = Task { @MainActor in
             await completion.value
             await producer.value
             await session.codexFallbackPumpTask?.value
+            waiterCancelled = await waiter?.value
             joined = true
         }
         defer { join.cancel() }
-        try await AsyncTestWait.waitUntil("completion, producer and pump returned", timeout: 8) { joined }
+        try await AsyncTestWait.waitUntil("completion, producer, pump and waiter returned", timeout: 8) { joined }
         await join.value
-        if let waiter {
-            let cancelled = await waiter.value
-            XCTAssertTrue(cancelled)
-        }
+        if control == .waiter { XCTAssertEqual(waiterCancelled, true) }
         XCTAssertTrue(session.codexHookGateCoalescedContinuations.isEmpty)
         XCTAssertNotEqual(session.codexHookGateDispatchOwnerToken, token)
         if retrying || arrival == .deferred {
