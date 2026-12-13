@@ -1413,9 +1413,27 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         try await checkPreselectionSteer(lost: true)
     }
 
+    func testSoleCancellationBeforeReleaseSuccessfulReceipt() async throws {
+        try await checkPreselectionSteer(lost: false, cancellation: .beforeRelease)
+    }
+
+    func testSoleCancellationBeforeReleaseLostReceipt() async throws {
+        try await checkPreselectionSteer(lost: true, cancellation: .beforeRelease)
+    }
+
+    func testSoleCancellationAfterReleaseSuccessfulReceipt() async throws {
+        try await checkPreselectionSteer(lost: false, cancellation: .afterRelease)
+    }
+
+    func testSoleCancellationAfterReleaseLostReceipt() async throws {
+        try await checkPreselectionSteer(lost: true, cancellation: .afterRelease)
+    }
+
+    private enum SoleCancellation { case beforeRelease, afterRelease }
+
     /// Two already-issued calls. Schedule both RPC results on the main actor before
     /// the first result can resume the listener. Do not set or replace any hook waiter.
-    private func checkPreselectionSteer(lost: Bool) async throws {
+    private func checkPreselectionSteer(lost: Bool, cancellation: SoleCancellation? = nil) async throws {
         let sandbox = try XCTUnwrap(ProcessInfo.processInfo.environment["REPOPROMPT_TEST_SANDBOX_ROOT"])
         guard FileManager.default.fileExists(atPath: sandbox + "/.issue944-test-sandbox") else { return XCTFail("Missing sandbox") }
         let fixture = try makeFixture()
@@ -1470,12 +1488,30 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         }
         let b1 = try queue(firstText)
         XCTAssertEqual(session.codexFallbackQueue.first?.blockingTurn?.turnID, "turn-1")
+        let expectedDraft = cancellation == nil ? "newer typing" : firstText + "\nnewer typing"
+        @MainActor func cancelOnlyEntry() throws {
+            let window = try XCTUnwrap(session.codexTurnState.completionGate)
+            XCTAssertEqual(window.token, token)
+            XCTAssertFalse(window.bindingClosed)
+            XCTAssertEqual(window.ownerReleased, cancellation == .afterRelease)
+            XCTAssertNil(window.selection)
+            XCTAssertEqual(session.activeRunOwnership, owner)
+            XCTAssertTrue(publications.isEmpty)
+            XCTAssertEqual(fixture.startedTurns.count, 1)
+            XCTAssertEqual(session.codexFallbackQueue.map(\.id), [b1])
+            XCTAssertTrue(vm.cancelQueuedComposerMessage(tabID: session.tabID, id: b1))
+            XCTAssertTrue(session.codexFallbackQueue.isEmpty)
+            XCTAssertTrue(window.cancelledLastAdmission)
+            XCTAssertTrue(window.intact)
+            XCTAssertEqual(vm.draftRuntime.text(for: fixture.tabID), expectedDraft)
+        }
         var steerCalls = 0
         controller.steerHandler = { text, expected in
             steerCalls += 1
             XCTAssertEqual(expected, "turn-1")
             XCTAssertTrue(text.contains(lastText))
             await withCheckedContinuation { steerReply = $0 }
+            if cancellation == .afterRelease { try cancelOnlyEntry() }
             throw CodexTurnSteerError.noActiveTurn(.init(method: "turn/steer", code: nil, message: "no active turn to steer", data: nil))
         }
         let candidate = try XCTUnwrap(vm.agentSessionLinkCandidate(tabID: session.tabID, sessionID: fixture.sessionID, tabName: "Observer", isWindowClosing: false))
@@ -1504,19 +1540,33 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         XCTAssertEqual(window.token, token)
         XCTAssertEqual(window.owner, owner)
         XCTAssertNil(session.codexAuthoritativeActiveTurn)
-        let b2 = try queue(secondText)
-        XCTAssertEqual(session.codexFallbackQueue.map(\.id), [b1, b2])
-        XCTAssertEqual(session.codexFallbackQueue.last?.hookAdmission, .completion(token))
-        XCTAssertNil(session.codexFallbackQueue.last?.blockingTurn)
         vm.storeDraftText(for: session.tabID, "newer typing")
+        let preceding: [UUID]
+        if let cancellation {
+            XCTAssertEqual(commitCalls, 1)
+            XCTAssertEqual(steerCalls, 1)
+            XCTAssertNotNil(steerReply)
+            XCTAssertNotNil(startReply)
+            XCTAssertNotNil(session.codexHookGateCoalescedContinuations[window.waiterID])
+            XCTAssertEqual(session.codexHookGateDispatchOwnerToken, token)
+            if cancellation == .beforeRelease { try cancelOnlyEntry() }
+            preceding = []
+        } else {
+            let b2 = try queue(secondText)
+            preceding = [b1, b2]
+            XCTAssertEqual(session.codexFallbackQueue.map(\.id), preceding)
+            XCTAssertEqual(session.codexFallbackQueue.last?.hookAdmission, .completion(token))
+            XCTAssertNil(session.codexFallbackQueue.last?.blockingTurn)
+        }
         var exactCut = false
         var observed: [AgentTabSession.CodexFallbackQueueEntry]?
         let previous = session.codexTurnState.onMonitorObservationInputsChanged
         session.codexTurnState.onMonitorObservationInputsChanged = { [weak session] in
             defer { previous?() }
-            guard let session, observed == nil, session.codexFallbackQueue.count == 3 else { return }
+            guard let session, observed == nil, session.codexFallbackQueue.count == preceding.count + 1,
+                  session.codexFallbackQueue.last?.id != b1 else { return }
             observed = session.codexFallbackQueue
-            exactCut = session.codexHookGateDispatchOwnerToken == nil
+            exactCut = window.ownerReleased && !window.bindingClosed && session.codexHookGateDispatchOwnerToken == nil
                 && session.codexTurnState.completionGate === window && window.selection == nil
                 && session.codexHookGateCoalescedContinuations[window.waiterID] == nil
                 && window.ownsTerminal == lost && session.activeRunOwnership == owner
@@ -1532,17 +1582,23 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         a.resume()
         b.resume()
         var joined = false
+        var ticketDrained = false
         let join = Task { @MainActor in
             await producer.value
             await event.value
             _ = await steer.value
             await vm.linkExecutionRuntime.drainPendingManagedInputEffects(for: session)
+            let serial = session.codexDispatchSerialGate
+            let tail = serial.issueTicket()
+            ticketDrained = await serial.awaitTurn(tail)
+            if ticketDrained { serial.finish(tail) }
             await session.codexFallbackPumpTask?.value
             joined = true
         }
         defer { join.cancel() }
         try await AsyncTestWait.waitUntil("overlapping work joined", timeout: 8) { joined }
         await join.value
+        XCTAssertTrue(ticketDrained)
         guard exactCut, let observed else { return XCTFail("Inconclusive: did not observe append between actual owner release and T1 selection") }
         guard case let .delivered(receipt) = await steer.value else { return XCTFail("Managed input not acknowledged") }
         XCTAssertEqual(commitCalls, 1)
@@ -1550,13 +1606,25 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         XCTAssertEqual(receipt.deliveryState, .queuedFollowUp)
         let b3 = try XCTUnwrap(observed.last)
         XCTAssertEqual(receipt.targetItemID, b3.optimisticUserItemID)
-        XCTAssertEqual(observed.map(\.id), [b1, b2, b3.id])
+        let expectedIDs = preceding + [b3.id]
+        let expectedTexts = cancellation == nil ? [firstText, secondText, lastText] : [lastText]
+        XCTAssertEqual(observed.map(\.id), expectedIDs)
+        XCTAssertTrue(window.bindingClosed)
+        if cancellation != nil {
+            XCTAssertNotEqual(b3.id, b1)
+            XCTAssertFalse(window.cancelledLastAdmission)
+            XCTAssertEqual(vm.draftRuntime.text(for: fixture.tabID), expectedDraft)
+            XCTAssertFalse(fixture.startedTurns.contains { $0.contains(firstText) })
+            XCTAssertFalse(session.items.contains { $0.kind == .user && $0.text == firstText })
+            XCTAssertEqual(publications.first?.providerSuccessorID, b3.id)
+            try assertMismatchReload(session)
+        }
         XCTAssertEqual(b3.hookAdmission, .completion(token))
         XCTAssertNil(b3.blockingTurn)
         XCTAssertFalse(b3.writeAttempted)
         XCTAssertEqual(publications.map(\.ownership), [owner])
         XCTAssertEqual(publications.first?.terminalState, .completed)
-        for (index, id) in [b1, b2, b3.id].enumerated() {
+        for (index, id) in expectedIDs.enumerated() {
             guard publications.last?.providerSuccessorID == id else {
                 return XCTFail("Missing exact FIFO successor at index \(index)")
             }
@@ -1564,11 +1632,11 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
                 session.codexFallbackDispatchInFlight?.id == id && session.codexFallbackDispatchInFlight?.state == .awaitingLifecycleStart
             }
             XCTAssertEqual(fixture.startedTurns.count, index + 2)
-            XCTAssertTrue(fixture.startedTurns.last?.contains([firstText, secondText, lastText][index]) == true)
+            XCTAssertTrue(fixture.startedTurns.last?.contains(expectedTexts[index]) == true)
             let turnID = "turn-\(index + 2)"
             controller.markActiveTurn(id: turnID)
             await coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: turnID), session: session, sourceController: controller)
-            XCTAssertEqual(session.codexFallbackQueue.map(\.id), Array([b1, b2, b3.id].dropFirst(index + 1)))
+            XCTAssertEqual(session.codexFallbackQueue.map(\.id), Array(expectedIDs.dropFirst(index + 1)))
             XCTAssertTrue(session.codexFallbackQueue.allSatisfy { $0.blockingTurn?.turnID == turnID })
             await coordinator.test_handleCodexNativeEvent(.turnCompleted(turnID: turnID, status: .completed), session: session, sourceController: controller)
             try assertMismatchReload(session)
@@ -1576,9 +1644,11 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         XCTAssertTrue(session.codexFallbackQueue.isEmpty)
         XCTAssertNil(session.codexFallbackDispatchInFlight)
         XCTAssertNil(session.activeRunOwnership)
-        XCTAssertEqual(vm.draftRuntime.text(for: fixture.tabID), "newer typing")
-        XCTAssertEqual(fixture.startedTurns.count, 4)
-        XCTAssertEqual(publications.count, 4)
+        XCTAssertEqual(vm.draftRuntime.text(for: fixture.tabID), expectedDraft)
+        XCTAssertEqual(fixture.startedTurns.count, expectedIDs.count + 1)
+        XCTAssertEqual(publications.count, expectedIDs.count + 1)
+        XCTAssertNil(session.codexFallbackPumpTask)
+        XCTAssertNil(session.codexFallbackSuccessorRetryTask)
         XCTAssertTrue(publications.allSatisfy { $0.terminalState == .completed })
         let row = try XCTUnwrap(b3.optimisticUserItemID)
         XCTAssertEqual(session.items.count(where: { $0.id == row }), 1)

@@ -119,6 +119,10 @@ final class CodexTurnRuntimeState {
             }
         }
 
+        func isServing(_ ticket: UInt64) -> Bool {
+            ticket == servingTicket && ticket != nextTicket
+        }
+
         func finish(_ ticket: UInt64) {
             guard ticket == servingTicket else { return }
             servingTicket &+= 1
@@ -352,9 +356,11 @@ final class CodexTurnRuntimeState {
         fileprivate var cancellationsOnly = true
         fileprivate(set) var cancelledLastAdmission = false
         private(set) var ownsTerminal = false
-        // The owner clears its token before the listener resumes. Token absence
-        // alone cannot distinguish a real release from cancellation or reset.
+        /// The owner clears its token before the listener resumes. Token absence
+        /// alone cannot distinguish a real release from cancellation or reset.
         var ownerReleased = false
+        // No selection can also mean that the listener already decided against a successor.
+        var bindingClosed = false
         fileprivate(set) var selection: CodexAgentModeCoordinator.FallbackPublication?
 
         func invalidateCancellation() {

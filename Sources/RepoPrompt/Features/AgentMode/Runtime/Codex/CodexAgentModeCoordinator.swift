@@ -3225,8 +3225,9 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
               let turn = session.codexFallbackQueue[index].deferredComposerTurn
         else { return nil }
         let cancellation = session.codexTurnState.completionGate.flatMap { window -> CodexTurnRuntimeState.CompletionGate? in
-            guard session.codexHookGateDispatchOwnerToken == window.token,
-                  session.codexHookGateCoalescedContinuations[window.waiterID] != nil,
+            let parked = session.codexHookGateDispatchOwnerToken == window.token
+                && session.codexHookGateCoalescedContinuations[window.waiterID] != nil
+            guard !window.bindingClosed, window.selection == nil, parked || window.ownerReleased,
                   session.codexFallbackQueue.count > 1 || ownsCompletionQueue(window, session: session)
             else { return nil }
             return window
@@ -3254,6 +3255,8 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         return turn
     }
 
+    private typealias IssuedManagedSteer = (token: UUID, blocker: FallbackBlocker, ticket: UInt64)
+
     private func enqueueCodexFallback(
         session: AgentTabSession,
         context: AgentTabSession.CodexFallbackSubmissionContext?,
@@ -3266,7 +3269,8 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         controller: any CodexSessionControlling,
         stopFence: AgentRunStartStopFence,
         launchFence: AgentProviderLaunchInput.DispatchFence?,
-        dispatchObservation: AgentRunDispatchObservation? = nil
+        dispatchObservation: AgentRunDispatchObservation? = nil,
+        issuedSteer: IssuedManagedSteer? = nil
     ) -> NativeSendOutcome {
         guard stopFence.permitsStart(of: session) else { return .stale(reason: "Codex queued fallback was invalidated by Stop.") }
         guard let threadID = session.codexConversationID,
@@ -3306,7 +3310,8 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                     runID: runID,
                     attemptID: runAttemptID,
                     threadID: threadID,
-                    stopFence: submission.stopFence ?? stopFence
+                    stopFence: submission.stopFence ?? stopFence,
+                    issuedSteer: issuedSteer
                 )
             } else { nil }
             // Before selection, the listener still has to validate the gate and
@@ -4758,7 +4763,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
 
     private func releasedCompletionWindow(
         session: AgentTabSession, controller: any CodexSessionControlling, runID: UUID, attemptID: UUID,
-        threadID: String, stopFence: AgentRunStartStopFence
+        threadID: String, stopFence: AgentRunStartStopFence, issuedSteer: IssuedManagedSteer?
     ) -> CodexTurnRuntimeState.CompletionGate? {
         guard let window = session.codexTurnState.completionGate, window.intact, window.ownerReleased,
               !Task.isCancelled, stopFence.permitsStart(of: session),
@@ -4769,14 +4774,24 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
               ),
               window.blocker.controllerInstanceID == ObjectIdentifier(controller),
               window.blocker.runAttemptID == attemptID, window.blocker.runID == runID,
-              window.blocker.threadID == threadID, ownsCompletionWindow(window, session: session),
-              let head = session.codexFallbackQueue.first, head.stopFence?.permitsStart(of: session) == true
+              window.blocker.threadID == threadID, ownsCompletionWindow(window, session: session)
         else { return nil }
+        guard let head = session.codexFallbackQueue.first else {
+            // Cancellation explains the missing head, not permission to send. Only
+            // the independently issued steer of this exact turn can still join it.
+            guard !window.bindingClosed, window.selection == nil, window.cancelledLastAdmission,
+                  !window.cancelled.withLock({ $0 }), session.codexFallbackSuccessorRetryTask == nil,
+                  let issuedSteer, issuedSteer.token == window.token, issuedSteer.blocker == window.blocker,
+                  session.codexDispatchSerialGate.isServing(issuedSteer.ticket)
+            else { return nil }
+            return window
+        }
+        guard head.stopFence?.permitsStart(of: session) == true else { return nil }
         if let publication = window.selection {
             guard publication.owner == window.owner, head == publication.head,
                   head.state == .eligibleForSuccessor(completedTurnID: window.blocker.turnID),
                   Self.follows(head, blocker: window.blocker) else { return nil }
-        } else if !ownsCompletionEntry(head, window: window, session: session) {
+        } else if window.bindingClosed || !ownsCompletionEntry(head, window: window, session: session) {
             return nil
         }
         return window
@@ -4850,6 +4865,8 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         }
         let hookGateDispatchOwnerToken: UUID?
         do {
+            // Close before binding the suffix, including refusal and no-successor exits.
+            defer { window?.bindingClosed = true }
             hookGateDispatchOwnerToken = try await gateFirstTurnForProjectHooks(
                 session: session,
                 controller: controller,
@@ -9522,6 +9539,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                 && linkExecutionRuntime?.agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: routeReadiness) == true
         }
 
+        var issuedSteer: IssuedManagedSteer?
         var cededCompletion = false
         var missingPrimaryReceipt = false
         var primaryWakeID: UUID?
@@ -9798,6 +9816,13 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                         thread: identity.threadID, prior: identity.turnID, generation: identity.controllerGeneration,
                         run: identity.runID, attempt: identity.runAttemptID
                     )
+                    if let context = fallbackContext, case .mcp = context.origin,
+                       let ticket = context.dispatchTicket, session.codexDispatchSerialGate.isServing(ticket),
+                       let token = session.codexHookGateDispatchOwnerToken,
+                       session.codexAuthoritativeActiveTurn == identity, authoritativeCodexTurnIsCurrent(identity, session: session)
+                    {
+                        issuedSteer = (token, codexFallbackBlockingTurn(for: identity), ticket)
+                    }
                     let receipt = try await controller.steerUserTurn(
                         text: oracleAwareness?.decorating(dispatchText) ?? dispatchText,
                         attachments: attachments,
@@ -10044,7 +10069,8 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                 controller: controller,
                 stopFence: effectiveStopFence,
                 launchFence: providerLaunchInput?.dispatchFence,
-                dispatchObservation: resolvedDispatchObservation
+                dispatchObservation: resolvedDispatchObservation,
+                issuedSteer: steerRetry == .none && steerError.definitivelyRejectsInput ? issuedSteer : nil
             )
         } catch {
             // A final input proof can suspend after this send's preparation. The same object,
