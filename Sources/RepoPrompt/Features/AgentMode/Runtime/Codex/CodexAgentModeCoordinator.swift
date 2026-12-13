@@ -3601,10 +3601,11 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         // fallback dispatch, so an entry that sat in the queue while the user added or removed an oversight link
         // ships the current membership revision rather than the one that was live at enqueue time.
         let promptDispatchID = AgentSessionLinkPromptDispatchID.codexFallback(queueID: liveEntry.id)
-        let dispatchAttemptID = session.activeRunAttemptID
+        let dispatchOwner = session.activeRunOwnership
+        let dispatchMembership = linkExecutionRuntime?.scope?.membership(of: session)?.identity
         func ownsFallbackDispatch() -> Bool {
             session.codexFallbackDispatchInFlight?.id == liveEntry.id
-                && session.activeRunAttemptID == dispatchAttemptID
+                && session.activeRunOwnership == dispatchOwner
                 && session.runID == liveEntry.originRunID
                 && session.codexController.map(ObjectIdentifier.init) == liveEntry.originControllerInstanceID
                 && session.codexControllerGeneration == liveEntry.originControllerGeneration
@@ -3752,6 +3753,9 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                 return false
             }
         }
+        // An ordinary ID resolves against the ambient wake. Freeze the producer
+        // before acquisition so a late error cannot settle a subsequent wake.
+        let wakeID = linkExecutionRuntime?.agentSessionLinkEffectiveDispatchID(for: session, dispatchID: promptDispatchID).autoWakeID
         let acquiredPhysicalDispatch = linkExecutionRuntime?.agentSessionLinkAcquirePhysicalDispatch(
             for: session,
             dispatchID: promptDispatchID
@@ -3880,10 +3884,30 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             }
             return true
         } catch {
-            linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchFailure(
-                for: session,
-                dispatchID: promptDispatchID
-            )
+            guard let dispatchMembership, linkExecutionRuntime?.scope?.holds(dispatchMembership, for: session) == true,
+                  session.currentRestorationBindingToken == bindingToken, restorationBinding.matches(session) else { return false }
+            if let wakeID, session.oversight.pendingAutoWake?.wakeID == wakeID {
+                linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchFailure(for: session, dispatchID: .autoWake(wakeID: wakeID))
+            }
+            // A correlated lifecycle start proves the provider turn exists, not
+            // that this RPC returned an acceptance receipt. Its completion can
+            // already have ended the attempt while waiting for this slot.
+            if liveEntry.writeAttempted, let dispatchOwner,
+               let current = session.codexFallbackDispatchInFlight,
+               current.id == liveEntry.id, current.state == .lifecycleStarted, current.writeAttempted,
+               let blocker = current.blockingTurn, Self.follows(current, blocker: blocker),
+               blocker.runAttemptID == dispatchOwner.attemptID,
+               session.codexController.map(ObjectIdentifier.init) == liveEntry.originControllerInstanceID,
+               session.codexControllerGeneration == liveEntry.originControllerGeneration,
+               session.codexConversationID == liveEntry.originThreadID, session.runID == liveEntry.originRunID,
+               ownsFallbackDispatch() || (session.activeRunOwnership == nil && session.lastTerminalCommitRevision?.ownership == dispatchOwner)
+            {
+                session.codexFallbackDispatchInFlight = nil
+                if let accepted = materializedAccepted {
+                    session.settleLocalComposerOrigin(accepted.localComposerCandidate, disposition: .retained)
+                }
+                return false
+            }
             guard ownsFallbackDispatch() else { return false }
             let didAttemptWrite = liveEntry.writeAttempted
                 || session.codexFallbackDispatchInFlight?.writeAttempted == true
@@ -3934,6 +3958,14 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         if let message {
             session.appendItem(.error(message, sequenceIndex: session.nextSequenceIndex))
         }
+        // Finalization ends the active attempt and suspends in terminal publication.
+        // Capture its exact siblings now, but keep draft and wake settlement after it.
+        let failed = session.activeRunOwnership.flatMap { owner -> FallbackPublication? in
+            guard let membership = linkExecutionRuntime?.scope?.membership(of: session)?.identity,
+                  session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: entry.originRunID),
+                  restorationBinding.matches(session) else { return nil }
+            return .init(owner: owner, membership: membership, head: entry, queue: session.codexFallbackQueue)
+        }
         if session.activeRunOwnership != nil {
             await finalizeCodexRun(
                 session,
@@ -3942,6 +3974,9 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                 errorMessage: nil,
                 notifyOnCompleted: false
             )
+            guard let failed, let revision = session.lastTerminalCommitRevision,
+                  revision.terminalState == .failed,
+                  ownsPublication(failed, revision: revision, session: session) else { return }
         } else {
             session.runState = .failed
             presentationRuntime.setAgentRunActive(session, isActive: false)
@@ -3951,14 +3986,16 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                 session: session,
                 reason: "Restored queued messages to draft after queued Codex dispatch failed.",
                 expectedBinding: restorationBinding,
-                additionalFailedHead: entry
+                additionalFailedHead: entry,
+                publication: failed
             )
             return
         } else if !session.codexFallbackQueue.isEmpty || session.codexFallbackDispatchInFlight != nil {
             abandonCodexFallbackQueue(
                 session: session,
                 reason: "Codex queued follow-ups were cancelled after an earlier queued dispatch failed.",
-                expectedBinding: restorationBinding
+                expectedBinding: restorationBinding,
+                publication: failed
             )
             return
         }
@@ -4027,35 +4064,148 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         case discardInput
     }
 
+    private typealias FallbackEntry = AgentTabSession.CodexFallbackQueueEntry
+    private typealias FallbackBlocker = AgentTabSession.CodexFallbackBlockingTurn
+
+    /// A successor starts a new attempt. Its siblings keep their original admission,
+    /// but their blocker is rebound to the authoritative turn in the new attempt.
+    private static func follows(_ entry: FallbackEntry, blocker: FallbackBlocker) -> Bool {
+        entry.blockingTurn == blocker && entry.originRunID == blocker.runID
+            && entry.originThreadID == blocker.threadID
+            && entry.originControllerGeneration == blocker.controllerGeneration
+            && entry.originControllerInstanceID == blocker.controllerInstanceID
+    }
+
+    private func ownsFallback(
+        _ entry: FallbackEntry, terminalBlocker: FallbackBlocker?, session: AgentTabSession
+    ) -> Bool {
+        if let terminalBlocker, Self.follows(entry, blocker: terminalBlocker) {
+            return entry.state == .queued || entry.state == .eligibleForSuccessor(completedTurnID: terminalBlocker.turnID)
+        }
+        guard let owner = session.activeRunOwnership,
+              session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: entry.originRunID),
+              entry.state == .queued, session.codexConversationID == entry.originThreadID,
+              session.codexController.map(ObjectIdentifier.init) == entry.originControllerInstanceID,
+              session.codexControllerGeneration == entry.originControllerGeneration else { return false }
+        if let blocker = entry.blockingTurn {
+            return blocker.runAttemptID == owner.attemptID && Self.follows(entry, blocker: blocker)
+        }
+        return entry.originRunAttemptID == owner.attemptID
+    }
+
+    /// Before the first lifecycle start, a successor has a new active attempt but
+    /// its original siblings still share the dispatching head's predecessor.
+    private func predecessorBlocker(session: AgentTabSession) -> FallbackBlocker? {
+        guard let head = session.codexFallbackDispatchInFlight,
+              head.state == .dispatching || head.state == .awaitingLifecycleStart,
+              let blocker = head.blockingTurn, Self.follows(head, blocker: blocker),
+              let owner = session.activeRunOwnership, owner.attemptID != blocker.runAttemptID,
+              session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: head.originRunID),
+              session.codexAuthoritativeActiveTurn == nil,
+              session.codexConversationID == head.originThreadID,
+              session.codexControllerGeneration == head.originControllerGeneration,
+              session.codexController.map(ObjectIdentifier.init) == head.originControllerInstanceID
+        else { return nil }
+        return blocker
+    }
+
+    private func withdrawMaterializedFallbacks(
+        _ queued: [FallbackEntry], excluding others: [FallbackEntry],
+        captured: Bool, terminalBlocker: FallbackBlocker?, session: AgentTabSession
+    ) -> (ids: Set<UUID>, cancelled: Bool) {
+        let ids = Set(queued.compactMap { entry -> UUID? in
+            guard case .materialized = entry.payload else { return nil }
+            return entry.optimisticUserItemID
+        })
+        guard !ids.isEmpty else { return ([], false) }
+        // One attempted, in-flight or foreign alias defeats evidence for the entire identity.
+        let batch = queued + others
+        let queueCounts = Dictionary(batch.map { ($0.id, 1) }, uniquingKeysWith: +)
+        let rowCounts = Dictionary(batch.compactMap(\.optimisticUserItemID).map { ($0, 1) }, uniquingKeysWith: +)
+        var unwritten: [UUID: (providerText: String, manualDraft: String?)] = [:]
+        for entry in queued {
+            guard let id = entry.optimisticUserItemID, ids.contains(id),
+                  queueCounts[entry.id] == 1, rowCounts[id] == 1,
+                  !entry.writeAttempted, !session.isQueuedComposerWriteAttempted(id: entry.id),
+                  captured || ownsFallback(entry, terminalBlocker: terminalBlocker, session: session) else { continue }
+            let manualDraft: String? = if case .manual = entry.origin { entry.draftText } else { nil }
+            unwritten[id] = (entry.providerText, manualDraft)
+        }
+        // A rejected steer can precede a queued fallback. A write of the fallback itself
+        // or acceptance on any path contradicts withdrawal, even if the queue flag is stale.
+        for audit in session.automationTurnAudit where audit.providerTurnAccepted
+            || (audit.providerDispatchAttempted && audit.codexDelivery != .queuedFallback)
+        {
+            unwritten.removeValue(forKey: audit.turnID)
+        }
+        AgentSessionTranscriptRefreshRuntime.discardUndispatchedRequests(unwritten, from: session)
+        // Local restoration has its own notice. A transcript conflict prevents
+        // removal, not reporting the known cancellation of a managed request.
+        return (ids, unwritten.values.contains { $0.manualDraft == nil })
+    }
+
     private func abandonCodexFallbackQueue(
         session: AgentTabSession,
         reason: String,
         mode: CodexFallbackAbandonmentMode = .restoreInput,
         expectedBinding: AgentSessionQueuedComposerRuntime.BindingFence? = nil,
-        additionalFailedHead: AgentTabSession.CodexFallbackQueueEntry? = nil
+        additionalFailedHead: FallbackEntry? = nil,
+        publication: FallbackPublication? = nil
     ) {
         let restorationBinding = expectedBinding ?? AgentSessionQueuedComposerRuntime.BindingFence(session: session)
-        session.codexFallbackPumpTask?.cancel()
-        session.codexFallbackPumpTask = nil
-        session.codexFallbackSuccessorRetryTask?.cancel()
-        session.codexFallbackSuccessorRetryTask = nil
-        session.mcpFollowUpRunPending = false
-        session.codexFallbackHookGateOwnerBlocker = nil
+        let queued: [FallbackEntry]
+        let inFlight: FallbackEntry?
+        let terminalBlocker: FallbackBlocker?
+        if let publication {
+            // Only the cohort frozen before publication belongs to the callback. A later
+            // arrival can have the very same blocker, and must not be consumed here.
+            terminalBlocker = nil
+            inFlight = nil
+            let captured = Dictionary(grouping: publication.queue, by: \.id)
+            var retained: [FallbackEntry] = []
+            var selected: [FallbackEntry] = []
+            for entry in session.codexFallbackQueue {
+                if captured[entry.id] == [entry], publication.includes(entry) {
+                    selected.append(entry)
+                } else {
+                    retained.append(entry)
+                }
+            }
+            queued = selected
+            if !selected.isEmpty { session.codexFallbackQueue = retained }
+            if !publication.isFailure, retained.isEmpty, session.codexFallbackDispatchInFlight == nil {
+                session.mcpFollowUpRunPending = false
+            }
+        } else {
+            queued = session.codexFallbackQueue
+            inFlight = session.codexFallbackDispatchInFlight
+            terminalBlocker = currentTerminalBlocker(session: session) ?? predecessorBlocker(session: session)
+            session.codexFallbackPumpTask?.cancel()
+            session.codexFallbackPumpTask = nil
+            session.codexFallbackSuccessorRetryTask?.cancel()
+            session.codexFallbackSuccessorRetryTask = nil
+            session.mcpFollowUpRunPending = false
+            session.codexFallbackHookGateOwnerBlocker = nil
+            session.codexFallbackDispatchInFlight = nil
+            session.codexFallbackQueue.removeAll()
+        }
         // Capture the original producer before teardown; settlement may admit a successor.
         let abandonedWake = session.oversight.pendingAutoWake.flatMap { attempt -> (UUID, AgentSessionLinkPromptDispatchID)? in
-            let entry = session.codexFallbackQueue.first(where: { $0.monitoringDispatchContext?.dispatchID.autoWakeID == attempt.wakeID })
-                ?? session.codexFallbackDispatchInFlight.flatMap { $0.monitoringDispatchContext?.dispatchID.autoWakeID == attempt.wakeID ? $0 : nil }
+            let entry = queued.first(where: { $0.monitoringDispatchContext?.dispatchID.autoWakeID == attempt.wakeID })
+                ?? inFlight.flatMap { $0.monitoringDispatchContext?.dispatchID.autoWakeID == attempt.wakeID ? $0 : nil }
             guard let entry else { return nil }
             return (attempt.wakeID, attempt.isPeriodic ? .codexFallback(queueID: entry.id) : .autoWake(wakeID: attempt.wakeID))
         }
-        // Clear both in-flight and queued ownership synchronously before restoring so any suspended
-        // pre-write dispatcher observes `ownsFallbackDispatch() == false` and cannot double-restore.
-        let inFlight = session.codexFallbackDispatchInFlight
-        session.codexFallbackDispatchInFlight = nil
-        let queued = session.codexFallbackQueue
-        session.codexFallbackQueue.removeAll()
-
+        let failedHead = publication?.isFailure == true ? publication?.head : additionalFailedHead
+        let others = session.codexFallbackQueue + [inFlight, session.codexFallbackDispatchInFlight, failedHead].compactMap(\.self)
+        let withdrawal = withdrawMaterializedFallbacks(
+            queued, excluding: others, captured: publication != nil, terminalBlocker: terminalBlocker, session: session
+        )
+        let cancellation = failedHead == nil
+            ? "Queued Codex input was cancelled before dispatch."
+            : "Codex queued follow-ups were cancelled after an earlier queued dispatch failed."
         var entriesToRestore: [AgentTabSession.CodexFallbackQueueEntry] = []
+        var reportedCancellation = false
         if let head = additionalFailedHead,
            !head.writeAttempted,
            !session.isQueuedComposerWriteAttempted(id: head.id)
@@ -4072,7 +4222,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             if inFlightUnattempted, inFlight.deferredComposerTurn != nil {
                 session.revertQueuedComposerToQueuedOnProvenNotAttempted(id: inFlight.id)
                 session.clearPreDispatchMaterializedUserItem(queueID: inFlight.id)
-                if let optimisticUserItemID = inFlight.optimisticUserItemID,
+                if let optimisticUserItemID = inFlight.optimisticUserItemID, !withdrawal.ids.contains(optimisticUserItemID),
                    let index = session.items.firstIndex(where: { $0.id == optimisticUserItemID })
                 {
                     _ = session.removeItem(at: index)
@@ -4090,7 +4240,8 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                     disposition: .keepFiles
                 )
                 if mode == .restoreInput {
-                    session.appendItem(.error(reason, sequenceIndex: session.nextSequenceIndex))
+                    session.appendItem(.error(additionalFailedHead == nil ? reason : cancellation, sequenceIndex: session.nextSequenceIndex))
+                    reportedCancellation = true
                 }
             }
         }
@@ -4098,7 +4249,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             if case let .mcp(attemptID) = entry.origin {
                 session.codexSteerAckTracker.markStale(attemptID: attemptID, reason: reason)
             }
-            if let optimisticUserItemID = entry.optimisticUserItemID,
+            if let optimisticUserItemID = entry.optimisticUserItemID, !withdrawal.ids.contains(optimisticUserItemID),
                let index = session.items.firstIndex(where: { $0.id == optimisticUserItemID })
             {
                 _ = session.removeItem(at: index)
@@ -4107,6 +4258,9 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                 session.cancelRetiringQueuedComposerRecoveryBeforeWrite(id: entry.id)
                 entriesToRestore.append(entry)
             }
+        }
+        if withdrawal.cancelled, mode == .restoreInput, !reportedCancellation {
+            session.appendItem(.error(cancellation, sequenceIndex: session.nextSequenceIndex))
         }
         if mode == .restoreInput, !entriesToRestore.isEmpty {
             restoreCodexFallbackEntriesFIFO(
@@ -4395,12 +4549,79 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         )
     }
 
+    private struct FallbackPublication {
+        let owner: AgentRunOwnership
+        let membership: AgentSessionRuntimeStore.MembershipIdentity
+        let head: FallbackEntry
+        let queue: [FallbackEntry]
+
+        var isFailure: Bool {
+            if case .eligibleForSuccessor = head.state { return false }
+            return true
+        }
+
+        @MainActor
+        func includes(_ entry: FallbackEntry) -> Bool {
+            if !isFailure, entry == head { return true }
+            guard entry.state == .queued, entry.id != head.id else { return false }
+            if let blocker = head.blockingTurn {
+                return CodexAgentModeCoordinator.follows(entry, blocker: blocker)
+            }
+            return entry.blockingTurn == nil && entry.originRunID == head.originRunID
+                && entry.originRunAttemptID == head.originRunAttemptID
+                && entry.originThreadID == head.originThreadID
+                && entry.originControllerGeneration == head.originControllerGeneration
+                && entry.originControllerInstanceID == head.originControllerInstanceID
+        }
+    }
+
+    /// The terminal barrier ends active ownership before publishing. Use the staged
+    /// revision, not launch permission, to prove a cancellation during that await.
+    private func currentTerminalBlocker(session: AgentTabSession) -> FallbackBlocker? {
+        guard let revision = session.lastTerminalCommitRevision,
+              let head = session.codexFallbackQueue.first, revision.providerSuccessorID == head.id,
+              let blocker = head.blockingTurn, Self.follows(head, blocker: blocker),
+              head.state == .eligibleForSuccessor(completedTurnID: blocker.turnID),
+              revision.ownership.attemptID == blocker.runAttemptID,
+              revision.expectedRunID == blocker.runID,
+              session.activeRunOwnership == nil || session.activeRunOwnership == revision.ownership,
+              session.runID == blocker.runID, session.codexConversationID == blocker.threadID,
+              session.codexControllerGeneration == blocker.controllerGeneration,
+              session.codexController.map(ObjectIdentifier.init) == blocker.controllerInstanceID,
+              !session.bindingTransitionInProgress,
+              revision.ownership.binding.tabID == session.tabID,
+              revision.ownership.binding.persistentSessionID == session.activeAgentSessionID,
+              revision.ownership.binding.persistentBindingGeneration == session.persistentSessionBindingIdentity?.generation,
+              revision.ownership.binding.bindingTransitionGeneration == session.bindingTransitionGeneration
+        else { return nil }
+        return blocker
+    }
+
+    private func ownsPublication(
+        _ publication: FallbackPublication, revision: AgentRunTerminalCommitRevision, session: AgentTabSession
+    ) -> Bool {
+        guard revision.ownership == publication.owner,
+              session.lastTerminalCommitRevision?.commitID == revision.commitID,
+              linkExecutionRuntime?.scope?.holds(publication.membership, for: session) == true else { return false }
+        if publication.isFailure {
+            let head = publication.head
+            return session.activeRunOwnership == nil && !session.bindingTransitionInProgress
+                && session.bindingTransitionGeneration == publication.owner.binding.bindingTransitionGeneration
+                && session.runID == head.originRunID && revision.expectedRunID == head.originRunID
+                && session.codexConversationID == head.originThreadID
+                && session.codexControllerGeneration == head.originControllerGeneration
+                && session.codexController.map(ObjectIdentifier.init) == head.originControllerInstanceID
+        }
+        guard let blocker = publication.head.blockingTurn else { return false }
+        return session.codexFallbackQueue.first == publication.head && currentTerminalBlocker(session: session) == blocker
+    }
+
     private func codexFallbackSuccessorForCompletion(
         turnID: String?,
         status: CodexNativeSessionController.TurnStatus,
         completedIdentity: AgentTabSession.CodexAuthoritativeTurnIdentity?,
         session: AgentTabSession
-    ) async -> AgentRunTerminalCommitBarrier.ProviderSuccessor? {
+    ) async -> FallbackPublication? {
         guard status == .completed,
               let turnID,
               let completedIdentity,
@@ -4409,7 +4630,9 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         else { return nil }
         let blocker = codexFallbackBlockingTurn(for: completedIdentity)
         guard let queuedHead = firstUsableCodexFallback(session: session, blockedBy: blocker),
-              ObjectIdentifier(controller) == queuedHead.originControllerInstanceID else { return nil }
+              ObjectIdentifier(controller) == queuedHead.originControllerInstanceID,
+              let owner = session.activeRunOwnership, owner.attemptID == blocker.runAttemptID,
+              let membership = linkExecutionRuntime?.scope?.membership(of: session)?.identity else { return nil }
         let hookGateDispatchOwnerToken: UUID?
         do {
             hookGateDispatchOwnerToken = try await gateFirstTurnForProjectHooks(
@@ -4428,7 +4651,10 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                 )
             }
         }
-        guard session.codexFallbackQueue.first?.id == queuedHead.id,
+        guard linkExecutionRuntime?.scope?.holds(membership, for: session) == true,
+              session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: blocker.runID),
+              session.codexConversationID == blocker.threadID,
+              session.codexFallbackQueue.first == queuedHead, Self.follows(queuedHead, blocker: blocker),
               var head = firstUsableCodexFallback(session: session, blockedBy: blocker),
               session.codexController.map(ObjectIdentifier.init) == head.originControllerInstanceID,
               session.codexControllerGeneration == head.originControllerGeneration
@@ -4436,12 +4662,19 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         head.state = .eligibleForSuccessor(completedTurnID: turnID)
         session.codexFallbackQueue[0] = head
         claimedSuccessor = true
+        return .init(owner: owner, membership: membership, head: head, queue: session.codexFallbackQueue)
+    }
+
+    private func barrierSuccessor(
+        _ publication: FallbackPublication, session: AgentTabSession
+    ) -> AgentRunTerminalCommitBarrier.ProviderSuccessor {
+        let head = publication.head
         return .init(
             id: head.id,
             transitionKind: .relatedFollowUp,
             consumeAfterPublication: { [weak self, weak session] revision, publicationResult in
-                guard let self, let session,
-                      revision.providerSuccessorID == head.id
+                guard let self, let session, revision.providerSuccessorID == head.id,
+                      ownsPublication(publication, revision: revision, session: session)
                 else { return false }
                 switch publicationResult {
                 case .accepted:
@@ -4450,26 +4683,19 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                     guard Self.codexFallbackPublicationRejectionIsRetryable(reason) else {
                         abandonCodexFallbackQueue(
                             session: session,
-                            reason: "Codex queued follow-up was cancelled because terminal publication was permanently rejected (\(reason))."
+                            reason: "Codex queued follow-up was cancelled because terminal publication was permanently rejected (\(reason)).",
+                            publication: publication
                         )
                         return false
                     }
                     mcpRuntime?.handleObservedMCPStateChange(for: session)
                     return false
                 case .stale:
-                    session.mcpFollowUpRunPending = false
                     abandonCodexFallbackQueue(
                         session: session,
-                        reason: "Codex queued follow-up was cancelled because terminal publication became stale."
+                        reason: "Codex queued follow-up was cancelled because terminal publication became stale.",
+                        publication: publication
                     )
-                    mcpRuntime?.handleObservedMCPStateChange(for: session)
-                    return false
-                }
-                guard session.codexFallbackQueue.first?.id == head.id,
-                      session.codexFallbackQueue.first?.state == .eligibleForSuccessor(completedTurnID: turnID)
-                else {
-                    session.mcpFollowUpRunPending = false
-                    mcpRuntime?.handleObservedMCPStateChange(for: session)
                     return false
                 }
                 if head.externalInputFence?.isCurrent() == false {
@@ -4477,7 +4703,8 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                     // committed; use the existing recovery path to return siblings to drafts.
                     abandonCodexFallbackQueue(
                         session: session,
-                        reason: "The queued input's originating route changed before dispatch."
+                        reason: "The queued input's originating route changed before dispatch.",
+                        publication: publication
                     )
                     return false
                 }
@@ -4517,27 +4744,40 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     private func scheduleCodexFallbackSuccessorRetryIfNeeded(
         session: AgentTabSession,
         request: AgentRunTerminalCommitBarrier.Request,
-        providerSuccessor: AgentRunTerminalCommitBarrier.ProviderSuccessor
+        providerSuccessor: FallbackPublication,
+        revision: AgentRunTerminalCommitRevision?
     ) {
-        guard session.codexFallbackSuccessorRetryTask == nil,
-              let head = session.codexFallbackQueue.first,
-              head.id == providerSuccessor.id,
-              case .eligibleForSuccessor = head.state
-        else { return }
+        func canRetry(_ coordinator: CodexAgentModeCoordinator, _ target: AgentTabSession, _ current: AgentRunTerminalCommitRevision?) -> Bool {
+            guard target.codexFallbackQueue.first == providerSuccessor.head else { return false }
+            guard let current else {
+                // A barrier deferral before publication must still own the active attempt.
+                return target.isCurrentRunAttemptForCurrentBinding(request.ownership, expectedRunID: request.expectedRunID)
+                    && coordinator.linkExecutionRuntime?.scope?.holds(providerSuccessor.membership, for: target) == true
+            }
+            guard coordinator.ownsPublication(providerSuccessor, revision: current, session: target),
+                  let result = target.lastTerminalPublicationResult else { return false }
+            switch result {
+            case .stale: return false
+            case let .rejected(reason): return Self.codexFallbackPublicationRejectionIsRetryable(reason)
+            case .accepted:
+                // A transiently occupied claim can be retried without republishing.
+                return request.binding.hooks.permitsTerminalSuccessor(current, result)
+                    && (providerSuccessor.head.stopFence?.permitsStart(of: target) ?? true)
+            }
+        }
+        guard session.codexFallbackSuccessorRetryTask == nil, canRetry(self, session, revision) else { return }
         session.codexFallbackSuccessorRetryTask = Task { @MainActor [weak self, weak session] in
-            defer { session?.codexFallbackSuccessorRetryTask = nil }
+            // Abandonment cancels and detaches the task synchronously. A replacement
+            // installed during the publication await owns its own slot.
+            defer { if !Task.isCancelled { session?.codexFallbackSuccessorRetryTask = nil } }
+            var current = revision
             var retryDelayNanos: UInt64 = 10_000_000
             while !Task.isCancelled {
                 guard let self, let session,
-                      let head = session.codexFallbackQueue.first,
-                      head.id == providerSuccessor.id,
-                      case .eligibleForSuccessor = head.state,
-                      let terminalCommitBarrier
-                else { return }
-                _ = await terminalCommitBarrier.commit(request)
-                guard session.codexFallbackQueue.first?.id == providerSuccessor.id,
-                      session.codexFallbackQueue.first?.state == head.state
-                else { return }
+                      canRetry(self, session, current), let terminalCommitBarrier else { return }
+                let committed = await terminalCommitBarrier.commit(request)
+                if current == nil { current = committed }
+                guard !Task.isCancelled, canRetry(self, session, current) else { return }
                 try? await Task.sleep(nanoseconds: retryDelayNanos)
                 retryDelayNanos = min(retryDelayNanos * 2, 1_000_000_000)
             }
@@ -10426,7 +10666,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         errorMessage: String? = nil,
         notifyOnCompleted: Bool = true,
         deleteDeferredFilesWhenFailureHasNoInFlight: Bool = false,
-        providerSuccessor: AgentRunTerminalCommitBarrier.ProviderSuccessor? = nil,
+        providerSuccessor: FallbackPublication? = nil,
         classifiesQuietCheckIn: Bool = false,
         expectedOwnership: AgentRunOwnership? = nil
     ) async {
@@ -10534,7 +10774,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             attachmentDisposition: attachmentDisposition,
             finalizeNonCodexUsage: false,
             supportsFollowUp: false,
-            providerSuccessor: providerSuccessor,
+            providerSuccessor: providerSuccessor.map { barrierSuccessor($0, session: session) },
             notifyTurnComplete: turnStatus == .completed && notifyOnCompleted,
             classifiesQuietCheckIn: classifiesQuietCheckIn,
             providerDrainGeneration: session.providerTerminalDrainGeneration,
@@ -10558,12 +10798,13 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                 }
             }
         )
-        _ = await terminalCommitBarrier.commit(request)
+        let revision = await terminalCommitBarrier.commit(request)
         if let providerSuccessor {
             scheduleCodexFallbackSuccessorRetryIfNeeded(
                 session: session,
                 request: request,
-                providerSuccessor: providerSuccessor
+                providerSuccessor: providerSuccessor,
+                revision: revision
             )
         }
     }

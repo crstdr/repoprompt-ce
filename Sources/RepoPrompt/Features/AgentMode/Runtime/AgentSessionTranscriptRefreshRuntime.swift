@@ -43,6 +43,67 @@ enum AgentSessionTranscriptRefreshRuntime {
         return removed != nil
     }
 
+    /// Controlled input may have no attribution or envelope. A materialized manual
+    /// request also has its original draft, distinct from augmented provider text.
+    static func discardUndispatchedRequests(
+        _ unwritten: [UUID: (providerText: String, manualDraft: String?)], from session: AgentTabSession
+    ) {
+        guard !unwritten.isEmpty else { return }
+        var seen = Set<UUID>()
+        var eligible = Set(unwritten.keys)
+        var positions: [UUID: Int] = [:]
+        for (index, item) in session.items.enumerated() {
+            guard let payload = unwritten[item.id] else { continue }
+            let attributed = item.crossSessionAttribution != nil || item.externalInputMetadata != nil
+            guard seen.insert(item.id).inserted, item.kind == .user,
+                  item.crossSessionAttribution == nil || item.externalInputMetadata == nil,
+                  !attributed || payload.manualDraft == nil,
+                  attributed || item.text == payload.providerText || item.text == payload.manualDraft,
+                  item.dispatchedProviderText == nil || item.dispatchedProviderText == payload.providerText
+            else {
+                eligible.remove(item.id)
+                continue
+            }
+            positions[item.id] = index
+        }
+        eligible.formIntersection(positions.keys)
+        seen.removeAll(keepingCapacity: true)
+        for turn in session.transcript.turns {
+            guard let seed = turn.request, eligible.contains(seed.id) else { continue }
+            guard seen.insert(seed.id).inserted, turn.retentionTier == .full,
+                  let index = positions[seed.id], seed == AgentTranscriptRequestAnchor(from: session.items[index])
+            else {
+                eligible.remove(seed.id)
+                continue
+            }
+        }
+        guard !eligible.isEmpty else { return }
+        // Publish the whole withdrawal together: an intermediate refresh can recreate a
+        // removed seed from a sibling still present in the working rows.
+        let removesLeadingRequest = session.transcript.turns.first { $0.retentionTier == .full }?.request.map { eligible.contains($0.id) } == true
+        session.transcript.turns.removeAll { $0.request.map { eligible.contains($0.id) } == true }
+        if removesLeadingRequest { seedExposedResponse(in: session, excluding: eligible) }
+        session.automationTurnAudit.removeAll { eligible.contains($0.turnID) && !$0.providerTurnAccepted }
+        session.mutateItemsBatch(mutation: .structural) { items in
+            items.removeAll { eligible.contains($0.id) }
+        }
+        refreshDerivedTranscriptState(for: session, reason: .saveSession)
+    }
+
+    /// The merge matches later surviving requests first. Give newly exposed leading
+    /// output its importer identity so it cannot be appended after those requests.
+    private static func seedExposedResponse(in session: AgentTabSession, excluding removed: Set<UUID>) {
+        guard let index = session.transcript.turns.firstIndex(where: { $0.retentionTier == .full }),
+              let later = session.transcript.turns[index].request else { return }
+        let policy = AgentTranscriptImportPolicy.liveSession(hidePendingQuestionToolCall: session.hasPendingQuestionUI)
+        let first = session.items.lazy.filter {
+            !removed.contains($0.id) && AgentTranscriptIO.shouldIncludeLegacyItem($0, policy: policy)
+        }.min { ($0.sequenceIndex, $0.timestamp) < ($1.sequenceIndex, $1.timestamp) }
+        guard let first, first.kind != .user, first.sequenceIndex < later.sequenceIndex,
+              !session.transcript.turns.contains(where: { $0.id == first.id }) else { return }
+        session.transcript.turns.insert(.init(id: first.id, request: nil, startedAt: first.timestamp), at: index)
+    }
+
     /// The rebuild matches existing working turn envelopes by identity before appending new ones.
     /// Seed a reclaimed request at its source position so that matching cannot reverse its visible order.
     static func seedReclaimedRequest(_ item: AgentChatItem, in session: AgentTabSession) {
