@@ -3890,6 +3890,11 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             if let wakeID, session.oversight.pendingAutoWake?.wakeID == wakeID {
                 linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchFailure(for: session, dispatchID: .autoWake(wakeID: wakeID))
             }
+            func matchesDispatchTransport() -> Bool {
+                session.codexController.map(ObjectIdentifier.init) == liveEntry.originControllerInstanceID
+                    && session.codexControllerGeneration == liveEntry.originControllerGeneration
+                    && session.codexConversationID == liveEntry.originThreadID && session.runID == liveEntry.originRunID
+            }
             // A correlated lifecycle start proves the provider turn exists, not
             // that this RPC returned an acceptance receipt. Its completion can
             // already have ended the attempt while waiting for this slot.
@@ -3898,14 +3903,27 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                current.id == liveEntry.id, current.state == .lifecycleStarted, current.writeAttempted,
                let blocker = current.blockingTurn, Self.follows(current, blocker: blocker),
                blocker.runAttemptID == dispatchOwner.attemptID,
-               session.codexController.map(ObjectIdentifier.init) == liveEntry.originControllerInstanceID,
-               session.codexControllerGeneration == liveEntry.originControllerGeneration,
-               session.codexConversationID == liveEntry.originThreadID, session.runID == liveEntry.originRunID,
+               matchesDispatchTransport(),
                ownsFallbackDispatch() || (session.activeRunOwnership == nil && session.lastTerminalCommitRevision?.ownership == dispatchOwner)
             {
+                let completed = session.terminalCommitInProgress ? nil : session.lastTerminalCommitRevision
                 session.codexFallbackDispatchInFlight = nil
                 if let accepted = materializedAccepted {
                     session.settleLocalComposerOrigin(accepted.localComposerCandidate, disposition: .retained)
+                }
+                // If postCommit already ran, this slot fenced catalog repair. Recheck only
+                // its completed attempt, never a successor or a replacement after settlement.
+                if let completed, completed.ownership == dispatchOwner, completed.expectedRunID == liveEntry.originRunID,
+                   completed.terminalState == .completed, completed.successorKind == nil,
+                   session.lastTerminalCommitRevision?.commitID == completed.commitID,
+                   session.codexSessionLinkCatalogRepairCycle?.observedControllerGeneration == liveEntry.originControllerGeneration,
+                   !session.terminalCommitInProgress, session.activeRunOwnership == nil, session.runState == .completed,
+                   session.codexAuthoritativeActiveTurn == nil, session.codexFallbackQueue.isEmpty,
+                   liveEntry.stopFence?.permitsStart(of: session) == true, !session.bindingTransitionInProgress,
+                   session.currentRestorationBindingToken == bindingToken, restorationBinding.matches(session),
+                   linkExecutionRuntime?.scope?.holds(dispatchMembership, for: session) == true, matchesDispatchTransport()
+                {
+                    codexRepairSessionLinkCatalogIfQuiescent(for: session)
                 }
                 return false
             }

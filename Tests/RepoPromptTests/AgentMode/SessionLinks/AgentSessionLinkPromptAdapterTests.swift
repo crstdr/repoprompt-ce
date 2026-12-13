@@ -1993,6 +1993,162 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         try await checkLateFallbackThrow(.originalWake)
     }
 
+    func testQueuedLateThrowRepairsCompletedSuccessor() async throws {
+        try await checkCompletedFallback(.successor, repair: true)
+    }
+
+    func testQueuedLateThrowKeepsHealthySuccessor() async throws {
+        try await checkCompletedFallback(.successor, repair: false)
+    }
+
+    func testQueuedLateThrowRepairsCompletedIdleDispatch() async throws {
+        try await checkCompletedFallback(.idle, repair: true)
+    }
+
+    func testQueuedLateThrowKeepsHealthyIdleDispatch() async throws {
+        try await checkCompletedFallback(.idle, repair: false)
+    }
+
+    func testQueuedLateThrowLeavesRepairToReacquiredWriter() async throws {
+        try await checkCompletedFallback(.reacquired, repair: true)
+    }
+
+    private enum CompletedFallback { case successor, idle, reacquired }
+
+    private func checkCompletedFallback(_ probe: CompletedFallback, repair: Bool) async throws {
+        let successor = probe == .successor
+        let turnover = probe == .reacquired
+        let sandbox = try XCTUnwrap(ProcessInfo.processInfo.environment["REPOPROMPT_TEST_SANDBOX_ROOT"])
+        guard FileManager.default.fileExists(atPath: sandbox + "/.issue944-test-sandbox") else { return XCTFail("No test sandbox") }
+        let fixture = try await makeMismatchFixture()
+        let session = fixture.session
+        let vm = fixture.viewModel
+        let links = vm.linkExecutionRuntime
+        let coordinator = fixture.coordinator
+        let controller = fixture.controller
+        let initial = try XCTUnwrap(session.activeRunOwnership)
+        let run = try XCTUnwrap(session.runID)
+        let generation = session.codexControllerGeneration
+        let thread = try XCTUnwrap(session.codexConversationID)
+        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(vm, tabID: fixture.tabID)
+        let first = try await submitHistoryRow("lost receipt", as: .controlled, to: fixture)
+        let head = try XCTUnwrap(session.codexFallbackQueue.first)
+        XCTAssertEqual(session.codexFallbackQueue.count, 1)
+        let gate = CatalogAuthorityGate()
+        controller.loseNextStartResponse(at: gate)
+        addTeardownBlock { await gate.open() }
+        var publications: [AgentRunTerminalCommitRevision] = []
+        vm.test_setTerminalPublicationOverride { revision, _, _ in
+            publications.append(revision)
+            return .accepted(successorEpoch: nil)
+        }
+        defer {
+            vm.test_setTerminalPublicationOverride(nil)
+            session.codexFallbackSuccessorRetryTask?.cancel()
+            session.codexFallbackPumpTask?.cancel()
+            links.agentSessionLinkPassiveNoticesBySessionID[fixture.sessionID] = nil
+            session.oversight.clearWakeSuppression()
+        }
+        var dispatch: Task<Bool, Never>?
+        if successor {
+            await coordinator.test_handleCodexNativeEvent(.turnCompleted(turnID: "turn-1", status: .completed), session: session, sourceController: controller)
+            XCTAssertEqual(publications.first?.providerSuccessorID, head.id)
+        } else {
+            // Model the idle release for a directly joinable control only.
+            session.codexAuthoritativeActiveTurn = nil
+            session.codexFallbackQueue[0].blockingTurn = nil
+            dispatch = Task { @MainActor in
+                await coordinator.test_dispatchCodexFallbackHead(session: session, expectedQueueID: head.id, beginsSuccessorAttempt: false)
+            }
+        }
+        try await gate.waitUntilEntered(timeout: 5)
+        let owner = try XCTUnwrap(session.activeRunOwnership)
+        XCTAssertEqual(owner.attemptID != initial.attemptID, successor)
+        controller.markActiveTurn(id: "turn-2")
+        await coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: "turn-2"), session: session, sourceController: controller)
+        XCTAssertEqual(session.codexFallbackDispatchInFlight?.id, head.id)
+        XCTAssertEqual(session.codexFallbackDispatchInFlight?.state, .lifecycleStarted)
+        XCTAssertTrue(session.codexFallbackDispatchInFlight?.writeAttempted == true)
+        XCTAssertEqual(session.codexFallbackDispatchInFlight?.blockingTurn?.runAttemptID, owner.attemptID)
+        XCTAssertTrue(session.codexFallbackQueue.isEmpty)
+        let audit = try XCTUnwrap(session.automationTurnAudit.first { $0.turnID == first.id })
+        XCTAssertEqual(audit.codexDelivery, .fallbackStart)
+        XCTAssertFalse(audit.providerTurnAccepted)
+        XCTAssertTrue(links.agentSessionLinkCatalogRepairIsEnabled(for: session))
+        XCTAssertNil(session.codexSessionLinkCatalogRepairCycle)
+        let command = try XCTUnwrap(vm.runtimeCommand(sessionID: fixture.sessionID))
+        if repair { openPendingRepair(fixture, endpoint: endpoint, runID: run) }
+        await coordinator.test_handleCodexNativeEvent(.turnCompleted(turnID: "turn-2", status: .completed), session: session, sourceController: controller)
+        XCTAssertEqual(publications.map(\.ownership), successor ? [initial, owner] : [owner])
+        XCTAssertEqual(publications.last?.terminalState, .completed)
+        XCTAssertNil(publications.last?.providerSuccessorID)
+        XCTAssertEqual(session.lastTerminalCommitRevision?.commitID, publications.last?.commitID)
+        XCTAssertNil(session.activeRunOwnership)
+        XCTAssertFalse(session.terminalCommitInProgress)
+        XCTAssertFalse(session.runState.isActive)
+        XCTAssertTrue(session.codexController === controller)
+        XCTAssertEqual(session.codexControllerGeneration, generation)
+        XCTAssertEqual(session.runID, run)
+        XCTAssertNil(session.codexFallbackHookGateOwnerBlocker)
+        XCTAssertFalse(session.oversight.pendingAutoWakeOwnsTransportBoundary)
+        let slot = try XCTUnwrap(session.codexFallbackDispatchInFlight)
+        XCTAssertEqual(slot.id, head.id)
+        if repair { XCTAssertEqual(session.codexSessionLinkCatalogRepairCycle?.state(currentControllerGeneration: generation), .pending) }
+        let commits = publications.map(\.commitID)
+        installPassiveRedriveWitness(fixture, endpoint: endpoint)
+        let suppression = try XCTUnwrap(session.oversight.suppressedWakeFingerprint)
+        if turnover {
+            var members = command.writer.scope.sessions
+            members.removeValue(forKey: session.tabID)
+            command.writer.scope.replaceSessions(members)
+            members[session.tabID] = session
+            command.writer.scope.replaceSessions(members)
+            XCTAssertFalse(command.isCurrent)
+            XCTAssertTrue(try XCTUnwrap(vm.runtimeCommand(sessionID: fixture.sessionID)).isCurrent)
+        }
+        await gate.open()
+        if let dispatch {
+            let claimed = await dispatch.value
+            XCTAssertTrue(claimed)
+        } else {
+            try await AsyncTestWait.waitUntil("successor late receipt released", timeout: 5) {
+                await MainActor.run { session.codexFallbackDispatchInFlight == nil }
+            }
+        }
+        XCTAssertEqual(session.codexFallbackDispatchInFlight, turnover ? slot : nil)
+        XCTAssertTrue(session.codexFallbackQueue.isEmpty)
+        XCTAssertNil(session.codexFallbackSuccessorRetryTask)
+        XCTAssertNil(session.activeRunOwnership)
+        XCTAssertEqual(session.automationTurnAudit.filter { $0.turnID == first.id }, [audit])
+        XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.id), [first.id])
+        XCTAssertEqual(publications.map(\.commitID), commits)
+        XCTAssertEqual(fixture.startedTurns.count, 2)
+        XCTAssertEqual(fixture.startedTurns.count(where: { $0.hasPrefix("lost receipt") }), 1)
+        if !repair || turnover {
+            XCTAssertTrue(session.codexController === controller)
+            XCTAssertEqual(session.codexControllerGeneration, generation)
+            XCTAssertEqual(session.runID, run)
+            XCTAssertEqual(controller.shutdownCallCount, 0)
+            XCTAssertEqual(session.oversight.suppressedWakeFingerprint, suppression)
+            if turnover { XCTAssertEqual(session.codexSessionLinkCatalogRepairCycle?.state(currentControllerGeneration: generation), .pending) }
+            else { XCTAssertNil(session.codexSessionLinkCatalogRepairCycle) }
+            return
+        }
+        XCTAssertNil(session.codexController)
+        XCTAssertNil(session.runID)
+        XCTAssertTrue(session.codexNeedsReconnect)
+        XCTAssertEqual(session.codexConversationID, thread)
+        XCTAssertEqual(session.codexSessionLinkCatalogRepairCycle?.state(currentControllerGeneration: session.codexControllerGeneration), .spent)
+        XCTAssertNil(session.oversight.suppressedWakeFingerprint)
+        if session.codexController == nil {
+            try await AsyncTestWait.waitUntil("retired controller", timeout: 5) { controller.shutdownCallCount > 0 }
+        }
+        XCTAssertEqual(controller.shutdownCallCount, 1)
+        XCTAssertEqual(publications.map(\.commitID), commits)
+        XCTAssertEqual(session.automationTurnAudit.filter { $0.turnID == first.id }, [audit])
+        XCTAssertEqual(fixture.startedTurns.count, 2)
+    }
+
     private enum LateFallback { case completed, stopped, controller, writer, newWake, replacedWake, originalWake }
 
     private func checkLateFallbackThrow(_ scenario: LateFallback) async throws {
@@ -2414,12 +2570,27 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         case idle, idleRepair, successor, successorRepair, replaced, reacquired, reset
     }
 
+    private func installPassiveRedriveWitness(_ fixture: Fixture, endpoint: DomainAgentSessionLinkEndpointIdentity) {
+        // Install without publishing; only a subsequent evaluation clears the sentinel. No wake can start.
+        let empty = AgentSessionLinkPassiveStatusNotices.Snapshot(
+            observerEndpoint: endpoint, queueEpoch: UUID(), queueRevision: 1, linkSetRevision: 2,
+            isEnabled: true, isDeliverable: false, entries: [], unacknowledgedOverflowCount: 0, overflowProduced: 0
+        )
+        fixture.viewModel.linkExecutionRuntime.agentSessionLinkPassiveNoticesBySessionID[fixture.sessionID] = empty
+        fixture.session.oversight.suppressWake(empty.wakeEligibilityFingerprint, producerWakeID: UUID())
+        XCTAssertNotNil(fixture.session.oversight.suppressedWakeFingerprint)
+    }
+
     private func openRepairDuringFailure(_ fixture: Fixture, endpoint: DomainAgentSessionLinkEndpointIdentity, runID: UUID) {
+        XCTAssertTrue(fixture.session.terminalCommitInProgress)
+        XCTAssertNotNil(fixture.session.codexTurnState.finalizingFallbackFailure)
+        openPendingRepair(fixture, endpoint: endpoint, runID: runID)
+    }
+
+    private func openPendingRepair(_ fixture: Fixture, endpoint: DomainAgentSessionLinkEndpointIdentity, runID: UUID) {
         let links = fixture.viewModel.linkExecutionRuntime
         let session = fixture.session
         let generation = session.codexControllerGeneration
-        XCTAssertTrue(session.terminalCommitInProgress)
-        XCTAssertNotNil(session.codexTurnState.finalizingFallbackFailure)
         XCTAssertTrue(links.agentSessionLinkCatalogRepairIsEnabled(for: session))
         let existing = links.agentSessionLinkRunCatalogProjectionByEndpoint[endpoint]
         let mismatch = AgentSessionLinkRunCatalogProjection(
@@ -2543,15 +2714,7 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         XCTAssertEqual(session.runID, initialRun)
         XCTAssertTrue(session.terminalCommitInProgress)
 
-        // Non-deliverable passive content is an inert redrive witness. Install it without
-        // publishing; only a subsequent evaluation clears the sentinel. No wake can start.
-        let empty = AgentSessionLinkPassiveStatusNotices.Snapshot(
-            observerEndpoint: endpoint, queueEpoch: UUID(), queueRevision: 1, linkSetRevision: 2,
-            isEnabled: true, isDeliverable: false, entries: [], unacknowledgedOverflowCount: 0, overflowProduced: 0
-        )
-        links.agentSessionLinkPassiveNoticesBySessionID[fixture.sessionID] = empty
-        session.oversight.suppressWake(empty.wakeEligibilityFingerprint, producerWakeID: UUID())
-        XCTAssertNotNil(session.oversight.suppressedWakeFingerprint)
+        installPassiveRedriveWitness(fixture, endpoint: endpoint)
         var replacement: MonitorFakeCodexController?
         var resetNotice: UUID?
         if probe == .reset {
