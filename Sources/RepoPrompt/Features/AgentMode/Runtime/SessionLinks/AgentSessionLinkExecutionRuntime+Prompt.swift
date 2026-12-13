@@ -831,6 +831,27 @@ extension AgentSessionLinkExecutionRuntime {
         )
     }
 
+    /// Retry only the baseline actually handed off. Pending authority differs from auth replay;
+    /// the final Manage and message disclosure checks are the same for both.
+    func pendingRetryBaseline(
+        for session: TabSession, dispatchID: AgentSessionLinkPromptDispatchID,
+        claim: AgentSessionLinkOutboundPromptClaim, proof: AgentSessionLinkProviderInputRelease.Proof?
+    ) -> AgentSessionLinkOutboundPromptClaim? {
+        if !claim.managedMetadataRequirements.isEmpty {
+            AgentSessionLinkRuntimeBridge.shared.reconcileManagedMetadataAuthority()
+        }
+        guard commands.isAvailable(), sessions[session.tabID] === session,
+              agentSessionLinkEffectiveDispatchID(for: session, dispatchID: dispatchID) == claim.dispatchID,
+              let context = agentSessionLinkPromptContext(for: session),
+              agentSessionLinkPromptClaimStore.canRetryPendingClaim(claim, context: context) else { return nil }
+        return AgentSessionLinkProviderInputRelease.handoffAcceptedReplay(
+            claim.baselineOnly, proof: proof, isCurrent: true, requiresLaneBatch: claim.dispatchID.isAutoWakeFamily,
+            allowsOverseerMessages: !session.isExcludedFromOverseerMessages,
+            isOverseerMessageStillAuthorized: { self.overseerMessageLinkStillAuthorized($0, for: session) },
+            wakeClaimSupportsAdmission: { self.agentSessionLinkWakeClaimSupportsAdmission($0, for: session) }
+        ).claim
+    }
+
     /// Whether managed-auth recovery may reattach an accepted claim to this exact dispatch.
     ///
     /// A missing prompt context is a hard refusal: withholding is authority, not "nothing currently

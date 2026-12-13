@@ -1487,6 +1487,188 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         }
     }
 
+    func testMismatchRetryStopsAtInvalidatedFence() async throws {
+        try await assertMismatchRetry(.stop)
+    }
+
+    func testMismatchRetryRefusesWithdrawnRoute() async throws {
+        try await assertMismatchRetry(.withdrawRoute)
+    }
+
+    func testMismatchRetryLeavesReplacementAlone() async throws {
+        try await assertMismatchRetry(.replaceOwner)
+    }
+
+    func testMismatchRetryWithCurrentOwner() async throws {
+        try await assertMismatchRetry(.unchanged)
+    }
+
+    func testMismatchRetryAfterAssistantProgress() async throws {
+        try await assertMismatchRetry(.progress)
+    }
+
+    func testMismatchRetryDoesNotQueueUncertainWrite() async throws {
+        try await assertMismatchRetry(.uncertain)
+    }
+
+    func testMismatchRetryDoesNotQueueAcceptedWrite() async throws {
+        try await assertMismatchRetry(.acceptedOtherTurn)
+    }
+
+    func testMismatchRetryQueuesDefinitiveRejectionOnce() async throws {
+        try await assertMismatchRetry(.rejected)
+    }
+
+    func testMismatchRetryKeepsReceiptWhenReconciliationFails() async throws {
+        try await assertMismatchRetry(.unreconciled)
+    }
+
+    func testMismatchRetryDropsWithdrawnSupplementOnly() async throws {
+        try await assertMismatchRetry(.withdrawSupplement)
+    }
+
+    func testMismatchRetryRestoresManualDraftAboveNewTyping() async throws {
+        try await assertMismatchRetry(.manual)
+    }
+
+    private enum MismatchScenario {
+        case stop, withdrawRoute, replaceOwner, unchanged, progress, uncertain, acceptedOtherTurn, rejected
+        case unreconciled, withdrawSupplement, manual
+    }
+
+    private func assertMismatchRetry(_ scenario: MismatchScenario) async throws {
+        let fixture = try makeFixture()
+        let session = fixture.session
+        let runtime = fixture.viewModel.linkExecutionRuntime
+        await fixture.inventory.publishCodex(revision: 1, targetCount: 1)
+        let owner = session.beginRunAttempt(source: "test.codex.mismatch")
+        let prime = await fixture.coordinator.test_sendCodexNativeMessage(session: session, ownership: owner, text: "prime", attachments: [])
+        XCTAssertEqual(prime, .sent)
+        await fixture.inventory.publishCodex(revision: 2, targetCount: 1)
+        fixture.controller.markActiveTurn(id: "turn-1")
+        await fixture.coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: "turn-1"), session: session, sourceController: fixture.controller)
+        fixture.controller.threadRuntimeStatus = .active(activeFlags: ["turn"])
+        let qualification = await runtime.qualifyProviderInputRoute(for: session)
+        XCTAssertTrue(runtime.agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: qualification))
+        let identity = try XCTUnwrap(session.codexAuthoritativeActiveTurn)
+        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.viewModel, tabID: fixture.tabID)
+        fixture.controller.canReconcile = scenario != .unreconciled
+        var turns: [String] = []
+        var payloads: [String] = []
+        fixture.controller.steerHandler = { @MainActor text, expected in
+            turns.append(expected)
+            payloads.append(text)
+            if turns.count == 1 {
+                switch scenario {
+                case .stop:
+                    session.stopState.invalidateScheduledStarts()
+                case .withdrawSupplement:
+                    runtime.agentSessionLinkPublishPromptInventory(.init(observerSessionID: endpoint.sessionID, linkSetRevision: 3, items: []), to: endpoint)
+                    XCTAssertTrue(runtime.agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: qualification))
+                case .withdrawRoute, .manual:
+                    fixture.viewModel.test_agentSessionLinkCurrentRunCatalogRouteToken = { _, _ in false }
+                    XCTAssertFalse(runtime.agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: qualification))
+                case .replaceOwner:
+                    session.beginRunAttempt(source: "test.codex.successor")
+                    XCTAssertNotEqual(session.activeRunOwnership, owner)
+                case .progress:
+                    XCTAssertNotNil(session.codexPendingAuthRetryTurn)
+                    await fixture.coordinator.test_handleCodexNativeEvent(.assistantDelta("progress"), session: session, sourceController: fixture.controller)
+                    XCTAssertNil(session.codexPendingAuthRetryTurn)
+                default:
+                    break
+                }
+                if scenario != .replaceOwner {
+                    XCTAssertEqual(session.activeRunOwnership, owner)
+                    XCTAssertEqual(session.codexAuthoritativeActiveTurn, identity)
+                    XCTAssertTrue(session.codexController === fixture.controller)
+                }
+                throw CodexTurnSteerError.expectedTurnMismatch(
+                    expectedTurnID: expected, actualTurnID: "turn-2",
+                    failure: .init(method: "turn/steer", code: nil, message: "expected turn mismatch", data: nil)
+                )
+            }
+            switch scenario {
+            case .uncertain:
+                throw CancellationError()
+            case .rejected:
+                throw CodexTurnSteerError.noActiveTurn(.init(method: "turn/steer", code: nil, message: "no active turn", data: nil))
+            case .acceptedOtherTurn:
+                return CodexTurnSteerReceipt(acceptedTurnID: "turn-3")
+            default:
+                return CodexTurnSteerReceipt(acceptedTurnID: expected)
+            }
+        }
+        defer { fixture.controller.steerHandler = nil }
+        if scenario == .manual || scenario == .unreconciled {
+            let vm = fixture.viewModel
+            vm.test_setCurrentTabIDOverride(fixture.tabID)
+            defer { vm.test_setCurrentTabIDOverride(nil) }
+            let confirmed = AgentChatItem.user("confirmed", sequenceIndex: session.nextSequenceIndex)
+            session.appendItem(confirmed)
+            let raw = "  ordinary steer  "
+            vm.storeDraftText(for: fixture.tabID, raw)
+            XCTAssertEqual(vm.submitUserTurn(text: "ordinary steer", tabID: fixture.tabID, rawDraftText: raw), .submitted)
+            vm.storeDraftText(for: fixture.tabID, "new typing")
+            // The submission holds the serial gate through acknowledgement or rollback.
+            let gate = session.codexDispatchSerialGate
+            let ticket = gate.issueTicket()
+            guard await gate.awaitTurn(ticket) else { return XCTFail("Lost settlement barrier") }
+            defer { gate.finish(ticket) }
+            XCTAssertEqual(fixture.startedTurns.count, 1)
+            XCTAssertTrue(session.codexFallbackQueue.isEmpty)
+            if scenario == .unreconciled {
+                XCTAssertEqual(turns, ["turn-1", "turn-2"])
+                XCTAssertEqual(session.codexPendingSteerLifecycleReconciliation?.acceptedDispatchTurnID, "turn-2")
+                XCTAssertEqual(session.items.count(where: { $0.kind == .user }), 2)
+                XCTAssertEqual(session.automationTurnAudit.filter(\.providerTurnAccepted).count, 1)
+                XCTAssertNil(vm.draftRestorationEvent)
+                XCTAssertEqual(vm.draftRuntime.text(for: fixture.tabID), "new typing")
+                return
+            }
+            XCTAssertEqual(vm.draftRuntime.text(for: fixture.tabID), AgentComposerDraftRestorationReducer.compose(restoredText: raw, above: "new typing"))
+            XCTAssertTrue(vm.draftRestorationEvent?.message.contains("MCP route changed") == true)
+            XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.id), [confirmed.id])
+            XCTAssertEqual(turns, ["turn-1"])
+            XCTAssertNil(session.codexPendingAuthRetryTurn)
+            return
+        }
+        let outcome = await fixture.coordinator.test_sendCodexNativeMessage(session: session, ownership: owner, text: "ordinary steer", attachments: [])
+        try MonitorSupplementAssertions.assertCarriesExactlyOneSupplement(XCTUnwrap(payloads.first), userContent: "ordinary steer")
+        XCTAssertEqual(fixture.startedTurns.count, 1)
+        XCTAssertNil(session.codexFallbackDispatchInFlight)
+        XCTAssertEqual(session.codexFallbackQueue.count, scenario == .rejected ? 1 : 0)
+        switch scenario {
+        case .stop, .withdrawRoute, .replaceOwner:
+            XCTAssertEqual(turns, ["turn-1"])
+            XCTAssertNil(session.codexPendingSteerLifecycleReconciliation)
+        default:
+            XCTAssertEqual(turns, ["turn-1", "turn-2"])
+            XCTAssertEqual(payloads.last, scenario == .withdrawSupplement ? "ordinary steer" : payloads.first)
+        }
+        switch scenario {
+        case .stop:
+            XCTAssertEqual(outcome, .cancelled)
+        case .withdrawRoute:
+            guard case let .preDispatchRejected(message) = outcome else { return XCTFail("Expected route refusal, got \(outcome)") }
+            XCTAssertTrue(message.contains("MCP route changed"))
+        case .replaceOwner:
+            guard case .stale = outcome else { return XCTFail("Expected stale owner, got \(outcome)") }
+        case .unchanged, .progress, .withdrawSupplement:
+            XCTAssertEqual(outcome, .sent)
+            XCTAssertEqual(session.codexPendingSteerLifecycleReconciliation?.acceptedDispatchTurnID, "turn-2")
+        case .manual, .unreconciled:
+            XCTFail("Manual submission should have settled through the composer")
+        case .uncertain:
+            guard case .failed = outcome else { return XCTFail("Expected uncertain send failure, got \(outcome)") }
+        case .acceptedOtherTurn:
+            XCTAssertEqual(outcome, .sent)
+            XCTAssertEqual(session.codexPendingSteerLifecycleReconciliation?.acceptedDispatchTurnID, "turn-3")
+        case .rejected:
+            guard case .queuedFallback(_, .noActiveTurn) = outcome else { return XCTFail("Expected final rejection, got \(outcome)") }
+        }
+    }
+
     func testLocalInputCodexExpectedTurnRetryUsesBaselineWithoutHarvestingNewCorrection() async throws {
         let fixture = try makeFixture()
         await fixture.inventory.publishCodex(revision: 1, targetCount: 1)
@@ -5186,6 +5368,7 @@ final class MonitorFakeCodexController: CodexSessionControllerPassiveStubDefault
     /// When set, `steerUserTurn` throws it instead of accepting, which is how the runtime lands in
     /// the queued-fallback path.
     var steerFailure: CodexTurnSteerError?
+    var canReconcile = true
     /// Intercepts each physical steer attempt to drive the actual bounded transport retry.
     var steerHandler: (@MainActor @Sendable (String, String) async throws -> CodexTurnSteerReceipt)?
     /// Runtime status the queued-fallback pump reads. Idle unless a test deliberately holds it.
@@ -5338,7 +5521,7 @@ final class MonitorFakeCodexController: CodexSessionControllerPassiveStubDefault
         expectedCurrentTurnID _: String,
         acceptedDispatchTurnID _: String
     ) async -> Bool {
-        true
+        canReconcile
     }
 
     func reconcileAndInterruptCurrentTurn() async throws -> CodexTurnInterruptReceipt {
