@@ -197,12 +197,15 @@ extension AgentSessionLinkExecutionRuntime {
         command: AgentSessionRuntimeStore.Command, session: TabSession, row: AgentChatItem,
         rollback: AgentTurnUserAnchorRollbackState, turn: AgentNoncomposerTurn
     ) {
-        // Originating cleanup may proceed under suspension, but never on a successor binding.
-        guard command.writer.ownsPersistentClaim else {
+        // A save during provider admission may already have seeded this request. Only
+        // release the sender's key if we can withdraw the exact original publication.
+        guard command.writer.session === session, command.writer.ownsPersistentClaim,
+              AgentSessionTranscriptRefreshRuntime.discardUndispatchedRequest(row, from: session),
+              command.writer.ownsPersistentClaim
+        else {
             turn.sink.resolve(.unconfirmed(message: "The originating writer changed before input settlement."))
             return
         }
-        if let index = session.items.firstIndex(where: { $0.id == row.id }) { _ = session.removeItem(at: index) }
         command.writer.scope.turnTiming.rollbackAgentTurnUserAnchor(rollback, session: session)
         command.writer.scope.presentation.bindingChanged(session)
         command.writer.scope.persistence.scheduleSave(for: session)

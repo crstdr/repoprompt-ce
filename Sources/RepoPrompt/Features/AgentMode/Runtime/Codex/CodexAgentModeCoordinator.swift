@@ -9366,9 +9366,20 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             if resolvedDispatchObservation?.ownsPromotedTurn == true, steerError.definitivelyRejectsInput {
                 resolvedDispatchObservation?.confirmNotAttempted()
             }
+            /// Only a definitive rejection with no fallback proves an owned cancellation
+            /// safe to withdraw. Ordinary transport cancellation may follow a write.
+            func settleRefusal(_ refusal: NativeSendOutcome) -> NativeSendOutcome {
+                guard steerError.definitivelyRejectsInput else { return refusal }
+                if case .stale = refusal { return refusal }
+                attemptedPhysicalSend = false
+                if refusal == .cancelled, fallbackContext?.isLocalUserInput == true {
+                    return .preDispatchRejected(message: "Codex send was cancelled before provider dispatch.")
+                }
+                return refusal
+            }
             if let refusal = codexEarlySendRefusal(
                 session: session, writerReceipt: writerReceipt, ownership: ownership, attachmentReservationID: attachmentReservationID
-            ) { return refusal }
+            ) { return settleRefusal(refusal) }
             if acquiredAgentSessionLinkPhysicalDispatch {
                 linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchFailure(
                     for: session,
@@ -9388,19 +9399,15 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                 clearCodexPendingAuthRetryTurn(session)
             }
             if steerRetry == .validating || !ownsPhysicalSendAfterProof(allowSelfNote: isSelfNote) {
-                // Every write was rejected and no fallback will own this input. Let the
-                // originating managed submission withdraw its optimistic row and anchor.
-                if steerError.definitivelyRejectsInput { attemptedPhysicalSend = false }
                 attachmentRuntime?.finalizeAttachmentsForTurn(
                     for: session, reservationID: attachmentReservationID, disposition: .restoreToPending
                 )
-                if Task.isCancelled || !effectiveStopFence.permitsStart(of: session) { return .cancelled }
-                if !isSelfNote, !helper,
+                if !Task.isCancelled, effectiveStopFence.permitsStart(of: session), !isSelfNote, !helper,
                    linkExecutionRuntime?.agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: routeReadiness) != true
                 {
-                    return .preDispatchRejected(message: "Codex did not send because the RepoPrompt MCP route changed before dispatch. Your message was restored.")
+                    return settleRefusal(.preDispatchRejected(message: "Codex did not send because the RepoPrompt MCP route changed before dispatch. Your message was restored."))
                 }
-                return .cancelled
+                return settleRefusal(.cancelled)
             }
             let decision: CodexTurnFallbackDecision = switch steerError {
             case let .noActiveTurn(failure):

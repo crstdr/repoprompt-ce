@@ -16774,6 +16774,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             // the steer is withdrawn rather than becoming a new turn outside the durable idle path.
             let managedSteerRunID = session.runID
             let managedSteerAttemptID = session.activeRunAttemptID
+            let originatingMembership = runtimeSessionStore.membership(of: session)?.identity
             let composerStart = isLocalComposerInput && managedTurn == nil && codexAttemptID == nil
                 ? session.composerStartCancellation : nil
             composerStart?.retainProducer()
@@ -16899,12 +16900,23 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                     // The dispatch ticket remains held through this synchronous
                     // rollback/restore, so the next queued send cannot observe
                     // partially restored state.
-                    self.removeUnconfirmedOptimisticCodexUserItem(
-                        session: session,
-                        tabID: tabID,
-                        itemID: userItem.id,
-                        reason: "manual send was rejected before provider dispatch"
-                    )
+                    if case .preDispatchRejected? = sendOutcome, managedSteerAttemptID != nil {
+                        // A known refusal can discard the saved request too. Cancellation
+                        // alone is not proof that the provider never received the input.
+                        guard let originatingMembership,
+                              self.runtimeSessionStore.membership(of: session)?.identity == originatingMembership,
+                              AgentSessionTranscriptRefreshRuntime.discardUndispatchedRequest(userItem, from: session),
+                              self.runtimeSessionStore.membership(of: session)?.identity == originatingMembership else { return }
+                        self.requestUIRefresh(tabID: tabID, urgent: true)
+                        self.persistenceRuntime.scheduleSave(for: tabID)
+                    } else {
+                        self.removeUnconfirmedOptimisticCodexUserItem(
+                            session: session,
+                            tabID: tabID,
+                            itemID: userItem.id,
+                            reason: "manual send was rejected before provider dispatch"
+                        )
+                    }
                     self.rollbackAgentTurnUserAnchor(turnRuntimeAnchorRollback, session: session)
                     if let authoritativeSession = self.sessions[tabID] {
                         self.restoreRejectedManualSubmissionComposerState(

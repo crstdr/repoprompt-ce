@@ -1533,7 +1533,19 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
 
     private enum MismatchScenario {
         case stop, withdrawRoute, replaceOwner, unchanged, progress, uncertain, acceptedOtherTurn, rejected
-        case unreconciled, withdrawSupplement, manual
+        case unreconciled, withdrawSupplement, manual, manualStop, suspended, completed
+    }
+
+    func testMismatchRetryStopRestoresOnlyDraftAfterSave() async throws {
+        try await assertMismatchRetry(.manualStop)
+    }
+
+    func testManagedMismatchWithdrawsWhileWriterSuspended() async throws {
+        try await assertMismatchRetry(.suspended, managed: true)
+    }
+
+    func testManagedMismatchWithdrawsAfterOriginatingTurnCompletes() async throws {
+        try await assertMismatchRetry(.completed, managed: true)
     }
 
     func testManagedMismatchWithdrawsRejectedInputOnRouteLoss() async throws {
@@ -1556,6 +1568,23 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         try await assertMismatchRetry(.replaceOwner, managed: true)
     }
 
+    private static func mismatchSnapshot(_ session: AgentTabSession) -> AgentTranscript {
+        AgentSessionTranscriptRefreshRuntime.prepareSave(
+            for: session, isActiveOwnedForSave: true, perfRecorder: session.perfRecorder, diagnosticPresentationID: "test"
+        ).snapshot.transcript
+    }
+
+    private func assertMismatchReload(_ session: AgentTabSession, prefix: AgentTranscriptTurn? = nil) throws {
+        let live = session.items.map(\.id)
+        let requests = session.items.filter { $0.kind == .user }.map(\.id)
+        let data = try JSONEncoder().encode(Self.mismatchSnapshot(session))
+        let reloaded = try JSONDecoder().decode(AgentTranscript.self, from: data)
+        if let prefix { XCTAssertEqual(reloaded.turns.first, prefix) }
+        XCTAssertEqual(reloaded.turns.compactMap { $0.request?.id }, [prefix?.request?.id].compactMap(\.self) + requests)
+        XCTAssertEqual(AgentTranscriptIO.workingSourceItems(from: reloaded).map(\.id), live)
+        XCTAssertEqual(session.items.map(\.id), live)
+    }
+
     private func assertManagedMismatchSettlement(_ scenario: MismatchScenario, fixture: Fixture) async throws {
         let session = fixture.session
         let vm = fixture.viewModel
@@ -1567,9 +1596,21 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
             observerEndpoint: AgentSessionLinkIdentityTestSupport.endpoint(sessionID: UUID()),
             observerDisplayName: "Manager", message: "managed mismatch", workflow: nil
         )
+        let earlier = AgentChatItem.user("history", sequenceIndex: session.nextSequenceIndex)
+        let prefix = AgentTranscriptTurn(
+            request: .init(from: earlier), retentionTier: .condensed, terminalState: .completed,
+            startedAt: earlier.timestamp, completedAt: earlier.timestamp
+        )
+        if scenario == .withdrawRoute {
+            session.transcript.turns.append(prefix)
+            session.nextSequenceIndex = earlier.sequenceIndex + 1
+            vm.storeDraftText(for: session.tabID, "unfinished draft")
+        }
         let confirmed = AgentChatItem.user("confirmed", sequenceIndex: session.nextSequenceIndex)
         session.appendItem(confirmed)
         let anchors = session.pendingTurnRuntimeAnchors.map(\.userItemID)
+        let startedAt = session.activeAgentRunStartedAt
+        let savedPrefix = scenario == .withdrawRoute ? Self.mismatchSnapshot(session).turns.first : nil
         let outcome = await vm.linkExecutionRuntime.agentSessionLinkPerformSteer(
             to: candidate, request: request,
             liveness: { .init(observerEndpointIsLive: true, targetEndpointIsLive: true, targetWindowIsClosing: false) },
@@ -1580,13 +1621,35 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         XCTAssertEqual(rows.first?.id, confirmed.id)
         XCTAssertEqual(session.codexFallbackQueue.count, scenario == .rejected ? 1 : 0)
         XCTAssertNil(session.codexFallbackDispatchInFlight)
+        if scenario == .completed || scenario == .suspended {
+            XCTAssertEqual(outcome, .blocked(.steerNotAccepted))
+            XCTAssertEqual(rows.map(\.id), [confirmed.id])
+            XCTAssertEqual(session.pendingTurnRuntimeAnchors.map(\.userItemID), anchors)
+            if scenario == .completed {
+                XCTAssertNil(session.activeRunOwnership)
+                XCTAssertEqual(session.runState, .completed)
+            }
+            try assertMismatchReload(session)
+            return
+        }
         if scenario == .withdrawRoute {
             XCTAssertEqual(outcome, .blocked(.steerNotAccepted))
             XCTAssertEqual(rows.map(\.id), [confirmed.id])
             XCTAssertEqual(session.pendingTurnRuntimeAnchors.map(\.userItemID), anchors)
+            XCTAssertEqual(vm.draftRuntime.text(for: session.tabID), "unfinished draft")
+            XCTAssertTrue(session.automationTurnAudit.isEmpty)
+            XCTAssertEqual(session.items.last?.text, "ongoing response")
+            XCTAssertEqual(session.activeAgentRunStartedAt, startedAt)
+            let saved = try XCTUnwrap(savedPrefix)
+            XCTAssertEqual(saved.request?.id, earlier.id)
+            XCTAssertEqual(saved.retentionTier, .condensed)
+            try assertMismatchReload(session, prefix: saved)
+            session.appendItem(.user("later", sequenceIndex: session.nextSequenceIndex))
+            try assertMismatchReload(session, prefix: saved)
             return
         }
         XCTAssertEqual(rows.map(\.text), ["confirmed", request.message])
+        try assertMismatchReload(session)
         if scenario == .uncertain || scenario == .replaceOwner {
             XCTAssertEqual(outcome, .blocked(.steerUnconfirmed))
         } else {
@@ -1619,9 +1682,27 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
             turns.append(expected)
             payloads.append(text)
             if turns.count == 1 {
+                if managed || scenario == .manual || scenario == .manualStop {
+                    let rejected = try XCTUnwrap(session.items.last(where: { $0.kind == .user }))
+                    if managed, scenario == .withdrawRoute {
+                        session.appendItem(.assistant("ongoing response", sequenceIndex: session.nextSequenceIndex))
+                    }
+                    let before = Self.mismatchSnapshot(session)
+                    XCTAssertEqual(before.turns.compactMap { $0.request?.id }.last, rejected.id)
+                }
                 switch scenario {
-                case .stop:
+                case .stop, .manualStop:
                     session.stopState.invalidateScheduledStarts()
+                case .suspended:
+                    let command = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: fixture.sessionID))
+                    let receipt = try XCTUnwrap(AgentSessionRuntimeStore.WriterReceipt(command))
+                    _ = session.beginPersistentBindingTransition()
+                    XCTAssertTrue(command.writer.ownsPersistentClaim)
+                    XCTAssertEqual(receipt.disposition(for: session), .ownedSuspended)
+                case .completed:
+                    await fixture.coordinator.test_handleCodexNativeEvent(.turnCompleted(turnID: "turn-1", status: .completed), session: session, sourceController: fixture.controller)
+                    XCTAssertNil(session.activeRunOwnership)
+                    XCTAssertEqual(session.lastTerminalCommitRevision?.ownership, owner)
                 case .withdrawSupplement:
                     runtime.agentSessionLinkPublishPromptInventory(.init(observerSessionID: endpoint.sessionID, linkSetRevision: 3, items: []), to: endpoint)
                     XCTAssertTrue(runtime.agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: qualification))
@@ -1638,7 +1719,7 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
                 default:
                     break
                 }
-                if scenario != .replaceOwner {
+                if scenario != .replaceOwner, scenario != .completed {
                     XCTAssertEqual(session.activeRunOwnership, owner)
                     XCTAssertEqual(session.codexAuthoritativeActiveTurn, identity)
                     XCTAssertTrue(session.codexController === fixture.controller)
@@ -1662,12 +1743,12 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         defer { fixture.controller.steerHandler = nil }
         if managed {
             try await assertManagedMismatchSettlement(scenario, fixture: fixture)
-            XCTAssertEqual(turns, scenario == .withdrawRoute || scenario == .replaceOwner ? ["turn-1"] : ["turn-1", "turn-2"])
+            XCTAssertEqual(turns, [.withdrawRoute, .replaceOwner, .suspended, .completed].contains(scenario) ? ["turn-1"] : ["turn-1", "turn-2"])
             XCTAssertTrue(try XCTUnwrap(payloads.first).contains(AgentSessionLinkMessageEnvelope.managementDelegation))
             XCTAssertEqual(fixture.startedTurns.count, 1)
             return
         }
-        if scenario == .manual || scenario == .unreconciled {
+        if scenario == .manual || scenario == .manualStop || scenario == .unreconciled {
             let vm = fixture.viewModel
             vm.test_setCurrentTabIDOverride(fixture.tabID)
             defer { vm.test_setCurrentTabIDOverride(nil) }
@@ -1694,8 +1775,11 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
                 return
             }
             XCTAssertEqual(vm.draftRuntime.text(for: fixture.tabID), AgentComposerDraftRestorationReducer.compose(restoredText: raw, above: "new typing"))
-            XCTAssertTrue(vm.draftRestorationEvent?.message.contains("MCP route changed") == true)
+            XCTAssertTrue(vm.draftRestorationEvent?.message.contains(scenario == .manualStop ? "cancelled" : "MCP route changed") == true)
             XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.id), [confirmed.id])
+            try assertMismatchReload(session)
+            session.appendItem(.user("later", sequenceIndex: session.nextSequenceIndex))
+            try assertMismatchReload(session)
             XCTAssertEqual(turns, ["turn-1"])
             XCTAssertNil(session.codexPendingAuthRetryTurn)
             return
@@ -1724,8 +1808,8 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         case .unchanged, .progress, .withdrawSupplement:
             XCTAssertEqual(outcome, .sent)
             XCTAssertEqual(session.codexPendingSteerLifecycleReconciliation?.acceptedDispatchTurnID, "turn-2")
-        case .manual, .unreconciled:
-            XCTFail("Manual submission should have settled through the composer")
+        case .manual, .manualStop, .unreconciled, .suspended, .completed:
+            XCTFail("Expected a caller-level submission")
         case .uncertain:
             guard case .failed = outcome else { return XCTFail("Expected uncertain send failure, got \(outcome)") }
         case .acceptedOtherTurn:
