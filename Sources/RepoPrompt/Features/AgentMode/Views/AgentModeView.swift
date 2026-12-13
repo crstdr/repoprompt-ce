@@ -8,6 +8,25 @@ extension EnvironmentValues {
     @Entry var handoffOmittedImageCount: Binding<Int> = .constant(0)
 }
 
+extension AgentTranscriptRenderBlock {
+    var supportsActivityExpansion: Bool {
+        switch kind {
+        case .activityCluster:
+            !rows.isEmpty
+        case .groupedHistory:
+            !(groupedHistory?.sections.isEmpty ?? true)
+        case .request, .collapsedHistoryRange, .standaloneAssistant, .standaloneTool, .standaloneNote, .middleSummary, .conclusion:
+            false
+        }
+    }
+
+    /// A deliberate collapse still owns its children. Only an inert header needs
+    /// a separate message surface, outside the disclosure button's hit target.
+    func showsInlineAssistantRows(locked: Bool) -> Bool {
+        kind == .groupedHistory && !rows.isEmpty && (locked || !supportsActivityExpansion)
+    }
+}
+
 private extension View {
     func transcriptHistoryActionSurface(verticalPadding: CGFloat) -> some View {
         frame(maxWidth: .infinity, alignment: .leading)
@@ -1567,19 +1586,8 @@ struct AgentModeChatDetailView: View {
         transcriptPresentation.visibleBlocks
     }
 
-    private func transcriptBlockSupportsExpansion(_ block: AgentTranscriptRenderBlock) -> Bool {
-        switch block.kind {
-        case .activityCluster:
-            !block.rows.isEmpty
-        case .groupedHistory:
-            !(block.groupedHistory?.sections.isEmpty ?? true)
-        case .request, .collapsedHistoryRange, .standaloneAssistant, .standaloneTool, .standaloneNote, .middleSummary, .conclusion:
-            false
-        }
-    }
-
     private func persistedTranscriptBlockExpansion(for block: AgentTranscriptRenderBlock) -> Bool {
-        guard transcriptBlockSupportsExpansion(block) else { return false }
+        guard block.supportsActivityExpansion else { return false }
         return transcriptBlockExpansion[block.id] ?? (block.defaultPresentation == .expanded)
     }
 
@@ -1601,7 +1609,7 @@ struct AgentModeChatDetailView: View {
         {
             return false
         }
-        guard transcriptBlockSupportsExpansion(block) else { return false }
+        guard block.supportsActivityExpansion else { return false }
         return persistedTranscriptBlockExpansion(for: block)
     }
 
@@ -1619,6 +1627,7 @@ struct AgentModeChatDetailView: View {
         case .activityCluster:
             return isTranscriptBlockExpanded(block) ? block.rows : []
         case .groupedHistory:
+            if block.showsInlineAssistantRows(locked: isDynamicSummaryLockTarget(block)) { return block.rows }
             guard isTranscriptBlockExpanded(block), let groupedHistory = block.groupedHistory else { return [] }
             return groupedHistory.sections.flatMap { section in
                 section.childBlocks.flatMap { renderedRows(for: $0) }
@@ -2861,7 +2870,7 @@ struct AgentModeChatDetailView: View {
                 // Ordinary activity groups flow with the transcript. Bound unusually large
                 // groups so expanding one cannot dominate the outer list's layout.
                 expandedTranscriptSurface(scrollHeight: block.rows.count > 20 ? 360 : nil) {
-                    expandedClusterContent(block: block, renderContext: renderContext)
+                    transcriptBlockContent(block: block, renderContext: renderContext)
                 }
             }
             .accessibilityIdentifier("agentTranscript.activityCluster")
@@ -2871,8 +2880,9 @@ struct AgentModeChatDetailView: View {
             }
             .accessibilityIdentifier("agentTranscript.collapsedHistoryRange")
         case .groupedHistory:
+            let showInline = block.showsInlineAssistantRows(locked: isDynamicSummaryLockTarget(block))
             expandableTranscriptBlock(block) { isExpanded in
-                groupedHistorySummaryLabel(for: block, isExpanded: isExpanded)
+                groupedHistorySummaryLabel(for: block, showingMessages: showInline || isExpanded)
             } expandedContent: {
                 if block.groupedHistory != nil {
                     expandedTranscriptSurface(scrollHeight: entry.groupedRowCount > 5 ? 260 : nil) {
@@ -2881,6 +2891,9 @@ struct AgentModeChatDetailView: View {
                 }
             }
             .accessibilityIdentifier("agentTranscript.groupedHistory")
+            if showInline {
+                transcriptBlockContent(block: block, renderContext: renderContext)
+            }
         default:
             VStack(alignment: .leading, spacing: 8) {
                 let transcript = transcriptSnapshot
@@ -2988,7 +3001,7 @@ struct AgentModeChatDetailView: View {
         @ViewBuilder summary: (Bool) -> some View,
         @ViewBuilder expandedContent: () -> some View
     ) -> some View {
-        let supportsExpansion = transcriptBlockSupportsExpansion(block)
+        let supportsExpansion = block.supportsActivityExpansion
         let persistedExpansion = persistedTranscriptBlockExpansion(for: block)
         let summaryLockTarget = isDynamicSummaryLockTarget(block)
         let isExpanded = supportsExpansion && !summaryLockTarget && persistedExpansion
@@ -3001,7 +3014,13 @@ struct AgentModeChatDetailView: View {
                         transcriptBlockExpansion[block.id] = !persistedExpansion
                         transcriptBlockDefaultExpansion[block.id] = block.defaultPresentation == .expanded
                     } label: {
-                        summary(isExpanded)
+                        HStack(spacing: 6) {
+                            Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            summary(isExpanded)
+                        }
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
@@ -3052,10 +3071,18 @@ struct AgentModeChatDetailView: View {
         )
     }
 
-    private func groupedHistorySummaryLabel(for block: AgentTranscriptRenderBlock, isExpanded: Bool) -> some View {
-        collapsedSummaryLabelContent(
-            display: collapsedSummaryDisplay(for: block.groupedHistory?.summary)
-        )
+    private func groupedHistorySummaryLabel(for block: AgentTranscriptRenderBlock, showingMessages: Bool) -> some View {
+        let summary = block.groupedHistory?.summary
+        var display = collapsedSummaryDisplay(for: summary)
+        if showingMessages, !block.rows.isEmpty {
+            // detailText can also contain the narration. Keep only tool metadata.
+            display = .init(
+                title: display.title, count: display.count,
+                detailText: display.toolGroupText ?? collapsedSummaryToolGroupText(toolSummary: summary?.toolSummary),
+                status: display.status
+            )
+        }
+        return collapsedSummaryLabelContent(display: display)
     }
 
     private func collapsedSummaryDisplay(
@@ -3202,7 +3229,7 @@ struct AgentModeChatDetailView: View {
         return labels.joined(separator: ", ")
     }
 
-    private func expandedClusterContent(block: AgentTranscriptRenderBlock, renderContext: TranscriptRenderContext) -> some View {
+    private func transcriptBlockContent(block: AgentTranscriptRenderBlock, renderContext: TranscriptRenderContext) -> some View {
         let transcript = transcriptSnapshot
         let runInteraction = runInteractionSnapshot
         let lockTargetID = transcript.presentation.metadata.dynamicSummaryLockTargetTurnID
@@ -3441,7 +3468,7 @@ struct AgentModeChatDetailView: View {
         var nextExpansion = transcriptBlockExpansion.filter { validIDs.contains($0.key) }
         var nextDefaults = transcriptBlockDefaultExpansion.filter { validIDs.contains($0.key) }
         for block in blocks {
-            guard transcriptBlockSupportsExpansion(block) else {
+            guard block.supportsActivityExpansion else {
                 nextExpansion.removeValue(forKey: block.id)
                 nextDefaults.removeValue(forKey: block.id)
                 continue
