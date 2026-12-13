@@ -3294,16 +3294,15 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         }
         // Check while Send Now still owns its original row and deferred turn. Settlement
         // rolls the row back and consumes the one-shot destination, including draft recovery.
-        let window = releasedCompletionWindow(
-            session: session, controller: controller, runID: runID, attemptID: runAttemptID,
-            threadID: threadID, stopFence: submission.stopFence ?? stopFence, submission: submission,
-            reason: reason, issuedSteer: issuedSteer, promotedQueueID: dispatchObservation?.promotedQueueID
-        )
-        if dispatchObservation?.ownsPromotedTurn == true, session.codexTurnState.completionGate?.ownerReleased == true,
-           window == nil
-        {
-            // Leave the proven unwritten input to the composer's normal non-queued settlement.
-            return .cancelled
+        let window = session.codexTurnState.completionGate.flatMap { $0.owner == session.activeRunOwnership ? $0 : nil }
+        if let window {
+            // A parked owner can still bind its own admissions. After release the
+            // listener is the only consumer: never acknowledge an unattached row.
+            guard permitsCompletionFallback(
+                window, session: session, controller: controller, runID: runID, attemptID: runAttemptID,
+                threadID: threadID, stopFence: submission.stopFence ?? stopFence, submission: submission,
+                reason: reason, issuedSteer: issuedSteer, promotedQueueID: dispatchObservation?.promotedQueueID
+            ) else { return .preDispatchRejected(message: "The input admission changed before Codex fallback.") }
         }
         if var attempt = session.oversight.pendingAutoWake, attempt.isPeriodic,
            attempt.phase == .dispatching
@@ -4761,15 +4760,16 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             && !session.stopState.isStopping(binding: session.persistentSessionBindingIdentity)
     }
 
-    private func releasedCompletionWindow(
+    private func permitsCompletionFallback(
+        _ window: CodexTurnRuntimeState.CompletionGate,
         session: AgentTabSession, controller: any CodexSessionControlling, runID: UUID, attemptID: UUID,
         threadID: String, stopFence: AgentRunStartStopFence,
         submission: AgentTabSession.CodexFallbackSubmissionContext, reason: CodexTurnFallbackDecision,
         issuedSteer: IssuedSteer?, promotedQueueID: UUID?
-    ) -> CodexTurnRuntimeState.CompletionGate? {
-        guard let window = session.codexTurnState.completionGate, window.intact, window.ownerReleased,
+    ) -> Bool {
+        guard window.intact, !window.cancelled.withLock({ $0 }),
               !Task.isCancelled, stopFence.permitsStart(of: session),
-              !session.hasActiveCodexHookGateOperation, session.codexHookGateGeneration == window.generation,
+              session.codexHookGateGeneration == window.generation,
               session.codexHookGateBindingMemo == .init(
                   controllerInstanceID: window.blocker.controllerInstanceID,
                   controllerGeneration: window.blocker.controllerGeneration
@@ -4777,51 +4777,44 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
               window.blocker.controllerInstanceID == ObjectIdentifier(controller),
               window.blocker.runAttemptID == attemptID, window.blocker.runID == runID,
               window.blocker.threadID == threadID, ownsCompletionWindow(window, session: session)
-        else { return nil }
-        // Manual origin alone can also be a fallback default. Send Now owns a deferred
-        // turn, not a manual publication, and must prove a definitive steer rejection.
-        if submission.origin == .manual || promotedQueueID != nil {
-            guard submission.origin == .manual, submission.isLocalUserInput,
-                  let row = submission.optimisticUserItemID, session.liveItemIDs.contains(row),
-                  let ticket = submission.dispatchTicket, session.codexDispatchSerialGate.isServing(ticket),
-                  !window.cancelled.withLock({ $0 }) else { return nil }
-            if let promotedQueueID {
-                guard issuedSteer != nil, submission.manualPublication == nil,
-                      session.queuedComposerDisposition(for: promotedQueueID) == .queued,
-                      session.pendingPreDispatchMaterializedUserItemIDs[promotedQueueID] == row,
-                      let owned = session.continuationOwnedQueuedTurns.first(where: { $0.id == promotedQueueID }),
-                      !owned.writeAttempted, owned.promotedAcceptance?.userItem.id == row else { return nil }
-            } else if submission.manualPublication?.anchor.id != row {
-                return nil
-            }
-            // A direct fallback has no prior write. A returning steer must prove
-            // it was issued against this exact owner and turn, not a retry target.
-            if case .activeWithoutAuthoritativeIdentity = reason {
-                guard issuedSteer == nil else { return nil }
-            } else {
-                guard let issuedSteer, issuedSteer.ticket == ticket, issuedSteer.token == window.token,
-                      issuedSteer.blocker == window.blocker else { return nil }
-            }
+        else { return false }
+        if !window.ownerReleased {
+            return !window.bindingClosed && session.codexHookGateDispatchOwnerToken == window.token
+                && session.codexHookGateCoalescedContinuations[window.waiterID] != nil
+        }
+        guard !session.hasActiveCodexHookGateOperation,
+              let row = submission.optimisticUserItemID, session.liveItemIDs.contains(row),
+              let ticket = submission.dispatchTicket, session.codexDispatchSerialGate.isServing(ticket)
+        else { return false }
+        // Direct admission has not written. A returning steer must instead prove
+        // definitive rejection on this exact turn, never a retry target.
+        if case .activeWithoutAuthoritativeIdentity = reason {
+            guard issuedSteer == nil, promotedQueueID == nil else { return false }
+        } else {
+            guard let issuedSteer, issuedSteer.ticket == ticket, issuedSteer.token == window.token,
+                  issuedSteer.blocker == window.blocker else { return false }
+        }
+        if let promotedQueueID {
+            guard submission.origin == .manual, submission.isLocalUserInput, submission.manualPublication == nil,
+                  session.queuedComposerDisposition(for: promotedQueueID) == .queued,
+                  session.pendingPreDispatchMaterializedUserItemIDs[promotedQueueID] == row,
+                  let owned = session.continuationOwnedQueuedTurns.first(where: { $0.id == promotedQueueID }),
+                  !owned.writeAttempted, owned.promotedAcceptance?.userItem.id == row else { return false }
+        } else if submission.origin == .manual {
+            guard submission.isLocalUserInput, submission.manualPublication?.anchor.id == row else { return false }
         }
         guard let head = session.codexFallbackQueue.first else {
-            // Cancellation explains the missing head, not permission to send. Only
-            // the independently issued steer of this exact turn can still join it.
-            guard !window.bindingClosed, window.selection == nil, window.cancelledLastAdmission,
-                  !window.cancelled.withLock({ $0 }), session.codexFallbackSuccessorRetryTask == nil,
-                  let issuedSteer, issuedSteer.token == window.token, issuedSteer.blocker == window.blocker,
-                  session.codexDispatchSerialGate.isServing(issuedSteer.ticket)
-            else { return nil }
-            return window
+            // Cancellation explains the missing predecessor, not this input's admission.
+            return !window.bindingClosed && window.selection == nil && window.cancelledLastAdmission
+                && session.codexFallbackSuccessorRetryTask == nil
         }
-        guard head.stopFence?.permitsStart(of: session) == true else { return nil }
         if let publication = window.selection {
-            guard publication.owner == window.owner, head == publication.head,
-                  head.state == .eligibleForSuccessor(completedTurnID: window.blocker.turnID),
-                  Self.follows(head, blocker: window.blocker) else { return nil }
-        } else if window.bindingClosed || !ownsCompletionEntry(head, window: window, session: session) {
-            return nil
+            return publication.owner == window.owner && head == publication.head
+                && head.stopFence?.permitsStart(of: session) == true
+                && head.state == .eligibleForSuccessor(completedTurnID: window.blocker.turnID)
+                && Self.follows(head, blocker: window.blocker)
         }
-        return window
+        return !window.bindingClosed && ownsCompletionEntry(head, window: window, session: session)
     }
 
     private func ownsCompletionEntry(
@@ -10083,7 +10076,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             if isSelfNote {
                 return .preDispatchRejected(message: "Codex did not queue the continuation note.")
             }
-            return enqueueCodexFallback(
+            let fallback = enqueueCodexFallback(
                 session: session,
                 context: fallbackContext,
                 text: text,
@@ -10098,6 +10091,8 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                 dispatchObservation: resolvedDispatchObservation,
                 issuedSteer: steerRetry == .none && steerError.definitivelyRejectsInput ? issuedSteer : nil
             )
+            if case .preDispatchRejected = fallback { return settleRefusal(fallback) }
+            return fallback
         } catch {
             // A final input proof can suspend after this send's preparation. The same object,
             // binding, run and controller may now belong to a successor writer. No originating
