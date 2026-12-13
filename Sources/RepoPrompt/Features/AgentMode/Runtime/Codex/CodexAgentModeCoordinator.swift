@@ -3000,29 +3000,40 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
               session.codexControllerGeneration == prior.controllerGeneration,
               session.codexConversationID == prior.threadID else { return }
 
-        if let current = session.codexAuthoritativeActiveTurn {
-            guard session.activeRunOwnership == ownership, authoritativeCodexTurnIsCurrent(prior, session: session) else { return }
-            if current == prior, session.codexPendingSteerLifecycleReconciliation == retry {
-                session.codexPendingSteerLifecycleReconciliation = acceptedTurnID == prior.turnID ? nil : .init(
-                    priorIdentity: prior, acceptedDispatchTurnID: acceptedTurnID
-                )
-            } else {
-                guard session.codexPendingSteerLifecycleReconciliation == nil,
-                      acceptedTurnID == retry.acceptedDispatchTurnID, current.turnID == acceptedTurnID,
-                      current.turnKind == prior.turnKind, authoritativeCodexTurnIsCurrent(current, session: session) else { return }
-            }
-        } else {
-            guard session.activeRunOwnership == nil, session.codexAnonymousActiveTurn == nil,
-                  session.codexPendingSteerLifecycleReconciliation == nil,
-                  acceptedTurnID == retry.acceptedDispatchTurnID,
-                  let terminal = session.lastTerminalCommitRevision, terminal.ownership == ownership,
-                  terminal.expectedRunID == prior.runID, terminal.terminalState == .completed else { return }
+        func ownsActiveAttempt() -> Bool {
+            session.activeRunOwnership == ownership && authoritativeCodexTurnIsCurrent(prior, session: session)
         }
-        guard acceptedTurnID != prior.turnID else { return }
-        // Do not re-arm a consumed marker or clear a successor's state after suspension.
-        _ = await controller.prepareLifecycleAuthorityReconciliationAfterAcceptedMismatch(
-            expectedCurrentTurnID: prior.turnID, acceptedDispatchTurnID: acceptedTurnID
-        )
+        guard let current = session.codexAuthoritativeActiveTurn else {
+            // A binding transition can block terminal publication after completion already
+            // consumed the marker. Only the controller's exact completion can retire authority.
+            let terminal = session.lastTerminalCommitRevision
+            let ownsTerminal = session.activeRunOwnership == nil && terminal?.ownership == ownership
+                && terminal?.expectedRunID == prior.runID
+            guard ownsActiveAttempt() || ownsTerminal, session.codexAnonymousActiveTurn == nil,
+                  session.codexPendingSteerLifecycleReconciliation == nil else { return }
+            _ = await controller.reconcileAcceptedSteerRetry(
+                threadID: prior.threadID, prior: prior.turnID, accepted: acceptedTurnID, completionOnly: true
+            )
+            return
+        }
+        guard ownsActiveAttempt(), authoritativeCodexTurnIsCurrent(current, session: session), current.turnKind == prior.turnKind else { return }
+        if current == prior {
+            guard session.codexPendingSteerLifecycleReconciliation == retry else { return }
+        } else {
+            guard current.turnID == retry.acceptedDispatchTurnID, session.codexPendingSteerLifecycleReconciliation == nil else { return }
+        }
+        // The provisional target may already have started in the session. The native
+        // observation is still relative to the original turn, not that provisional target.
+        let marker = AgentTabSession.CodexPendingSteerLifecycleReconciliation(priorIdentity: current, acceptedDispatchTurnID: acceptedTurnID)
+        session.codexPendingSteerLifecycleReconciliation = current.turnID == acceptedTurnID ? nil : marker
+        guard acceptedTurnID != prior.turnID,
+              let evidence = await controller.reconcileAcceptedSteerRetry(
+                  threadID: prior.threadID, prior: prior.turnID, accepted: acceptedTurnID, completionOnly: false
+              ),
+              writerReceipt.disposition(for: session) != .claimLost, ownsActiveAttempt(),
+              session.codexAuthoritativeActiveTurn == current,
+              session.codexPendingSteerLifecycleReconciliation == marker else { return }
+        await applyCodexTurnLifecycle(evidence, turnID: acceptedTurnID, session: session, sourceController: controller, dispatchedOnEventTask: false)
     }
 
     private func codexFallbackBlockingTurn(
@@ -11039,6 +11050,58 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             )
             enqueueCommandExecutionRunningUpdate(runningUpdate, session: session)
         case let .turnStarted(turnID):
+            await applyCodexTurnLifecycle(.started, turnID: turnID, session: session, sourceController: sourceController, dispatchedOnEventTask: dispatchedOnEventTask)
+        case let .turnCompleted(turnID, status, failure):
+            await applyCodexTurnLifecycle(.completed(status, failure), turnID: turnID, session: session, sourceController: sourceController, dispatchedOnEventTask: dispatchedOnEventTask)
+        case .contextCompacted:
+            markCodexContextCompacted(session)
+        case let .livenessActivity(activity):
+            guard session.runState.isActive else { return }
+            if !activity.activeFlags.isEmpty {
+                reconcileCodexReportedWaitingFlags(activity.activeFlags, session: session)
+            }
+            if activity.kind == .threadStatusChanged,
+               activity.activeFlags.isEmpty,
+               session.runningStatusSource == .transport
+            {
+                setRunningStatus("Codex is active…", source: .transport, session: session, urgent: true)
+            }
+            presentationRuntime.setAgentRunActive(session, isActive: true)
+            presentationRuntime.requestUIRefresh(for: session, scope: .runtimeMetrics)
+        case let .errorNotification(notification):
+            let willRetry: Bool
+            if let structuredWillRetry = notification.willRetry {
+                willRetry = structuredWillRetry
+            } else {
+                willRetry = Self.isRetriableStreamErrorMessage(notification.message)
+                recordCodexRetryHeuristicFallback(session: session, message: notification.message)
+            }
+            await handleCodexErrorEvent(
+                notification.message, willRetry: willRetry, session: session, sourceController: sourceController,
+                cancelEventTask: !dispatchedOnEventTask,
+                isCapacityRetry: Self.isCodexCapacityRetryNotification(notification),
+                notificationTurnID: notification.turnID
+            )
+        case let .error(message):
+            let willRetry = Self.isRetriableStreamErrorMessage(message)
+            recordCodexRetryHeuristicFallback(session: session, message: message)
+            await handleCodexErrorEvent(
+                message, willRetry: willRetry, session: session, sourceController: sourceController,
+                cancelEventTask: !dispatchedOnEventTask
+            )
+        case let .system(message):
+            let systemItem = AgentChatItem.system(message, sequenceIndex: session.nextSequenceIndex)
+            session.appendItem(systemItem)
+            presentationRuntime.requestUIRefresh(for: session)
+        }
+    }
+
+    private func applyCodexTurnLifecycle(
+        _ evidence: CodexNativeSessionController.SteerLifecycleEvidence, turnID: String?, session: AgentTabSession,
+        sourceController: (any CodexSessionControlling)?, dispatchedOnEventTask: Bool
+    ) async {
+        switch evidence {
+        case .started:
             cancelCodexIdleShutdown(for: session.tabID)
             clearStaleCodexPendingInteractionsForNewTurn(turnID, session: session)
             guard let turnKind = installAuthoritativeCodexTurnForStart(
@@ -11061,7 +11124,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             }
             presentationRuntime.setAgentRunActive(session, isActive: true)
             presentationRuntime.requestUIRefresh(for: session, urgent: true)
-        case let .turnCompleted(turnID, status, failure):
+        case let .completed(status, failure):
             let completionOwnership = session.activeRunOwnership
             if bufferCodexTurnCompletionDuringReattachIfNeeded(
                 turnID: turnID,
@@ -11158,46 +11221,6 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                 expectedOwnership: completionOwnership
             )
             AgentModeViewModel.logCodexDebug("[AgentModeVM][CodexUI] turnCompleted turnID=\(turnID ?? "nil") status=\(status) items=\(session.items.count) runState=\(session.runState)")
-        case .contextCompacted:
-            markCodexContextCompacted(session)
-        case let .livenessActivity(activity):
-            guard session.runState.isActive else { return }
-            if !activity.activeFlags.isEmpty {
-                reconcileCodexReportedWaitingFlags(activity.activeFlags, session: session)
-            }
-            if activity.kind == .threadStatusChanged,
-               activity.activeFlags.isEmpty,
-               session.runningStatusSource == .transport
-            {
-                setRunningStatus("Codex is active…", source: .transport, session: session, urgent: true)
-            }
-            presentationRuntime.setAgentRunActive(session, isActive: true)
-            presentationRuntime.requestUIRefresh(for: session, scope: .runtimeMetrics)
-        case let .errorNotification(notification):
-            let willRetry: Bool
-            if let structuredWillRetry = notification.willRetry {
-                willRetry = structuredWillRetry
-            } else {
-                willRetry = Self.isRetriableStreamErrorMessage(notification.message)
-                recordCodexRetryHeuristicFallback(session: session, message: notification.message)
-            }
-            await handleCodexErrorEvent(
-                notification.message, willRetry: willRetry, session: session, sourceController: sourceController,
-                cancelEventTask: !dispatchedOnEventTask,
-                isCapacityRetry: Self.isCodexCapacityRetryNotification(notification),
-                notificationTurnID: notification.turnID
-            )
-        case let .error(message):
-            let willRetry = Self.isRetriableStreamErrorMessage(message)
-            recordCodexRetryHeuristicFallback(session: session, message: message)
-            await handleCodexErrorEvent(
-                message, willRetry: willRetry, session: session, sourceController: sourceController,
-                cancelEventTask: !dispatchedOnEventTask
-            )
-        case let .system(message):
-            let systemItem = AgentChatItem.system(message, sequenceIndex: session.nextSequenceIndex)
-            session.appendItem(systemItem)
-            presentationRuntime.requestUIRefresh(for: session)
         }
     }
 
