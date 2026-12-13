@@ -4006,6 +4006,15 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             session.runState = .failed
             presentationRuntime.setAgentRunActive(session, isActive: false)
         }
+        // The pending failure fenced postCommit repair. Recheck only after the
+        // original settlement (including draft restoration) and its callbacks.
+        // A reset that consumed the receipt already returned above.
+        let revision = session.lastTerminalCommitRevision
+        defer {
+            if let failed, let revision, ownsPublication(failed, revision: revision, session: session) {
+                codexRepairSessionLinkCatalogIfQuiescent(for: session)
+            }
+        }
         if restoresFailedEntry {
             abandonCodexFallbackQueue(
                 session: session,
@@ -7310,6 +7319,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             && !hasPendingCodexInteraction(for: session)
             && session.codexFallbackQueue.isEmpty
             && session.codexFallbackDispatchInFlight == nil
+            && session.codexTurnState.finalizingFallbackFailure == nil
             && session.codexFallbackHookGateOwnerBlocker == nil
             && !session.oversight.pendingAutoWakeOwnsTransportBoundary
     }
