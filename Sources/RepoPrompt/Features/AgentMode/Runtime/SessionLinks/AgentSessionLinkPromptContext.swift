@@ -1538,6 +1538,32 @@ final class AgentSessionLinkOutboundPromptClaimStore {
         states[claim.observerSessionID]?.pending[claim.dispatchID] == claim
     }
 
+    /// A rejected write has no acceptance revision. Check its existing reservation without
+    /// rendering a replacement or harvesting inputs that arrived during the RPC.
+    func canRetryPendingClaim(_ claim: AgentSessionLinkOutboundPromptClaim, context: AgentSessionLinkPromptContext) -> Bool {
+        guard let state = states[claim.observerSessionID], state.epochIdentity == context.epoch,
+              state.epochToken == claim.epochToken, isPending(claim),
+              context.inventory.observerSessionID == claim.observerSessionID else { return false }
+        if let membership = claim.membership,
+           membership.linkSetRevision != context.inventory.linkSetRevision || membership.hasLinks != !context.inventory.isEmpty
+        { return false }
+        if let queue = claim.passiveQueue {
+            guard let snapshot = Self.deliverablePassiveBatch(context.passiveNotices, epoch: context.epoch, inventory: context.inventory),
+                  snapshot.queueEpoch == queue.queueEpoch else { return false }
+            // A newer correction may advance a status in place. Preserve the original
+            // receipt (not the newer edge) only while those exact lanes remain pending.
+            if snapshot.queueRevision != queue.queueRevision {
+                guard let passive = claim.passive, !passive.includesUnattributedOverflow,
+                      passive.receipt.deliveredAttentionOccurrences.isEmpty,
+                      passive.receipt.deliveredOverseerMessageOccurrences.isEmpty else { return false }
+                return passive.receipt.deliveredStatuses.allSatisfy { delivered in
+                    snapshot.entries.contains { $0.reference == delivered.reference && $0.targetEndpoint == delivered.targetEndpoint }
+                }
+            }
+        }
+        return true
+    }
+
     /// Optional-returning form for the dispatches that cannot fail closed.
     ///
     /// Every ordinary provider dispatch treats "nothing owed" and "could not render" identically, so

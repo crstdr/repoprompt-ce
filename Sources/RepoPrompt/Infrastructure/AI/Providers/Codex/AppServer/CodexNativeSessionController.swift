@@ -193,6 +193,10 @@ protocol CodexSessionControlling: AnyObject {
         expectedCurrentTurnID: String,
         acceptedDispatchTurnID: String
     ) async -> Bool
+    var steerObservations: CodexNativeSessionController.SteerObservations? { get }
+    func reconcileAcceptedSteerRetry(
+        threadID: String, prior: String, accepted: String, completionOnly: Bool
+    ) async -> CodexNativeSessionController.SteerLifecycleEvidence?
     func interruptUserTurn(expectedTurnID: String) async throws -> CodexTurnInterruptReceipt
     func interruptUserTurn(expectedThreadID: String, expectedTurnID: String, answering receipt: CodexServerRequestReceipt) async throws -> CodexTurnInterruptReceipt
     func reconcileAndInterruptCurrentTurn() async throws -> CodexTurnInterruptReceipt
@@ -917,19 +921,93 @@ final class CodexNativeSessionController {
         }
     }
 
-    private struct LifecycleAuthorityReconciliationLineage: Equatable {
+    fileprivate struct LifecycleAuthorityReconciliationLineage: Equatable {
+        let threadID: String
         let expectedCurrentTurnID: String
         let acceptedDispatchTurnID: String
     }
 
-    private enum LifecycleAuthorityObservationKind: Equatable {
+    enum SteerLifecycleEvidence {
         case started
-        case completed
+        case completed(TurnStatus, TurnFailure?)
+
+        var isCompletion: Bool {
+            if case .completed = self { return true }
+            return false
+        }
     }
 
-    private struct LifecycleAuthorityObservation: Equatable {
+    fileprivate struct LifecycleAuthorityObservation {
         let lineage: LifecycleAuthorityReconciliationLineage
-        let kind: LifecycleAuthorityObservationKind
+        let kind: SteerLifecycleEvidence
+        var producerID: UUID?
+        var rejectedByApp = false
+    }
+
+    /// The native event mutex owns lifecycle transitions. This leaf lock protects only
+    /// the eight observations shared with the app consumer; never call out while held.
+    final class SteerObservations: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [LifecycleAuthorityObservation] = []
+        private var producer: (id: UUID, thread: String, prior: String, generation: UUID, run: UUID?, attempt: UUID)?
+
+        func begin(thread: String, prior: String, generation: UUID, run: UUID?, attempt: UUID) -> UUID {
+            let id = UUID()
+            lock.withLock { producer = (id, thread, prior, generation, run, attempt) }
+            return id
+        }
+
+        func end(_ id: UUID) {
+            lock.withLock {
+                if producer?.id == id { producer = nil }
+            }
+        }
+
+        func noteRejection(thread: String, turn: String, completion: Bool, generation: UUID, run: UUID?, attempt: UUID) {
+            lock.withLock {
+                guard let producer, producer.thread == thread, producer.generation == generation,
+                      producer.run == run, producer.attempt == attempt,
+                      let index = entries.lastIndex(where: {
+                          $0.producerID == producer.id && $0.lineage.threadID == thread
+                              && $0.lineage.expectedCurrentTurnID == producer.prior && $0.lineage.acceptedDispatchTurnID == turn
+                              && $0.kind.isCompletion == completion
+                      }) else { return }
+                entries[index].rejectedByApp = true
+            }
+        }
+
+        func takeRejection(_ id: UUID, accepted: String) -> SteerLifecycleEvidence? {
+            lock.withLock {
+                guard producer?.id == id else { return nil }
+                producer = nil
+                return entries.last { $0.producerID == id && $0.rejectedByApp && $0.lineage.acceptedDispatchTurnID == accepted }?.kind
+            }
+        }
+
+        fileprivate func record(_ observation: LifecycleAuthorityObservation) {
+            lock.withLock {
+                // Preserve the first admitted terminal and its payload across duplicates.
+                if entries.contains(where: { $0.lineage == observation.lineage && $0.kind.isCompletion }) { return }
+                if !observation.kind.isCompletion, let index = entries.firstIndex(where: { $0.lineage == observation.lineage }) {
+                    // A fresh start can belong to a later send. Keep same-send consumption
+                    // evidence, but never inherit a predecessor's rejection stamp.
+                    guard let producer, entries[index].producerID != producer.id else { return }
+                    entries.remove(at: index)
+                }
+                var entry = observation
+                entry.producerID = producer?.id
+                entries.append(entry)
+                if entries.count > 8 { entries.removeFirst() }
+            }
+        }
+
+        fileprivate func latest(_ lineage: LifecycleAuthorityReconciliationLineage) -> LifecycleAuthorityObservation? {
+            lock.withLock { entries.last { $0.lineage == lineage } }
+        }
+
+        fileprivate func clear() {
+            lock.withLock { entries.removeAll(keepingCapacity: true) }
+        }
     }
 
     private struct ThreadBindingContext {
@@ -976,12 +1054,22 @@ final class CodexNativeSessionController {
     }
 
     private var routingCurrentTurnID: String?
-    private var authoritativeLifecycleTurnID: String?
+    private var authoritativeLifecycleTurnID: String? {
+        didSet {
+            // Every buffered observation is relative to the previous authoritative turn.
+            if oldValue != authoritativeLifecycleTurnID { lifecycleAuthorityObservations.clear() }
+        }
+    }
+
     private var activeTurnIDs: Set<String> = []
     private var activeTurnOrder: [String] = []
     private var activeTurnIDsWithObservedActivity: Set<String> = []
     private var pendingLifecycleAuthorityReconciliation: LifecycleAuthorityReconciliationLineage?
-    private var lifecycleAuthorityObservations: [LifecycleAuthorityObservation] = []
+    private let lifecycleAuthorityObservations = SteerObservations()
+    var steerObservations: SteerObservations? {
+        lifecycleAuthorityObservations
+    }
+
     private var assistantEmittedTextByTurnID: [String: AssistantEmittedTextState] = [:]
     private var completedCanonicalItemScopes: Set<ItemScope> = []
     private var completedCanonicalItemScopeOrder: [ItemScope] = []
@@ -2611,28 +2699,38 @@ final class CodexNativeSessionController {
         else {
             return false
         }
+        return await prepareSteerLifecycle(
+            thread: nil, prior: expectedCurrentTurnID, accepted: acceptedDispatchTurnID, completionOnly: false
+        ).prepared
+    }
+
+    func reconcileAcceptedSteerRetry(
+        threadID: String, prior: String, accepted: String, completionOnly: Bool
+    ) async -> SteerLifecycleEvidence? {
+        await prepareSteerLifecycle(thread: threadID, prior: prior, accepted: accepted, completionOnly: completionOnly).evidence
+    }
+
+    private func prepareSteerLifecycle(
+        thread: String?, prior: String, accepted: String, completionOnly: Bool
+    ) async -> (prepared: Bool, evidence: SteerLifecycleEvidence?) {
         do {
             return try await eventHandlingMutex.withLock {
-                if authoritativeLifecycleTurnID == acceptedDispatchTurnID {
-                    return true
-                }
-                guard authoritativeLifecycleTurnID == expectedCurrentTurnID else {
-                    return false
-                }
+                guard let threadID, thread == nil || threadID == thread, prior != accepted else { return (false, nil) }
+                if authoritativeLifecycleTurnID == accepted { return (true, nil) }
+                guard authoritativeLifecycleTurnID == prior else { return (false, nil) }
                 let lineage = LifecycleAuthorityReconciliationLineage(
-                    expectedCurrentTurnID: expectedCurrentTurnID,
-                    acceptedDispatchTurnID: acceptedDispatchTurnID
+                    threadID: threadID, expectedCurrentTurnID: prior, acceptedDispatchTurnID: accepted
                 )
+                let observation = lifecycleAuthorityObservations.latest(lineage)
+                // A local terminal is not a provider completion. Never arm a future rebind
+                // when the caller only has authority to retire a buffered completion.
+                guard !completionOnly || observation?.kind.isCompletion == true else { return (false, nil) }
                 pendingLifecycleAuthorityReconciliation = lineage
-                if let observation = lifecycleAuthorityObservations.last(where: {
-                    $0.lineage == lineage
-                }) {
-                    applyLifecycleAuthorityReconciliation(observation)
-                }
-                return true
+                if let observation { applyLifecycleAuthorityReconciliation(observation) }
+                return (true, observation?.kind)
             }
         } catch {
-            return false
+            return (false, nil)
         }
     }
 
@@ -3995,23 +4093,19 @@ final class CodexNativeSessionController {
 
     private func recordLifecycleAuthorityObservation(
         turnID: String,
-        kind: LifecycleAuthorityObservationKind
+        kind: SteerLifecycleEvidence
     ) {
-        guard let authoritativeLifecycleTurnID,
+        guard let threadID, let authoritativeLifecycleTurnID,
               authoritativeLifecycleTurnID != turnID
         else {
             return
         }
         let lineage = LifecycleAuthorityReconciliationLineage(
-            expectedCurrentTurnID: authoritativeLifecycleTurnID,
+            threadID: threadID, expectedCurrentTurnID: authoritativeLifecycleTurnID,
             acceptedDispatchTurnID: turnID
         )
         let observation = LifecycleAuthorityObservation(lineage: lineage, kind: kind)
-        lifecycleAuthorityObservations.removeAll(where: { $0 == observation })
-        lifecycleAuthorityObservations.append(observation)
-        if lifecycleAuthorityObservations.count > 8 {
-            lifecycleAuthorityObservations.removeFirst(lifecycleAuthorityObservations.count - 8)
-        }
+        lifecycleAuthorityObservations.record(observation)
         if pendingLifecycleAuthorityReconciliation == lineage {
             applyLifecycleAuthorityReconciliation(observation)
         }
@@ -4041,7 +4135,6 @@ final class CodexNativeSessionController {
             authoritativeLifecycleTurnID = nil
         }
         pendingLifecycleAuthorityReconciliation = nil
-        lifecycleAuthorityObservations.removeAll(where: { $0.lineage == lineage })
     }
 
     private func handleNotification(_ notification: CodexAppServerClient.Notification) async {
@@ -4199,7 +4292,12 @@ final class CodexNativeSessionController {
                 )
             }
             if let turnID {
-                recordLifecycleAuthorityObservation(turnID: turnID, kind: .completed)
+                if acceptedCompletion {
+                    // Only emitted completions are evidence. Keep the failure message needed
+                    // for settlement, not the provider's diagnostic payloads.
+                    let failure = selectedFailure.map { TurnFailure(message: $0.message) }
+                    recordLifecycleAuthorityObservation(turnID: turnID, kind: .completed(status, failure))
+                }
                 unregisterActiveTurn(turnID)
                 if authoritativeLifecycleTurnID == turnID {
                     authoritativeLifecycleTurnID = nil
@@ -5316,7 +5414,7 @@ final class CodexNativeSessionController {
             activeTurnIDs = Set([authoritativeTurnID, routingTurnID].compactMap(\.self))
             activeTurnOrder = [authoritativeTurnID, routingTurnID].compactMap(\.self)
             pendingLifecycleAuthorityReconciliation = nil
-            lifecycleAuthorityObservations.removeAll()
+            lifecycleAuthorityObservations.clear()
             assistantEmittedTextByTurnID.removeAll(keepingCapacity: true)
             completedCanonicalItemScopes.removeAll(keepingCapacity: true)
             completedCanonicalItemScopeOrder.removeAll(keepingCapacity: true)
@@ -10108,6 +10206,10 @@ enum CodexSessionControllerError: LocalizedError {
 }
 
 extension CodexSessionControlling {
+    var steerObservations: CodexNativeSessionController.SteerObservations? {
+        nil
+    }
+
     func acknowledgePendingTurnFailure(
         turnID _: String?,
         failure _: CodexNativeSessionController.TurnFailure
@@ -10124,6 +10226,17 @@ extension CodexSessionControlling {
         acceptedDispatchTurnID _: String
     ) async -> Bool {
         true
+    }
+
+    func reconcileAcceptedSteerRetry(
+        threadID _: String, prior: String, accepted: String, completionOnly: Bool
+    ) async -> CodexNativeSessionController.SteerLifecycleEvidence? {
+        if !completionOnly {
+            _ = await prepareLifecycleAuthorityReconciliationAfterAcceptedMismatch(
+                expectedCurrentTurnID: prior, acceptedDispatchTurnID: accepted
+            )
+        }
+        return nil
     }
 
     func readThreadSnapshot(

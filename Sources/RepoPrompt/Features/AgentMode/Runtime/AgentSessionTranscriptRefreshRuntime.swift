@@ -21,6 +21,15 @@ enum AgentSessionTranscriptRefreshRuntime {
         let shouldRefreshPresentation: Bool
     }
 
+    /// An active save can rebuild the row without its transient provider envelope. Match
+    /// the entire persisted request before touching either the live row or the saved seed.
+    static func discardUndispatchedRequest(_ original: AgentChatItem, from session: AgentTabSession) -> Bool {
+        guard original.kind == .user, let live = session.items.first(where: { $0.id == original.id }),
+              live.kind == .user, AgentTranscriptRequestAnchor(from: live) == AgentTranscriptRequestAnchor(from: original),
+              live.dispatchedProviderText == nil || live.dispatchedProviderText == original.dispatchedProviderText else { return false }
+        return discardUndispatchedRequest(original.id, from: session)
+    }
+
     /// A proven-unsent request is not a historical turn. Remove its full-detail seed before
     /// source removal notifies presentation; otherwise the rebuild can consume a later turn
     /// as the missing request's replacement and retain that later turn a second time.
