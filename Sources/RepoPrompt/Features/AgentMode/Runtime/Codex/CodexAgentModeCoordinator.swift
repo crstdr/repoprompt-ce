@@ -3313,6 +3313,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                 stopFence: submission.stopFence ?? stopFence,
                 externalInputFence: externalInputFence,
                 payload: deferredPromotion.map { .deferredLocalComposer($0, materializedUserItemID: nil) }
+                    ?? .materialized(optimisticUserItemID: submission.optimisticUserItemID, manualPublication: submission.manualPublication)
             )
             detachCodexFallbackAttachmentReservation(attachmentReservationID, session: session)
             session.codexFallbackQueue.append(entry)
@@ -4084,13 +4085,15 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         }
         guard let owner = session.activeRunOwnership,
               session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: entry.originRunID),
-              entry.state == .queued, session.codexConversationID == entry.originThreadID,
+              session.codexConversationID == entry.originThreadID,
               session.codexController.map(ObjectIdentifier.init) == entry.originControllerInstanceID,
               session.codexControllerGeneration == entry.originControllerGeneration else { return false }
         if let blocker = entry.blockingTurn {
+            // The quiet observation flush can suspend after eligibility but before revision staging.
             return blocker.runAttemptID == owner.attemptID && Self.follows(entry, blocker: blocker)
+                && (entry.state == .queued || entry.state == .eligibleForSuccessor(completedTurnID: blocker.turnID))
         }
-        return entry.originRunAttemptID == owner.attemptID
+        return entry.state == .queued && entry.originRunAttemptID == owner.attemptID
     }
 
     /// Before the first lifecycle start, a successor has a new active attempt but
@@ -4122,14 +4125,20 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         let batch = queued + others
         let queueCounts = Dictionary(batch.map { ($0.id, 1) }, uniquingKeysWith: +)
         let rowCounts = Dictionary(batch.compactMap(\.optimisticUserItemID).map { ($0, 1) }, uniquingKeysWith: +)
-        var unwritten: [UUID: (providerText: String, manualDraft: String?)] = [:]
+        var unwritten: [UUID: AgentSessionTranscriptRefreshRuntime.UndispatchedRequest] = [:]
         for entry in queued {
             guard let id = entry.optimisticUserItemID, ids.contains(id),
                   queueCounts[entry.id] == 1, rowCounts[id] == 1,
                   !entry.writeAttempted, !session.isQueuedComposerWriteAttempted(id: entry.id),
                   captured || ownsFallback(entry, terminalBlocker: terminalBlocker, session: session) else { continue }
-            let manualDraft: String? = if case .manual = entry.origin { entry.draftText } else { nil }
-            unwritten[id] = (entry.providerText, manualDraft)
+            switch entry.origin {
+            case .manual:
+                guard case let .materialized(_, publication?) = entry.payload, publication.anchor.id == id else { continue }
+                unwritten[id] = .manual(publication)
+            case .mcp:
+                guard case .materialized(_, nil) = entry.payload else { continue }
+                unwritten[id] = .managed(entry.providerText)
+            }
         }
         // A rejected steer can precede a queued fallback. A write of the fallback itself
         // or acceptance on any path contradicts withdrawal, even if the queue flag is stale.
@@ -4141,7 +4150,11 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         AgentSessionTranscriptRefreshRuntime.discardUndispatchedRequests(unwritten, from: session)
         // Local restoration has its own notice. A transcript conflict prevents
         // removal, not reporting the known cancellation of a managed request.
-        return (ids, unwritten.values.contains { $0.manualDraft == nil })
+        let cancelled = unwritten.values.contains { request in
+            if case .managed = request { return true }
+            return false
+        }
+        return (ids, cancelled)
     }
 
     private func abandonCodexFallbackQueue(

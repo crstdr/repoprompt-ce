@@ -43,24 +43,62 @@ enum AgentSessionTranscriptRefreshRuntime {
         return removed != nil
     }
 
-    /// Controlled input may have no attribution or envelope. A materialized manual
-    /// request also has its original draft, distinct from augmented provider text.
-    static func discardUndispatchedRequests(
-        _ unwritten: [UUID: (providerText: String, manualDraft: String?)], from session: AgentTabSession
-    ) {
+    /// One immutable publication shared by the submission, queue and frozen cohort.
+    /// Neither restoration text nor the augmented transport is the original bubble.
+    final class ManualPublication: Equatable, Sendable {
+        let anchor: AgentTranscriptRequestAnchor
+        private let envelope: String?
+        private let canSettleOrigin: Bool
+
+        init?(original: AgentChatItem, published: AgentChatItem?, localCandidate: UUID?) {
+            guard original.kind == .user, !original.hasNonLocalProvenance,
+                  let published, published.kind == .user, published.id == original.id,
+                  published.dispatchedProviderText == nil || published.dispatchedProviderText == original.dispatchedProviderText else { return nil }
+            let anchor = AgentTranscriptRequestAnchor(from: original)
+            guard AgentTranscriptRequestAnchor(from: published) == anchor else { return nil }
+            self.anchor = anchor
+            envelope = original.dispatchedProviderText
+            canSettleOrigin = localCandidate != nil && anchor.userInputOrigin == nil
+        }
+
+        static func == (lhs: ManualPublication, rhs: ManualPublication) -> Bool {
+            lhs === rhs
+        }
+
+        func matches(_ item: AgentChatItem) -> Bool {
+            guard item.dispatchedProviderText == nil || item.dispatchedProviderText == envelope else { return false }
+            var live = AgentTranscriptRequestAnchor(from: item)
+            // The registered producer settles after enqueue, sometimes after a save.
+            if canSettleOrigin, live.userInputOrigin == .localComposer { live.userInputOrigin = nil }
+            return live == anchor
+        }
+    }
+
+    enum UndispatchedRequest {
+        case manual(ManualPublication)
+        case managed(String)
+
+        func matches(_ item: AgentChatItem) -> Bool {
+            switch self {
+            case let .manual(publication):
+                publication.matches(item)
+            case let .managed(providerText):
+                // Controlled input may have no attribution or transient envelope.
+                (item.crossSessionAttribution == nil || item.externalInputMetadata == nil)
+                    && (item.hasNonLocalProvenance || item.text == providerText)
+                    && (item.dispatchedProviderText == nil || item.dispatchedProviderText == providerText)
+            }
+        }
+    }
+
+    static func discardUndispatchedRequests(_ unwritten: [UUID: UndispatchedRequest], from session: AgentTabSession) {
         guard !unwritten.isEmpty else { return }
         var seen = Set<UUID>()
         var eligible = Set(unwritten.keys)
         var positions: [UUID: Int] = [:]
         for (index, item) in session.items.enumerated() {
             guard let payload = unwritten[item.id] else { continue }
-            let attributed = item.crossSessionAttribution != nil || item.externalInputMetadata != nil
-            guard seen.insert(item.id).inserted, item.kind == .user,
-                  item.crossSessionAttribution == nil || item.externalInputMetadata == nil,
-                  !attributed || payload.manualDraft == nil,
-                  attributed || item.text == payload.providerText || item.text == payload.manualDraft,
-                  item.dispatchedProviderText == nil || item.dispatchedProviderText == payload.providerText
-            else {
+            guard seen.insert(item.id).inserted, item.kind == .user, payload.matches(item) else {
                 eligible.remove(item.id)
                 continue
             }
@@ -70,12 +108,14 @@ enum AgentSessionTranscriptRefreshRuntime {
         seen.removeAll(keepingCapacity: true)
         for turn in session.transcript.turns {
             guard let seed = turn.request, eligible.contains(seed.id) else { continue }
-            guard seen.insert(seed.id).inserted, turn.retentionTier == .full,
-                  let index = positions[seed.id], seed == AgentTranscriptRequestAnchor(from: session.items[index])
-            else {
+            guard seen.insert(seed.id).inserted, turn.retentionTier == .full, let index = positions[seed.id] else {
                 eligible.remove(seed.id)
                 continue
             }
+            // A pre-settlement seed may lag a proven local origin, never lead it.
+            if seed == AgentTranscriptRequestAnchor(from: session.items[index]) { continue }
+            if case let .manual(publication) = unwritten[seed.id], seed == publication.anchor { continue }
+            eligible.remove(seed.id)
         }
         guard !eligible.isEmpty else { return }
         // Publish the whole withdrawal together: an intermediate refresh can recreate a

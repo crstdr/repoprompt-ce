@@ -172,6 +172,7 @@ final class CodexTurnRuntimeState {
         /// Explicit composer provenance; absent/internal contexts never inherit companion access.
         var isLocalUserInput: Bool = false
         var externalInputFence: AgentProviderLaunchInput.DispatchFence?
+        var manualPublication: AgentSessionTranscriptRefreshRuntime.ManualPublication?
     }
 
     struct FallbackBlockingTurn: Equatable {
@@ -197,7 +198,7 @@ final class CodexTurnRuntimeState {
     }
 
     enum FallbackEntryPayload: Equatable {
-        case materialized(optimisticUserItemID: UUID?)
+        case materialized(optimisticUserItemID: UUID?, manualPublication: AgentSessionTranscriptRefreshRuntime.ManualPublication? = nil)
         case deferredLocalComposer(AgentQueuedComposerTurn, materializedUserItemID: UUID?)
     }
 
@@ -230,7 +231,7 @@ final class CodexTurnRuntimeState {
         /// Live user-item identity for both pre-materialized entries and deferred entries once materialized.
         var optimisticUserItemID: UUID? {
             switch payload {
-            case let .materialized(optimisticUserItemID):
+            case let .materialized(optimisticUserItemID, _):
                 optimisticUserItemID
             case let .deferredLocalComposer(_, materializedUserItemID):
                 materializedUserItemID
@@ -248,8 +249,8 @@ final class CodexTurnRuntimeState {
 
         mutating func setMaterializedUserItemID(_ itemID: UUID?) {
             switch payload {
-            case .materialized:
-                payload = .materialized(optimisticUserItemID: itemID)
+            case let .materialized(originalID, _):
+                if originalID != itemID { payload = .materialized(optimisticUserItemID: itemID) }
             case let .deferredLocalComposer(turn, _):
                 payload = .deferredLocalComposer(turn, materializedUserItemID: itemID)
             }

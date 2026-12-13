@@ -1579,6 +1579,220 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         return row
     }
 
+    func testQueuedWrappedComposerRestoresDraftWithoutRequest() async throws {
+        try await checkManualPublication(.wrapped)
+    }
+
+    func testQueuedRepromptRetainsOriginalEnvelopeProof() async throws {
+        try await checkManualPublication(.reprompt)
+    }
+
+    func testQueuedRepromptAfterEnvelopeNormalization() async throws {
+        try await checkManualPublication(.normalized)
+    }
+
+    func testQueuedWrappedComposerPreservesEditedRow() async throws {
+        try await checkManualPublication(.edited)
+    }
+
+    func testQueuedRepromptPreservesChangedEnvelope() async throws {
+        try await checkManualPublication(.changedEnvelope)
+    }
+
+    func testQueuedWrappedComposerPreservesAttemptedRow() async throws {
+        try await checkManualPublication(.attempted)
+    }
+
+    func testQueuedWrappedComposerWithdrawsLaggingOriginSeed() async throws {
+        try await checkManualPublication(.lagging)
+    }
+
+    func testQueuedWrappedComposerPreservesChangedSeed() async throws {
+        try await checkManualPublication(.changedSeed)
+    }
+
+    func testQueuedWrappedComposerPreservesUnregisteredOriginChange() async throws {
+        try await checkManualPublication(.unregistered)
+    }
+
+    private enum ManualPublication { case wrapped, reprompt, normalized, edited, changedEnvelope, attempted, lagging, changedSeed, unregistered }
+
+    private func checkManualPublication(_ scenario: ManualPublication) async throws {
+        let fixture = try await makeMismatchFixture()
+        let vm = fixture.viewModel
+        let session = fixture.session
+        let reprompt = scenario == .reprompt || scenario == .normalized || scenario == .changedEnvelope
+        let draft = scenario == .changedEnvelope ? "approved brief" : "  compare  left and right Δ  "
+        let bubble = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        vm.test_setCurrentTabIDOverride(fixture.tabID)
+        defer {
+            vm.test_setCurrentTabIDOverride(nil)
+            fixture.controller.steerHandler = nil
+            session.codexFallbackPumpTask?.cancel()
+        }
+        vm.storeDraftText(for: session.tabID, draft)
+        session.selectedWorkflow = AgentWorkflowDefinition(customID: UUID(), displayName: "Compare", template: "Compare: $ARGUMENTS")
+        var steers = 0
+        fixture.controller.steerHandler = { @MainActor text, expected in
+            steers += 1
+            XCTAssertEqual(expected, "turn-1")
+            XCTAssertTrue(text.contains(bubble))
+            throw CodexTurnSteerError.noActiveTurn(.init(method: "turn/steer", code: nil, message: "no active turn", data: nil))
+        }
+        if scenario == .unregistered {
+            XCTAssertEqual(vm.submitUserTurn(text: draft, tabID: session.tabID, rawDraftText: draft), .submitted)
+        } else if reprompt {
+            // Start at the approved replacement boundary; no model, skills or live files.
+            session.pendingHandoff = .init(payload: "prior context", createdAt: Date())
+            XCTAssertEqual(vm.submitUserTurn(
+                text: "original brief", tabID: session.tabID, rawDraftText: draft, composerOrigin: .localComposer,
+                repromptedText: bubble, repromptAudit: .init(outcome: .approved)
+            ), .submitted)
+        } else {
+            let target = try XCTUnwrap(vm.makeComposerSubmitTarget(tabID: session.tabID, session: session))
+            let attempt = AgentComposerSubmitAttempt(id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: draft)
+            guard case let .claimed(claim) = vm.claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false)
+            else { return XCTFail("Expected manual composer claim") }
+            let result = await vm.executeComposerSubmitAttempt(text: draft, claim: claim, createAndActivateSessionTab: { nil })
+            XCTAssertEqual(result, .submitted)
+        }
+        let gate = session.codexDispatchSerialGate
+        let ticket = gate.issueTicket()
+        guard await gate.awaitTurn(ticket) else { throw CancellationError() }
+        gate.finish(ticket)
+        XCTAssertEqual(steers, 1)
+        let entry = try XCTUnwrap(session.codexFallbackQueue.first)
+        guard case .manual = entry.origin, case .materialized = entry.payload else { return XCTFail("Expected manual fallback") }
+        XCTAssertFalse(entry.writeAttempted)
+        XCTAssertFalse(session.isQueuedComposerWriteAttempted(id: entry.id))
+        XCTAssertEqual(entry.draftText, draft)
+        XCTAssertTrue(entry.providerText.contains("Compare: "))
+        XCTAssertNotEqual(entry.providerText, bubble)
+        let index = try XCTUnwrap(session.items.firstIndex { $0.id == entry.optimisticUserItemID })
+        var row = session.items[index]
+        XCTAssertEqual(row.text, bubble)
+        XCTAssertEqual(row.userInputOrigin, scenario == .unregistered ? nil : .localComposer)
+        if reprompt {
+            let envelope = try XCTUnwrap(row.dispatchedProviderText)
+            XCTAssertEqual(entry.providerText, "prior context\n\n" + envelope)
+        }
+        switch scenario {
+        case .unregistered:
+            row.userInputOrigin = .localComposer
+            session.replaceItem(at: index, with: row)
+        case .edited:
+            // Even text that matches the transport must not authorize deleting an edited bubble.
+            row.text = entry.providerText
+            session.replaceItem(at: index, with: row)
+        case .changedEnvelope:
+            row.dispatchedProviderText = entry.providerText
+            session.replaceItem(at: index, with: row)
+        case .attempted:
+            session.markQueuedComposerWriteAttempted(id: entry.id)
+        case .normalized:
+            row = AgentTranscriptRequestAnchor(from: row).toItem()
+            session.replaceItem(at: index, with: row)
+            XCTAssertNil(session.items[index].dispatchedProviderText)
+        case .wrapped, .reprompt, .lagging, .changedSeed: break
+        }
+        if scenario != .reprompt, scenario != .changedEnvelope {
+            XCTAssertEqual(Self.mismatchSnapshot(session).turns.compactMap(\.request), [AgentTranscriptRequestAnchor(from: row)])
+        }
+        if scenario == .lagging || scenario == .changedSeed {
+            let seed = try XCTUnwrap(session.transcript.turns.firstIndex { $0.request?.id == row.id })
+            session.transcript.turns[seed].request?.userInputOrigin = nil
+            if scenario == .changedSeed { session.transcript.turns[seed].request?.text = "conflicting saved text" }
+        }
+        vm.storeDraftText(for: session.tabID, "newer typing")
+        fixture.coordinator.handleMCPControlReset(for: session, reason: "Fixture cancellation")
+        let keep = [.edited, .changedEnvelope, .attempted, .changedSeed, .unregistered].contains(scenario)
+        let expected = keep ? [row.id] : []
+        XCTAssertTrue(session.codexFallbackQueue.isEmpty)
+        XCTAssertEqual(vm.draftRuntime.text(for: session.tabID), scenario == .attempted ? "newer typing" : bubble + "\nnewer typing")
+        XCTAssertEqual(session.items.map(\.id), expected)
+        XCTAssertEqual(session.automationTurnAudit.map(\.turnID), expected)
+        XCTAssertEqual(fixture.startedTurns.count, 1)
+        let snapshot = Self.mismatchSnapshot(session)
+        let decoded = try JSONDecoder().decode(AgentTranscript.self, from: JSONEncoder().encode(snapshot))
+        var persisted = AgentTranscriptRequestAnchor(from: row)
+        persisted.workflow?.template = nil // Template bodies are runtime-only.
+        XCTAssertEqual(decoded.turns.compactMap { $0.request?.id }, expected)
+        if scenario != .changedSeed { XCTAssertEqual(decoded.turns.compactMap(\.request), keep ? [persisted] : []) }
+        XCTAssertEqual(session.fullTranscriptProjection.workingRows.map(\.id), expected)
+    }
+
+    func testQueuedResetBeforeTerminalRevisionWithdrawsEligibleRequest() async throws {
+        try await checkBeforeTerminalRevision(.current)
+    }
+
+    func testQueuedResetBeforeTerminalRevisionPreservesUnprovenRequests() async throws {
+        for mismatch in [BeforeRevision.wrongTurn, .wrongAttempt, .missingBlocker] {
+            try await checkBeforeTerminalRevision(mismatch)
+        }
+    }
+
+    private enum BeforeRevision { case current, wrongTurn, wrongAttempt, missingBlocker }
+
+    private func checkBeforeTerminalRevision(_ scenario: BeforeRevision) async throws {
+        let fixture = try await makeMismatchFixture()
+        let session = fixture.session
+        let owner = try XCTUnwrap(session.activeRunOwnership)
+        let prior = try await submitHistoryRow("earlier", as: .accepted, to: fixture)
+        let queued = try await submitHistoryRow("queued", as: .controlled, to: fixture)
+        let next = try await submitHistoryRow("later", as: .accepted, to: fixture)
+        XCTAssertEqual(Self.mismatchSnapshot(session).turns.compactMap { $0.request?.id }, [prior.id, queued.id, next.id])
+        let gate = CatalogAuthorityGate()
+        session.test_flushQuietToolObservations = { await gate.requirement() }
+        fixture.viewModel.test_setTerminalPublicationOverride { _, _, _ in .accepted(successorEpoch: nil) }
+        defer {
+            session.test_flushQuietToolObservations = nil
+            fixture.viewModel.test_setTerminalPublicationOverride(nil)
+            session.codexFallbackSuccessorRetryTask?.cancel()
+            session.codexFallbackPumpTask?.cancel()
+        }
+        let completion = Task { @MainActor in
+            await fixture.coordinator.test_handleCodexNativeEvent(
+                .turnCompleted(turnID: "turn-1", status: .completed), session: session, sourceController: fixture.controller
+            )
+        }
+        do {
+            try await gate.waitUntilEntered(timeout: 5)
+            XCTAssertEqual(session.activeRunOwnership, owner)
+            XCTAssertNil(session.lastTerminalCommitRevision)
+            XCTAssertFalse(session.terminalCommitInProgress)
+            let head = try XCTUnwrap(session.codexFallbackQueue.first)
+            XCTAssertEqual(head.state, .eligibleForSuccessor(completedTurnID: "turn-1"))
+            let blocker = try XCTUnwrap(head.blockingTurn)
+            XCTAssertEqual(blocker.runAttemptID, owner.attemptID)
+            switch scenario {
+            case .current: break
+            case .wrongTurn: session.codexFallbackQueue[0].state = .eligibleForSuccessor(completedTurnID: "different")
+            case .missingBlocker: session.codexFallbackQueue[0].blockingTurn = nil
+            case .wrongAttempt:
+                session.codexFallbackQueue[0].blockingTurn = .init(
+                    threadID: blocker.threadID, turnID: blocker.turnID, controllerInstanceID: blocker.controllerInstanceID,
+                    controllerGeneration: blocker.controllerGeneration, runID: blocker.runID, runAttemptID: UUID()
+                )
+            }
+            fixture.coordinator.handleMCPControlReset(for: session, reason: "Reset before terminal revision")
+            XCTAssertTrue(session.codexFallbackQueue.isEmpty)
+            XCTAssertEqual(session.activeRunOwnership, owner)
+        } catch {
+            await gate.open()
+            await completion.value
+            throw error
+        }
+        await gate.open()
+        await completion.value
+        XCTAssertEqual(session.lastTerminalCommitRevision?.ownership, owner)
+        XCTAssertNil(session.codexFallbackSuccessorRetryTask)
+        XCTAssertEqual(fixture.startedTurns.count, 1)
+        let expected = scenario == .current ? [prior.id, next.id] : [prior.id, queued.id, next.id]
+        XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.id), expected, "\(scenario)")
+        XCTAssertEqual(session.items.count(where: { $0.kind == .error }), scenario == .current ? 1 : 0)
+        try assertMismatchReload(session)
+    }
+
     func testQueuedMixedMaterializedResetBeforeSave() async throws {
         try await checkMixedMaterializedReset(save: false)
     }
