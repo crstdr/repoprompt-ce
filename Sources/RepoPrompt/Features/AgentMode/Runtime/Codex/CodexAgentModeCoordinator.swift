@@ -3935,6 +3935,25 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         }
     }
 
+    /// One consumer for an exact failed publication: either a synchronous reset
+    /// during publication or the original dispatcher on return, never both.
+    final class FinalizingFallbackFailure {
+        fileprivate let publication: FallbackPublication
+        fileprivate let restoresHead: Bool
+
+        fileprivate init(publication: FallbackPublication, restoresHead: Bool) {
+            self.publication = publication
+            self.restoresHead = restoresHead
+        }
+    }
+
+    private func consumeFallbackFailure(_ failure: FinalizingFallbackFailure, session: AgentTabSession) -> Bool {
+        guard session.codexTurnState.finalizingFallbackFailure === failure else { return false }
+        session.codexTurnState.finalizingFallbackFailure = nil
+        guard let revision = session.lastTerminalCommitRevision, revision.terminalState == .failed else { return false }
+        return ownsPublication(failure.publication, revision: revision, session: session)
+    }
+
     private func failCodexFallbackDispatch(
         session: AgentTabSession,
         entry: AgentTabSession.CodexFallbackQueueEntry,
@@ -3968,6 +3987,13 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             return .init(owner: owner, membership: membership, head: entry, queue: session.codexFallbackQueue)
         }
         if session.activeRunOwnership != nil {
+            let pending = failed.map { FinalizingFallbackFailure(publication: $0, restoresHead: restoresFailedEntry) }
+            if let pending { session.codexTurnState.finalizingFallbackFailure = pending }
+            defer {
+                if let pending, session.codexTurnState.finalizingFallbackFailure === pending {
+                    session.codexTurnState.finalizingFallbackFailure = nil
+                }
+            }
             await finalizeCodexRun(
                 session,
                 turnStatus: .failed,
@@ -3975,9 +4001,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                 errorMessage: nil,
                 notifyOnCompleted: false
             )
-            guard let failed, let revision = session.lastTerminalCommitRevision,
-                  revision.terminalState == .failed,
-                  ownsPublication(failed, revision: revision, session: session) else { return }
+            guard let pending, consumeFallbackFailure(pending, session: session) else { return }
         } else {
             session.runState = .failed
             presentationRuntime.setAgentRunActive(session, isActive: false)
@@ -4065,7 +4089,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         case discardInput
     }
 
-    private typealias FallbackEntry = AgentTabSession.CodexFallbackQueueEntry
+    fileprivate typealias FallbackEntry = AgentTabSession.CodexFallbackQueueEntry
     private typealias FallbackBlocker = AgentTabSession.CodexFallbackBlockingTurn
 
     /// A successor starts a new attempt. Its siblings keep their original admission,
@@ -4114,7 +4138,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
 
     private func withdrawMaterializedFallbacks(
         _ queued: [FallbackEntry], excluding others: [FallbackEntry],
-        captured: Bool, terminalBlocker: FallbackBlocker?, session: AgentTabSession
+        captured: (FallbackEntry) -> Bool, terminalBlocker: FallbackBlocker?, session: AgentTabSession
     ) -> (ids: Set<UUID>, cancelled: Bool) {
         let ids = Set(queued.compactMap { entry -> UUID? in
             guard case .materialized = entry.payload else { return nil }
@@ -4130,7 +4154,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             guard let id = entry.optimisticUserItemID, ids.contains(id),
                   queueCounts[entry.id] == 1, rowCounts[id] == 1,
                   !entry.writeAttempted, !session.isQueuedComposerWriteAttempted(id: entry.id),
-                  captured || ownsFallback(entry, terminalBlocker: terminalBlocker, session: session) else { continue }
+                  captured(entry) || ownsFallback(entry, terminalBlocker: terminalBlocker, session: session) else { continue }
             switch entry.origin {
             case .manual:
                 guard case let .materialized(_, publication?) = entry.payload, publication.anchor.id == id else { continue }
@@ -4166,6 +4190,22 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         publication: FallbackPublication? = nil
     ) {
         let restorationBinding = expectedBinding ?? AgentSessionQueuedComposerRuntime.BindingFence(session: session)
+        // A full reset still owns the current queue. Borrow the failed attempt's
+        // proof only for its unchanged siblings; later admissions cannot inherit it.
+        let interruptedFailure: FinalizingFallbackFailure? = if publication == nil, session.terminalCommitInProgress,
+                                                                let pending = session.codexTurnState.finalizingFallbackFailure,
+                                                                consumeFallbackFailure(pending, session: session), mode == .restoreInput
+        {
+            pending
+        } else {
+            nil
+        }
+        let evidence = publication ?? interruptedFailure?.publication
+        let originals = evidence.map { Dictionary(grouping: $0.queue, by: \.id) }
+        func captured(_ entry: FallbackEntry) -> Bool {
+            guard let evidence, let originals else { return false }
+            return originals[entry.id] == [entry] && evidence.includes(entry)
+        }
         let queued: [FallbackEntry]
         let inFlight: FallbackEntry?
         let terminalBlocker: FallbackBlocker?
@@ -4174,11 +4214,10 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             // arrival can have the very same blocker, and must not be consumed here.
             terminalBlocker = nil
             inFlight = nil
-            let captured = Dictionary(grouping: publication.queue, by: \.id)
             var retained: [FallbackEntry] = []
             var selected: [FallbackEntry] = []
             for entry in session.codexFallbackQueue {
-                if captured[entry.id] == [entry], publication.includes(entry) {
+                if captured(entry) {
                     selected.append(entry)
                 } else {
                     retained.append(entry)
@@ -4209,17 +4248,18 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             guard let entry else { return nil }
             return (attempt.wakeID, attempt.isPeriodic ? .codexFallback(queueID: entry.id) : .autoWake(wakeID: attempt.wakeID))
         }
-        let failedHead = publication?.isFailure == true ? publication?.head : additionalFailedHead
+        let failedHead = evidence?.isFailure == true ? evidence?.head : additionalFailedHead
         let others = session.codexFallbackQueue + [inFlight, session.codexFallbackDispatchInFlight, failedHead].compactMap(\.self)
         let withdrawal = withdrawMaterializedFallbacks(
-            queued, excluding: others, captured: publication != nil, terminalBlocker: terminalBlocker, session: session
+            queued, excluding: others, captured: captured, terminalBlocker: terminalBlocker, session: session
         )
         let cancellation = failedHead == nil
             ? "Queued Codex input was cancelled before dispatch."
             : "Codex queued follow-ups were cancelled after an earlier queued dispatch failed."
         var entriesToRestore: [AgentTabSession.CodexFallbackQueueEntry] = []
         var reportedCancellation = false
-        if let head = additionalFailedHead,
+        let restorableHead = interruptedFailure?.restoresHead == true ? interruptedFailure?.publication.head : additionalFailedHead
+        if let head = restorableHead,
            !head.writeAttempted,
            !session.isQueuedComposerWriteAttempted(id: head.id)
         {
@@ -4301,6 +4341,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         guard session.codexFallbackSuccessorRetryTask != nil
             || !session.codexFallbackQueue.isEmpty
             || session.codexFallbackDispatchInFlight != nil
+            || session.codexTurnState.finalizingFallbackFailure != nil
         else {
             return
         }
@@ -4562,7 +4603,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         )
     }
 
-    private struct FallbackPublication {
+    fileprivate struct FallbackPublication {
         let owner: AgentRunOwnership
         let membership: AgentSessionRuntimeStore.MembershipIdentity
         let head: FallbackEntry

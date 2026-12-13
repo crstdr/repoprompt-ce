@@ -343,6 +343,9 @@ final class CodexTurnRuntimeState {
     }
 
     var fallbackSuccessorRetryTask: Task<Void, Never>?
+    /// The suspended failure frame owns this receipt. A synchronous reset can
+    /// consume it, but this session never retains the frame or its captured queue.
+    weak var finalizingFallbackFailure: CodexAgentModeCoordinator.FinalizingFallbackFailure?
     let dispatchSerialGate = DispatchSerialGate()
 
     /// Weakly bridged by the session to its existing oversight observation channel.

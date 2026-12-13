@@ -2188,6 +2188,77 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         try await assertQueuedHistory(.linked, publication: .failedStart)
     }
 
+    func testQueuedResetDuringAttemptedSuccessorFailureKeepsOnlyAttempt() async throws {
+        let fixture = try await makeMismatchFixture()
+        let session = fixture.session
+        let coordinator = fixture.coordinator
+        let initial = try XCTUnwrap(session.activeRunOwnership)
+        let prior = try await submitHistoryRow("earlier", as: .accepted, to: fixture)
+        let first = try await submitHistoryRow("attempted head", as: .controlled, to: fixture)
+        let sibling = try await submitHistoryRow("unwritten sibling", as: .controlled, to: fixture)
+        let later = try await submitHistoryRow("later", as: .accepted, to: fixture)
+        let entries = session.codexFallbackQueue
+        XCTAssertEqual(entries.compactMap(\.optimisticUserItemID), [first.id, sibling.id])
+        XCTAssertEqual(Self.mismatchSnapshot(session).turns.compactMap { $0.request?.id }, [prior.id, first.id, sibling.id, later.id])
+        let gate = CatalogAuthorityGate()
+        var revisions: [AgentRunTerminalCommitRevision] = []
+        fixture.controller.setStartFailure(true) {}
+        fixture.viewModel.storeDraftText(for: session.tabID, "newer typing")
+        fixture.viewModel.test_setTerminalPublicationOverride { revision, _, target in
+            revisions.append(revision)
+            if revisions.count == 1 {
+                XCTAssertEqual(revision.ownership, initial)
+                XCTAssertEqual(revision.providerSuccessorID, entries.first?.id)
+                return .accepted(successorEpoch: nil)
+            }
+            XCTAssertEqual(revision.terminalState, .failed)
+            XCTAssertNotEqual(revision.ownership.attemptID, initial.attemptID)
+            XCTAssertNil(target.activeRunOwnership)
+            XCTAssertNil(target.codexFallbackDispatchInFlight)
+            _ = await gate.requirement()
+            return .accepted(successorEpoch: nil)
+        }
+        defer {
+            fixture.viewModel.test_setTerminalPublicationOverride(nil)
+            session.codexFallbackSuccessorRetryTask?.cancel()
+            session.codexFallbackPumpTask?.cancel()
+        }
+        addTeardownBlock { await gate.open() }
+        await coordinator.test_handleCodexNativeEvent(.turnCompleted(turnID: "turn-1", status: .completed), session: session, sourceController: fixture.controller)
+        try await gate.waitUntilEntered(timeout: 5)
+        XCTAssertTrue(session.terminalCommitInProgress)
+        XCTAssertEqual(session.lastTerminalCommitRevision?.commitID, revisions.last?.commitID)
+        XCTAssertEqual(session.codexFallbackQueue, Array(entries.dropFirst()))
+        let attempted = try XCTUnwrap(session.automationTurnAudit.first { $0.turnID == first.id })
+        XCTAssertEqual(attempted.codexDelivery, .fallbackStart)
+        XCTAssertFalse(attempted.providerTurnAccepted)
+        XCTAssertEqual(session.automationTurnAudit.first { $0.turnID == sibling.id }?.codexDelivery, .queuedFallback)
+        XCTAssertNotNil(session.codexTurnState.finalizingFallbackFailure)
+        coordinator.handleMCPControlReset(for: session, reason: "Reset during failed successor publication")
+        XCTAssertNil(session.codexTurnState.finalizingFallbackFailure)
+        XCTAssertTrue(session.codexFallbackQueue.isEmpty)
+        await gate.open()
+        try await AsyncTestWait.waitUntil("failed publication finished", timeout: 5) {
+            await MainActor.run { !session.terminalCommitInProgress }
+        }
+        XCTAssertEqual(revisions.count, 2)
+        XCTAssertEqual(session.lastTerminalCommitRevision?.commitID, revisions.last?.commitID)
+        XCTAssertNil(session.codexFallbackSuccessorRetryTask)
+        XCTAssertEqual(fixture.startedTurns.count, 2)
+        XCTAssertEqual(fixture.startedTurns.count(where: { $0.hasPrefix("attempted head") }), 1)
+        XCTAssertEqual(fixture.viewModel.draftRuntime.text(for: session.tabID), "newer typing")
+        XCTAssertEqual(session.automationTurnAudit.filter { $0.turnID == first.id }, [attempted])
+        XCTAssertFalse(session.automationTurnAudit.contains { $0.turnID == sibling.id })
+        let expected = [prior.id, first.id, later.id]
+        XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.id), expected)
+        let errors = session.items.filter { $0.kind == .error }.map(\.text)
+        XCTAssertEqual(errors.count, 2)
+        XCTAssertTrue(errors.first?.hasPrefix("Codex queued follow-up failed to start:") == true)
+        XCTAssertTrue(["Codex queued follow-ups were cancelled after an earlier queued dispatch failed.", "Queued Codex input was cancelled before dispatch."].contains(errors.last ?? ""))
+        XCTAssertEqual(Self.mismatchSnapshot(session).turns.compactMap { $0.request?.id }, expected)
+        try assertMismatchReload(session)
+    }
+
     func testQueuedFailedPreparationRestoresOnlyLocalHead() async throws {
         try await assertFailedPreparation(.current)
     }
@@ -2200,7 +2271,57 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         try await assertFailedPreparation(.rebound)
     }
 
-    private enum FailedPreparation { case current, replacement, rebound }
+    func testQueuedResetDuringFailedPreparationWithdrawsSiblingOnce() async throws {
+        try await assertFailedPreparation(.reset)
+    }
+
+    func testQueuedResetDuringFailedPreparationLeavesLaterAdmissionAlone() async throws {
+        try await assertFailedPreparation(.resetReplacement)
+    }
+
+    func testQueuedResetDuringFailedPreparationKeepsEditedSibling() async throws {
+        try await assertFailedPreparation(.resetEdited)
+    }
+
+    func testQueuedResetDuringFailedPreparationKeepsAttemptedSibling() async throws {
+        try await assertFailedPreparation(.resetAttempted)
+    }
+
+    func testQueuedFailedPreparationIgnoresReacquiredWriter() async throws {
+        try await assertFailedPreparation(.reacquired)
+    }
+
+    func testQueuedRepeatedFailureResetRestoresLocalFIFOOnce() async throws {
+        try await assertFailedPreparation(.resetFIFO)
+    }
+
+    func testQueuedFailureResetAfterBindingChangeCannotSpendOldProof() async throws {
+        try await assertFailedPreparation(.resetRebound)
+    }
+
+    func testQueuedFailureResetAfterWriterChangeCannotSpendOldProof() async throws {
+        try await assertFailedPreparation(.resetReacquired)
+    }
+
+    func testQueuedDiscardDuringFailedPreparationStaysSilent() async throws {
+        try await assertFailedPreparation(.discard)
+    }
+
+    private enum FailedPreparation {
+        case current, replacement, rebound, reacquired, reset, resetReplacement, resetEdited, resetAttempted
+        case resetFIFO, resetRebound, resetReacquired, discard
+
+        var resets: Bool {
+            switch self {
+            case .current, .replacement, .rebound, .reacquired: false
+            default: true
+            }
+        }
+
+        var losesOwner: Bool {
+            self == .rebound || self == .reacquired || self == .resetRebound || self == .resetReacquired
+        }
+    }
 
     private func assertFailedPreparation(_ scenario: FailedPreparation) async throws {
         let fixture = try await makeMismatchFixture()
@@ -2234,14 +2355,36 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
             _ = Self.mismatchSnapshot(session)
             return queueID
         }
-        session.appendItem(.user("prior", sequenceIndex: session.nextSequenceIndex))
+        let prior = AgentChatItem.user("prior", sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(prior)
         let originalID = appendSibling("old sibling")
+        let siblingID = try XCTUnwrap(session.codexFallbackQueue.last?.optimisticUserItemID)
+        var queuedIDs = [originalID]
+        if scenario == .resetFIFO {
+            let local = AgentQueuedComposerTurn(
+                rawDraftText: "second local", displayText: "second local", composedBaseText: "second local",
+                taggedFileAttachments: [], selectedWorkflow: nil, bubbleWorkflow: nil, workflowMutationGeneration: nil,
+                repromptedText: nil, repromptAudit: nil, skipsSlashExpansion: false
+            )
+            guard case let .queued(secondID) = fixture.coordinator.enqueueUserQueuedTurn(
+                session: session, turn: local, stopFence: .init(session: session)
+            ) else { return XCTFail("Expected another local sibling") }
+            session.codexFallbackQueue[session.codexFallbackQueue.count - 1].blockingTurn = nil
+            queuedIDs.append(secondID)
+        }
+        let command = try XCTUnwrap(vm.runtimeCommand(sessionID: fixture.sessionID))
+        let owner = try XCTUnwrap(session.activeRunOwnership)
+        var publications: [UUID] = []
         vm.storeDraftText(for: session.tabID, "newer typing")
         vm.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = { _, _, _ in nil }
         vm.test_setTerminalPublicationOverride { revision, _, target in
+            publications.append(revision.commitID)
             XCTAssertEqual(revision.terminalState, .failed)
+            XCTAssertEqual(revision.ownership, owner)
+            XCTAssertNil(target.activeRunOwnership)
             XCTAssertNil(target.codexFallbackDispatchInFlight)
-            XCTAssertEqual(target.codexFallbackQueue.map(\.id), [originalID])
+            XCTAssertEqual(target.codexFallbackQueue.map(\.id), queuedIDs)
+            XCTAssertNotNil(target.codexTurnState.finalizingFallbackFailure)
             _ = await gate.requirement()
             return .accepted(successorEpoch: nil)
         }
@@ -2258,29 +2401,91 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
             throw error
         }
         var remaining: [UUID] = []
-        if scenario == .replacement {
+        var replacementRow: UUID?
+        if scenario == .reacquired || scenario == .resetReacquired {
+            var members = command.writer.scope.sessions
+            members.removeValue(forKey: session.tabID)
+            command.writer.scope.replaceSessions(members)
+            members[session.tabID] = session
+            command.writer.scope.replaceSessions(members)
+            XCTAssertFalse(command.isCurrent)
+        } else if scenario == .rebound || scenario == .resetRebound {
+            let generation = session.beginPersistentBindingTransition()
+            session.finishPersistentBindingTransition(generation: generation)
+            XCTAssertNil(session.lastTerminalCommitRevision)
+        }
+        if scenario.resets {
+            XCTAssertTrue(session.terminalCommitInProgress)
+            if !scenario.losesOwner { XCTAssertEqual(session.lastTerminalCommitRevision?.commitID, publications.first) }
+            if scenario == .resetEdited, let index = session.items.firstIndex(where: { $0.id == siblingID }) {
+                var edited = session.items[index]
+                edited.text = "changed sibling"
+                session.replaceItem(at: index, with: edited)
+            } else if scenario == .resetAttempted {
+                session.markQueuedComposerWriteAttempted(id: originalID)
+            }
+            if scenario == .discard {
+                fixture.coordinator.clearCodexSessionState(session)
+            } else {
+                fixture.coordinator.handleMCPControlReset(for: session, reason: "Fixture reset during failure")
+            }
+            XCTAssertTrue(session.codexFallbackQueue.isEmpty)
+            XCTAssertNil(session.codexTurnState.finalizingFallbackFailure)
+            if scenario == .resetFIFO {
+                XCTAssertEqual(vm.draftRuntime.text(for: session.tabID), "local draft\nsecond local\nnewer typing")
+                let oldItems = session.items
+                fixture.coordinator.handleMCPControlReset(for: session, reason: "Repeated reset")
+                XCTAssertEqual(session.items, oldItems)
+            }
+            // The old continuation must not mistake a later same-lineage admission for its cohort.
+            if scenario == .resetReplacement {
+                remaining = [appendSibling("replacement after reset")]
+                replacementRow = session.codexFallbackQueue.last?.optimisticUserItemID
+                session.mcpFollowUpRunPending = true
+            }
+        } else if scenario == .replacement {
             session.codexFallbackQueue = []
             remaining = [appendSibling("new sibling")]
             session.mcpFollowUpRunPending = true
-        } else if scenario == .rebound {
-            let generation = session.beginPersistentBindingTransition()
-            session.finishPersistentBindingTransition(generation: generation)
+        } else if scenario.losesOwner {
             remaining = [originalID]
         }
+        let beforeReturn = session.items
         await gate.open()
         let claimed = await dispatch.value
+        XCTAssertNil(session.codexTurnState.finalizingFallbackFailure)
+        if scenario.resets { XCTAssertEqual(session.items, beforeReturn) }
         XCTAssertTrue(claimed)
         XCTAssertEqual(fixture.startedTurns.count, 1)
         XCTAssertEqual(session.codexFallbackQueue.map(\.id), remaining)
-        if scenario == .replacement { XCTAssertTrue(session.mcpFollowUpRunPending) }
-        let users = session.items.filter { $0.kind == .user }.map(\.text)
-        XCTAssertEqual(users, scenario == .current ? ["prior"] : scenario == .rebound ? ["prior", "old sibling"] : ["prior", "old sibling", "new sibling"])
+        XCTAssertEqual(publications.count, 1)
+        if scenario == .replacement || scenario == .resetReplacement { XCTAssertTrue(session.mcpFollowUpRunPending) }
+        let users = session.items.filter { $0.kind == .user }
+        if scenario.resets {
+            let protected = scenario == .resetEdited || scenario == .resetAttempted || scenario.losesOwner || scenario == .discard
+            var expected = protected ? [prior.id, siblingID] : [prior.id]
+            if scenario == .resetReplacement { try expected.append(XCTUnwrap(replacementRow)) }
+            XCTAssertEqual(users.map(\.id), expected)
+            if scenario == .resetEdited { XCTAssertTrue(users.contains { $0.id == siblingID && $0.text == "changed sibling" }) }
+            XCTAssertEqual(Self.mismatchSnapshot(session).turns.compactMap { $0.request?.id }, expected)
+        } else {
+            XCTAssertEqual(users.map(\.text), scenario == .current ? ["prior"] : scenario == .replacement ? ["prior", "old sibling", "new sibling"] : ["prior", "old sibling"])
+        }
         let errors = session.items.filter { $0.kind == .error }.map(\.text)
-        XCTAssertEqual(errors.count, scenario == .current ? 2 : 1)
-        if scenario == .current { XCTAssertEqual(errors.last, "Codex queued follow-ups were cancelled after an earlier queued dispatch failed.") }
+        let cancelled = scenario == .current || (scenario.resets && !scenario.losesOwner && scenario != .resetAttempted && scenario != .discard)
+        XCTAssertEqual(errors.count, cancelled ? 2 : 1)
+        if scenario == .current {
+            XCTAssertEqual(errors.last, "Codex queued follow-ups were cancelled after an earlier queued dispatch failed.")
+        } else if cancelled {
+            XCTAssertTrue(["Codex queued follow-ups were cancelled after an earlier queued dispatch failed.", "Queued Codex input was cancelled before dispatch."].contains(errors.last ?? ""))
+        }
         XCTAssertFalse(errors.contains { $0.contains("draft") })
         let restored = vm.draftRuntime.text(for: session.tabID)
-        XCTAssertEqual(restored, scenario == .rebound ? "newer typing" : "local draft\nnewer typing")
+        if scenario == .resetFIFO {
+            XCTAssertEqual(restored, "local draft\nsecond local\nnewer typing")
+        } else {
+            XCTAssertEqual(restored, scenario.losesOwner || scenario == .discard ? "newer typing" : "local draft\nnewer typing")
+        }
         try assertMismatchReload(session)
     }
 
