@@ -1659,6 +1659,240 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         }
     }
 
+    func testRetryFIFOQueuedTarget() async throws {
+        try await assertRetryFIFO(accepted: "turn-2", drainFirst: false)
+    }
+
+    func testRetryFIFOQueuedDifferentID() async throws {
+        try await assertRetryFIFO(accepted: "turn-3", drainFirst: false)
+    }
+
+    func testRetryFIFODrainedTarget() async throws {
+        try await assertRetryFIFO(accepted: "turn-2", drainFirst: true)
+    }
+
+    func testRetryFIFOPartialTarget() async throws {
+        try await assertRetryFIFO(accepted: "turn-2", drainFirst: false, consumeStart: true)
+    }
+
+    func testRetryFIFOPartialDifferentID() async throws {
+        try await assertRetryFIFO(accepted: "turn-3", drainFirst: false, consumeStart: true)
+    }
+
+    func testRetryFIFOPartialDifferentIDAfterDrainedDuplicate() async throws {
+        try await assertRetryFIFO(accepted: "turn-3", drainFirst: false, consumeStart: true, predecessor: .drained)
+    }
+
+    func testRetryFIFOUnreadDuplicate() async throws {
+        try await assertRetryFIFO(accepted: "turn-3", drainFirst: false, predecessor: .unread)
+    }
+
+    func testRetryFIFOPredecessorOnly() async throws {
+        try await assertRetryFIFO(accepted: "turn-3", drainFirst: false, predecessor: .only)
+    }
+
+    private enum PriorStart { case none, drained, unread, only }
+
+    private func assertRetryFIFO(accepted: String, drainFirst: Bool, consumeStart: Bool = false, predecessor: PriorStart = .none) async throws {
+        let fixture = try await makeMismatchFixture()
+        let session = fixture.session
+        let initial = try XCTUnwrap(session.codexAuthoritativeActiveTurn)
+        let owner = try XCTUnwrap(session.activeRunOwnership)
+        XCTAssertNotNil(session.codexEventTask)
+        XCTAssertEqual(session.codexEventTaskRunID, initial.runID)
+        let decoder = try CodexNativeSessionController(
+            client: CodexAppServerClient(), runID: XCTUnwrap(initial.runID), tabID: session.tabID, windowID: -1,
+            workspacePaths: .uniform(nil), requestExecutor: { method, params, _ in
+                XCTAssertEqual(method, "turn/steer")
+                XCTAssertEqual(params?["threadId"] as? String, initial.threadID)
+                XCTAssertEqual(params?["expectedTurnId"] as? String, "turn-2")
+                return ["turnId": accepted]
+            }
+        )
+        fixture.controller.steerObservations = decoder.steerObservations
+        decoder.test_installThreadState(threadID: initial.threadID, authoritativeTurnID: initial.turnID, routingTurnID: initial.turnID)
+        let output = "Scoped FIFO answer"
+        let started = "FIFO consumed start \(UUID())"
+        let drained = "FIFO drained \(UUID())"
+        let delivery = TestReleaseFence(name: "hold app consumption, not native decoding")
+        let priorDelivered = "FIFO consumed prior start \(UUID())"
+        let priorGate = TestReleaseFence(name: "prior start arrives during this send")
+        var priorSeen = false
+        var order: [String] = []
+        let forward = Task { @MainActor in
+            if predecessor == .only { await priorGate.enterAndWait() }
+            else if !drainFirst, !consumeStart { await delivery.enterAndWait() }
+            for await event in decoder.events {
+                switch event {
+                case let .turnStarted(id):
+                    XCTAssertEqual(id, accepted)
+                    if predecessor != .none, !priorSeen {
+                        priorSeen = true
+                        fixture.controller.emit(event)
+                        fixture.controller.emit(.system(priorDelivered))
+                        if predecessor == .only { await delivery.enterAndWait() }
+                        continue
+                    }
+                    order.append("start")
+                case let .canonicalAssistantDelta(text, scope):
+                    XCTAssertEqual(scope.turnID, accepted)
+                    XCTAssertEqual(scope.itemID, "answer")
+                    XCTAssertEqual(text, output)
+                    order.append("delta")
+                case let .assistantCompleted(payload):
+                    XCTAssertEqual(payload.scope.turnID, accepted)
+                    XCTAssertEqual(payload.scope.itemID, "answer")
+                    XCTAssertEqual(payload.text, output)
+                    order.append("answer")
+                case let .turnCompleted(id, status, _):
+                    XCTAssertEqual(id, accepted)
+                    XCTAssertEqual(status, .completed)
+                    order.append("complete")
+                default: break
+                }
+                // Deliver the entire stream to the production listener, including liveness.
+                fixture.controller.emit(event)
+                if consumeStart, case .turnStarted = event {
+                    fixture.controller.emit(.system(started))
+                    await delivery.enterAndWait()
+                }
+                if case .turnCompleted = event { fixture.controller.emit(.system(drained)) }
+            }
+        }
+        defer {
+            priorGate.release()
+            delivery.release()
+            forward.cancel()
+            fixture.controller.steerHandler = nil
+            fixture.controller.reconcileHandler = nil
+        }
+        if !drainFirst, !consumeStart {
+            let gate = predecessor == .only ? priorGate : delivery
+            guard await gate.waitUntilEntered() else { return XCTFail("App delivery was not gated") }
+        }
+        @MainActor func awaitPriorStart() async throws {
+            try await AsyncTestWait.waitUntil("prior start drained", timeout: 5) {
+                await MainActor.run { session.items.contains { $0.text == priorDelivered } }
+            }
+            XCTAssertEqual(session.codexAuthoritativeActiveTurn, initial)
+        }
+        @MainActor func awaitDrain() async throws {
+            try await AsyncTestWait.waitUntil("production listener consumed FIFO", timeout: 5) {
+                await MainActor.run { session.items.contains { $0.text == drained } }
+            }
+        }
+        var turns: [String] = []
+        var earlyCommit: UUID?
+        fixture.controller.reconcileHandler = { thread, prior, target, completionOnly in
+            XCTAssertEqual(thread, initial.threadID)
+            XCTAssertEqual(prior, initial.turnID)
+            XCTAssertEqual(target, accepted)
+            return await decoder.reconcileAcceptedSteerRetry(threadID: thread, prior: prior, accepted: target, completionOnly: completionOnly)
+        }
+        @MainActor func emitStart() async {
+            await decoder.test_handleNotification(method: "turn/started", params: [
+                "threadId": .string(initial.threadID), "turn": .object(["id": .string(accepted), "status": .string("inProgress"), "items": .array([])])
+            ])
+        }
+        @MainActor func emitAnswer() async {
+            let scope: [String: CodexJSONValue] = ["threadId": .string(initial.threadID), "turnId": .string(accepted)]
+            await decoder.test_handleNotification(method: "item/agentMessage/delta", params: scope.merging([
+                "itemId": .string("answer"), "delta": .string(output)
+            ]) { _, value in value })
+            await decoder.test_handleNotification(method: "item/completed", params: scope.merging([
+                "item": .object(["id": .string("answer"), "type": .string("agentMessage"), "text": .string(output)])
+            ]) { _, value in value })
+            await decoder.test_handleNotification(method: "turn/completed", params: [
+                "threadId": .string(initial.threadID), "turn": .object(["id": .string(accepted), "status": .string("completed"), "items": .array([])])
+            ])
+        }
+        if predecessor != .none {
+            await emitStart()
+            if predecessor == .drained { try await awaitPriorStart() }
+        }
+        fixture.controller.steerHandler = { text, expected in
+            turns.append(expected)
+            if turns.count == 1 {
+                throw CodexTurnSteerError.expectedTurnMismatch(
+                    expectedTurnID: expected, actualTurnID: "turn-2",
+                    failure: .init(method: "turn/steer", code: nil, message: "expected turn mismatch", data: nil)
+                )
+            }
+            XCTAssertEqual(turns.count, 2)
+            let receipt = try await decoder.steerUserTurn(text: text, attachments: [], expectedTurnID: expected)
+            if predecessor == .only {
+                priorGate.release()
+                try await awaitPriorStart()
+            } else {
+                await emitStart()
+                await emitAnswer()
+            }
+            if drainFirst {
+                try await awaitDrain()
+                earlyCommit = try XCTUnwrap(session.lastTerminalCommitRevision?.commitID)
+                XCTAssertEqual(session.items.filter { $0.kind == .assistant }.map(\.text), [output])
+            } else if consumeStart {
+                try await AsyncTestWait.waitUntil("only the native start reached the app", timeout: 5) {
+                    await MainActor.run { session.items.contains { $0.text == started } }
+                }
+                XCTAssertEqual(order, ["start"])
+                XCTAssertEqual(session.codexAuthoritativeActiveTurn?.turnID, accepted == expected ? accepted : initial.turnID)
+                XCTAssertTrue(session.items.allSatisfy { $0.kind != .assistant })
+            } else {
+                XCTAssertTrue(order.isEmpty)
+                XCTAssertEqual(session.codexAuthoritativeActiveTurn, initial)
+            }
+            return receipt
+        }
+        XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "FIFO input", tabID: session.tabID), .submitted)
+        let gate = session.codexDispatchSerialGate
+        let ticket = gate.issueTicket()
+        var settled = false
+        Task { @MainActor in
+            guard await gate.awaitTurn(ticket) else { return XCTFail("Lost receipt settlement barrier") }
+            gate.finish(ticket)
+            settled = true
+        }
+        try await AsyncTestWait.waitUntil("receipt settlement independent of delivery", timeout: 10) {
+            await MainActor.run { settled }
+        }
+        if !drainFirst {
+            XCTAssertEqual(order, consumeStart ? ["start"] : [])
+            XCTAssertNil(session.lastTerminalCommitRevision, "Receipt must not terminalize ahead of queued output")
+            XCTAssertEqual(session.activeRunOwnership, owner)
+            if predecessor == .unread || predecessor == .only {
+                XCTAssertEqual(session.codexAuthoritativeActiveTurn, initial)
+                XCTAssertEqual(session.codexPendingSteerLifecycleReconciliation?.acceptedDispatchTurnID, accepted)
+            }
+            if predecessor == .only {
+                await emitStart()
+                await emitAnswer()
+            }
+            delivery.release()
+            try await awaitDrain()
+        }
+        XCTAssertEqual(priorSeen, predecessor != .none)
+        XCTAssertEqual(order, ["start", "delta", "answer", "complete"])
+        XCTAssertEqual(turns, ["turn-1", "turn-2"])
+        XCTAssertEqual(fixture.startedTurns.count, 1)
+        XCTAssertTrue(session.codexFallbackQueue.isEmpty)
+        XCTAssertNil(session.codexFallbackDispatchInFlight)
+        XCTAssertNil(fixture.viewModel.draftRestorationEvent)
+        XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.text), ["FIFO input"])
+        XCTAssertEqual(session.items.filter { $0.kind == .assistant }.map(\.text), [output])
+        XCTAssertEqual(session.automationTurnAudit.filter(\.providerTurnAccepted).count, 1)
+        let terminal = try XCTUnwrap(session.lastTerminalCommitRevision)
+        if let earlyCommit { XCTAssertEqual(terminal.commitID, earlyCommit) }
+        XCTAssertEqual(terminal.ownership, owner)
+        XCTAssertEqual(terminal.expectedRunID, initial.runID)
+        XCTAssertEqual(terminal.terminalState, .completed)
+        XCTAssertEqual(session.runState, .completed)
+        XCTAssertNil(session.activeRunOwnership)
+        XCTAssertNil(session.codexAuthoritativeActiveTurn)
+        XCTAssertNil(session.codexPendingSteerLifecycleReconciliation)
+        XCTAssertNil(decoder.test_authoritativeLifecycleTurnID)
+    }
+
     func testRetryReceiptCurrentWriter() async throws {
         try await assertRetryReceipt(.current)
     }
@@ -1798,6 +2032,7 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
                 return [:]
             }
         )
+        fixture.controller.steerObservations = decoder.steerObservations
         decoder.test_installThreadState(threadID: initial.threadID, authoritativeTurnID: "turn-1", routingTurnID: "turn-1")
         var observed = 0
         let pump = Task { @MainActor in
@@ -6106,6 +6341,7 @@ final class MonitorFakeCodexController: CodexSessionControllerPassiveStubDefault
         )
     }
 
+    var steerObservations: CodexNativeSessionController.SteerObservations?
     var reconcileHandler: (@MainActor @Sendable (String, String, String, Bool) async -> CodexNativeSessionController.SteerLifecycleEvidence?)?
 
     func reconcileAcceptedSteerRetry(
