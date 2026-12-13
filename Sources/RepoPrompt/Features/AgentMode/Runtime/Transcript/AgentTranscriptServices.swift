@@ -1640,6 +1640,10 @@ private final class AgentTranscriptProjectionBuildContext {
     let processingContext: AgentToolResultProcessingContext
     let excludingQuiet: Bool
     let replyPresentation: Bool
+    var isLocalReplyPresentation: Bool {
+        replyPresentation && excludingQuiet
+    }
+
     var replyState: AgentTranscriptReplyClassifier.State = .inactive
     var spanReplyIDs = Set<UUID>()
     var spanReplyIndices: [Int] = []
@@ -7462,7 +7466,7 @@ enum AgentTranscriptProjectionBuilder {
                 if context.replyPresentation {
                     archivedReplyBlocks(for: turn, archived: archived, context: context)
                 } else {
-                    compactedBlocks(for: turn, archived: archived, excludingQuiet: context.excludingQuiet)
+                    compactedBlocks(for: turn, archived: archived, context: context)
                 }
             }
         }
@@ -7475,7 +7479,8 @@ enum AgentTranscriptProjectionBuilder {
     }
 
     private static func blockSequenceIndex(_ block: AgentTranscriptRenderBlock) -> Int {
-        if let rowSequence = block.rows.map(\.sequenceIndex).min() {
+        // Inline messages are only a subset of a group's children, not its ordering key.
+        if block.kind != .groupedHistory, let rowSequence = block.rows.map(\.sequenceIndex).min() {
             return rowSequence
         }
         if let groupedHistory = block.groupedHistory {
@@ -8457,7 +8462,7 @@ enum AgentTranscriptProjectionBuilder {
         archived: Bool,
         context: AgentTranscriptProjectionBuildContext
     ) -> [AgentTranscriptRenderBlock] {
-        var blocks = compactedBlocks(for: turn, archived: archived, excludingQuiet: context.excludingQuiet)
+        var blocks = compactedBlocks(for: turn, archived: archived, context: context)
         guard turn.responseSpans.contains(where: { !$0.activities.isEmpty }) else { return blocks }
         let info = replyPresentationInfo(in: turn, excludingQuiet: context.excludingQuiet, detailedToolTailLimit: 0)
         for span in turn.responseSpans {
@@ -8472,12 +8477,14 @@ enum AgentTranscriptProjectionBuilder {
         }.map(\.element)
     }
 
-    private static func compactedBlocks(for turn: AgentTranscriptTurn, archived: Bool, excludingQuiet: Bool = false) -> [AgentTranscriptRenderBlock] {
+    private static func compactedBlocks(
+        for turn: AgentTranscriptTurn, archived: Bool, context: AgentTranscriptProjectionBuildContext
+    ) -> [AgentTranscriptRenderBlock] {
         var blocks = requestBlocks(for: turn, archived: archived)
         // Recovery diagnostics precede the summarized work; emit before the summary
         // block so all surfaces agree on request → diagnostics → summary → conclusion.
         blocks.append(contentsOf: recoveryDiagnosticBlocks(for: turn, archived: archived))
-        if let summaryRow = middleSummaryRow(for: turn, excludingQuiet: excludingQuiet) {
+        if let summaryRow = middleSummaryRow(for: turn, excludingQuiet: context.excludingQuiet) {
             blocks.append(.init(
                 id: summaryBlockID(summaryRow.id),
                 kind: .middleSummary,
@@ -8490,7 +8497,7 @@ enum AgentTranscriptProjectionBuilder {
                 activityIDs: [summaryRow.id]
             ))
         }
-        if let conclusionRow = conclusionRow(for: turn) {
+        if let conclusionRow = conclusionRow(for: turn, preferRetainedAnswer: context.isLocalReplyPresentation) {
             blocks.append(conclusionBlock(row: conclusionRow, turn: turn, archived: archived))
         }
         return blocks
@@ -8851,7 +8858,22 @@ enum AgentTranscriptProjectionBuilder {
         archived: Bool,
         context: AgentTranscriptProjectionBuildContext
     ) -> AgentTranscriptRenderBlock {
-        let allActivityIDs = childBlocks.flatMap(\.activityIDs)
+        // Group sections may be locked during a run or discarded on cold load. Keep only
+        // already-authorized assistant text for that local fallback, never summary sources
+        // (which may include an independently rendered reply) or tool/attachment payloads.
+        let localGroup = context.isLocalReplyPresentation && turn.retentionTier == .full
+        var allActivityIDs: [UUID] = []
+        var assistantRows: [AgentChatItem] = []
+        for child in childBlocks {
+            allActivityIDs.append(contentsOf: child.activityIDs)
+            guard localGroup, child.kind == .standaloneAssistant else { continue }
+            for row in child.rows where row.quietCheckInWakeID == nil && row.hasDisplayableAssistantBody {
+                assistantRows.append(AgentChatItem(
+                    id: row.id, timestamp: row.timestamp, kind: row.kind, text: row.text,
+                    sequenceIndex: row.sequenceIndex, isStreaming: row.isStreaming
+                ))
+            }
+        }
         let summaryBlocks = summarySourceBlocks ?? childBlocks
         let presentationSummary = frozenSummary.map(sanitizedGroupedHistorySummaryForPresentation)
         var block = AgentTranscriptRenderBlock(
@@ -8860,7 +8882,7 @@ enum AgentTranscriptProjectionBuilder {
             turnID: turn.id,
             spanID: spanID,
             retentionTier: turn.retentionTier,
-            rows: [],
+            rows: assistantRows,
             isArchived: archived,
             primaryAnchor: groupID == nil ? groupedHistoryAnchor(for: turn.id, spanID: spanID) : childBlocks.first?.primaryAnchor,
             anchorActivityID: allActivityIDs.first,
@@ -9369,10 +9391,18 @@ enum AgentTranscriptProjectionBuilder {
         )
     }
 
-    private static func conclusionRow(for turn: AgentTranscriptTurn, preserveFullCondensedText: Bool = false) -> AgentChatItem? {
+    private static func conclusionRow(
+        for turn: AgentTranscriptTurn, preserveFullCondensedText: Bool = false, preferRetainedAnswer: Bool = false
+    ) -> AgentChatItem? {
         if let conclusionActivityID = turn.conclusionActivityID,
            let activity = turn.allActivities.first(where: { $0.id == conclusionActivityID })
         {
+            if preferRetainedAnswer, activity.quietCheckInWakeID == nil,
+               activity.itemKind == .assistant || activity.itemKind == .assistantInline,
+               let body = displayableAssistantText(activity.text)
+            {
+                return activity.toItem(text: body, isStreaming: false)
+            }
             let text: String? = switch turn.retentionTier {
             case .full, .condensed:
                 displayableAssistantText(activity.text)
