@@ -43,6 +43,107 @@ enum AgentSessionTranscriptRefreshRuntime {
         return removed != nil
     }
 
+    /// One immutable publication shared by the submission, queue and frozen cohort.
+    /// Neither restoration text nor the augmented transport is the original bubble.
+    final class ManualPublication: Equatable, Sendable {
+        let anchor: AgentTranscriptRequestAnchor
+        private let envelope: String?
+        private let canSettleOrigin: Bool
+
+        init?(original: AgentChatItem, published: AgentChatItem?, localCandidate: UUID?) {
+            guard original.kind == .user, !original.hasNonLocalProvenance,
+                  let published, published.kind == .user, published.id == original.id,
+                  published.dispatchedProviderText == nil || published.dispatchedProviderText == original.dispatchedProviderText else { return nil }
+            let anchor = AgentTranscriptRequestAnchor(from: original)
+            guard AgentTranscriptRequestAnchor(from: published) == anchor else { return nil }
+            self.anchor = anchor
+            envelope = original.dispatchedProviderText
+            canSettleOrigin = localCandidate != nil && anchor.userInputOrigin == nil
+        }
+
+        static func == (lhs: ManualPublication, rhs: ManualPublication) -> Bool {
+            lhs === rhs
+        }
+
+        func matches(_ item: AgentChatItem) -> Bool {
+            guard item.dispatchedProviderText == nil || item.dispatchedProviderText == envelope else { return false }
+            var live = AgentTranscriptRequestAnchor(from: item)
+            // The registered producer settles after enqueue, sometimes after a save.
+            if canSettleOrigin, live.userInputOrigin == .localComposer { live.userInputOrigin = nil }
+            return live == anchor
+        }
+    }
+
+    enum UndispatchedRequest {
+        case manual(ManualPublication)
+        case managed(String)
+
+        func matches(_ item: AgentChatItem) -> Bool {
+            switch self {
+            case let .manual(publication):
+                publication.matches(item)
+            case let .managed(providerText):
+                // Controlled input may have no attribution or transient envelope.
+                (item.crossSessionAttribution == nil || item.externalInputMetadata == nil)
+                    && (item.hasNonLocalProvenance || item.text == providerText)
+                    && (item.dispatchedProviderText == nil || item.dispatchedProviderText == providerText)
+            }
+        }
+    }
+
+    static func discardUndispatchedRequests(_ unwritten: [UUID: UndispatchedRequest], from session: AgentTabSession) {
+        guard !unwritten.isEmpty else { return }
+        var seen = Set<UUID>()
+        var eligible = Set(unwritten.keys)
+        var positions: [UUID: Int] = [:]
+        for (index, item) in session.items.enumerated() {
+            guard let payload = unwritten[item.id] else { continue }
+            guard seen.insert(item.id).inserted, item.kind == .user, payload.matches(item) else {
+                eligible.remove(item.id)
+                continue
+            }
+            positions[item.id] = index
+        }
+        eligible.formIntersection(positions.keys)
+        seen.removeAll(keepingCapacity: true)
+        for turn in session.transcript.turns {
+            guard let seed = turn.request, eligible.contains(seed.id) else { continue }
+            guard seen.insert(seed.id).inserted, turn.retentionTier == .full, let index = positions[seed.id] else {
+                eligible.remove(seed.id)
+                continue
+            }
+            // A pre-settlement seed may lag a proven local origin, never lead it.
+            if seed == AgentTranscriptRequestAnchor(from: session.items[index]) { continue }
+            if case let .manual(publication) = unwritten[seed.id], seed == publication.anchor { continue }
+            eligible.remove(seed.id)
+        }
+        guard !eligible.isEmpty else { return }
+        // Publish the whole withdrawal together: an intermediate refresh can recreate a
+        // removed seed from a sibling still present in the working rows.
+        let removesLeadingRequest = session.transcript.turns.first { $0.retentionTier == .full }?.request.map { eligible.contains($0.id) } == true
+        session.transcript.turns.removeAll { $0.request.map { eligible.contains($0.id) } == true }
+        if removesLeadingRequest { seedExposedResponse(in: session, excluding: eligible) }
+        session.automationTurnAudit.removeAll { eligible.contains($0.turnID) && !$0.providerTurnAccepted }
+        session.mutateItemsBatch(mutation: .structural) { items in
+            items.removeAll { eligible.contains($0.id) }
+        }
+        refreshDerivedTranscriptState(for: session, reason: .saveSession)
+    }
+
+    /// The merge matches later surviving requests first. Give newly exposed leading
+    /// output its importer identity so it cannot be appended after those requests.
+    private static func seedExposedResponse(in session: AgentTabSession, excluding removed: Set<UUID>) {
+        guard let index = session.transcript.turns.firstIndex(where: { $0.retentionTier == .full }),
+              let later = session.transcript.turns[index].request else { return }
+        let policy = AgentTranscriptImportPolicy.liveSession(hidePendingQuestionToolCall: session.hasPendingQuestionUI)
+        let first = session.items.lazy.filter {
+            !removed.contains($0.id) && AgentTranscriptIO.shouldIncludeLegacyItem($0, policy: policy)
+        }.min { ($0.sequenceIndex, $0.timestamp) < ($1.sequenceIndex, $1.timestamp) }
+        guard let first, first.kind != .user, first.sequenceIndex < later.sequenceIndex,
+              !session.transcript.turns.contains(where: { $0.id == first.id }) else { return }
+        session.transcript.turns.insert(.init(id: first.id, request: nil, startedAt: first.timestamp), at: index)
+    }
+
     /// The rebuild matches existing working turn envelopes by identity before appending new ones.
     /// Seed a reclaimed request at its source position so that matching cannot reverse its visible order.
     static func seedReclaimedRequest(_ item: AgentChatItem, in session: AgentTabSession) {

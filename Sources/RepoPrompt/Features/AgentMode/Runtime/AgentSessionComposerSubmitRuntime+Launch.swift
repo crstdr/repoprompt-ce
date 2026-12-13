@@ -131,7 +131,10 @@ extension AgentSessionComposerSubmitRuntime {
                 queueID: turn.promotedQueueID ?? UUID(), providerText: turn.message, attachments: turn.attachments,
                 taggedFileAttachments: turn.taggedFiles, draftText: turn.draftText,
                 optimisticUserItemID: turn.userItemID, origin: .manual, dispatchTicket: ticket,
-                stopFence: stop, isLocalUserInput: true
+                stopFence: stop, isLocalUserInput: true,
+                manualPublication: turn.promotedQueueID == nil ? .init(
+                    original: turn.publication.item, published: session.items.last, localCandidate: turn.options.localComposerCandidate
+                ) : nil
             )
         }
         claim.cancellation.retainProducer()

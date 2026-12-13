@@ -16758,6 +16758,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             let dispatchTicket = session.codexDispatchSerialGate.issueTicket()
             let producerStopFence = stopFence ?? session.composerStartCancellation?.pendingStartFence(for: session)
                 ?? AgentRunStartStopFence(session: session)
+            let isManual = isLocalComposerInput && managedTurn == nil && codexAttemptID == nil
             let fallbackContext = TabSession.CodexFallbackSubmissionContext(
                 queueID: promotedQueueID ?? UUID(),
                 providerText: wrappedText,
@@ -16768,15 +16769,16 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 origin: codexAttemptID.map(TabSession.CodexFallbackOrigin.mcp) ?? .manual,
                 dispatchTicket: dispatchTicket,
                 stopFence: producerStopFence,
-                isLocalUserInput: isLocalComposerInput && managedTurn == nil && codexAttemptID == nil
+                isLocalUserInput: isManual,
+                manualPublication: isManual && promotedQueueID == nil
+                    ? .init(original: acceptedTurn.userItem, published: session.items.last, localCandidate: localComposerCandidate) : nil
             )
             // The exact run a managed steer was classified to steer. If it settles before dispatch,
             // the steer is withdrawn rather than becoming a new turn outside the durable idle path.
             let managedSteerRunID = session.runID
             let managedSteerAttemptID = session.activeRunAttemptID
             let originatingMembership = runtimeSessionStore.membership(of: session)?.identity
-            let composerStart = isLocalComposerInput && managedTurn == nil && codexAttemptID == nil
-                ? session.composerStartCancellation : nil
+            let composerStart = isManual ? session.composerStartCancellation : nil
             composerStart?.retainProducer()
             Task {
                 defer { composerStart?.releaseProducer() }
