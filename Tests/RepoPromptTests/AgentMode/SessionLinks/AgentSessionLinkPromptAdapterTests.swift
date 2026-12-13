@@ -1670,7 +1670,15 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         try await checkScheduledManualPreselection(lost: true)
     }
 
-    private func checkScheduledManualPreselection(lost: Bool) async throws {
+    func testScheduledSendNowPreselectionSuccessfulReceipt() async throws {
+        try await checkScheduledManualPreselection(lost: false, promote: true)
+    }
+
+    func testScheduledSendNowPreselectionLostReceipt() async throws {
+        try await checkScheduledManualPreselection(lost: true, promote: true)
+    }
+
+    private func checkScheduledManualPreselection(lost: Bool, promote: Bool = false) async throws {
         guard rp_test_sandbox_preflight_passed(),
               rp_test_is_isolated_defaults(Unmanaged.passUnretained(UserDefaults.standard).toOpaque())
         else { return XCTFail("Missing guarded UUID defaults") }
@@ -1706,7 +1714,7 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         var steerReply: CheckedContinuation<Void, Never>?
         let firstText = "first manual queued followup"
         let secondText = "manual arrival behind completion"
-        let lastText = "manual during start overlap"
+        let lastText = promote ? "promoted P during start overlap" : "manual during start overlap"
         controller.firstStartResponse = {
             await withCheckedContinuation { startReply = $0 }
             if lost { throw CodexAppServerClient.ClientError.invalidResponse }
@@ -1735,6 +1743,13 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         controller.threadRuntimeStatus = .active(activeFlags: ["turn"])
         await coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: "turn-1"), session: session, sourceController: controller)
         func queue(_ text: String) throws -> UUID {
+            if promote {
+                vm.storeDraftText(for: fixture.tabID, text)
+                guard vm.canQueueComposerMessage(for: session), vm.enqueueComposerMessage(tabID: fixture.tabID) == .queued,
+                      let entry = session.codexFallbackQueue.last, entry.deferredComposerTurn?.rawDraftText == text
+                else { throw CancellationError() }
+                return entry.id
+            }
             let turn = AgentQueuedComposerTurn(
                 rawDraftText: text, displayText: text, composedBaseText: text, taggedFileAttachments: [],
                 selectedWorkflow: nil, bubbleWorkflow: nil, workflowMutationGeneration: nil,
@@ -1745,7 +1760,9 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
             return id
         }
         let b1 = try queue(firstText)
-        XCTAssertEqual(session.codexFallbackQueue.first?.blockingTurn?.turnID, "turn-1")
+        let promotedID = promote ? try queue(lastText) : nil
+        let original = session.codexFallbackQueue.last?.deferredComposerTurn
+        XCTAssertTrue(session.codexFallbackQueue.allSatisfy { $0.blockingTurn?.turnID == "turn-1" })
         var steerCalls = 0
         controller.steerHandler = { text, expected in
             steerCalls += 1
@@ -1753,19 +1770,31 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
             XCTAssertTrue(text.contains(lastText))
             await withCheckedContinuation { steerReply = $0 }
             let cut = session.codexTurnState.completionGate
+            XCTAssertEqual(cut?.token, token)
             XCTAssertEqual(cut?.ownerReleased, true)
             XCTAssertEqual(cut?.bindingClosed, false)
             XCTAssertNil(cut?.selection)
+            XCTAssertNil(session.codexHookGateDispatchOwnerToken)
+            XCTAssertEqual(session.activeRunOwnership, owner)
             throw CodexTurnSteerError.noActiveTurn(.init(method: "turn/steer", code: nil, message: "no active turn to steer", data: nil))
         }
         let serial = session.codexDispatchSerialGate
         api.isCodexConnected = true
         guard vm.agentAvailabilityContext.codexAvailable else { return XCTFail("Fake not available") }
-        vm.storeDraftText(for: fixture.tabID, lastText)
-        guard vm.submitUserTurn(text: lastText, tabID: fixture.tabID, rawDraftText: lastText) == .submitted else {
-            return XCTFail("Manual Send not admitted")
+        if let promotedID {
+            XCTAssertEqual(session.codexFallbackQueue.map(\.id), [b1, promotedID])
+            vm.storeDraftText(for: fixture.tabID, "newer typing")
+            guard vm.canPromoteQueuedComposerMessage(for: session),
+                  vm.promoteQueuedComposerMessageToSteer(tabID: fixture.tabID, id: promotedID) == .submitted
+            else { return XCTFail("Send Now not admitted") }
+            XCTAssertEqual(session.codexFallbackQueue.map(\.id), [b1])
+        } else {
+            vm.storeDraftText(for: fixture.tabID, lastText)
+            guard vm.submitUserTurn(text: lastText, tabID: fixture.tabID, rawDraftText: lastText) == .submitted else {
+                return XCTFail("Manual Send not admitted")
+            }
+            vm.storeDraftText(for: fixture.tabID, "newer typing")
         }
-        vm.storeDraftText(for: fixture.tabID, "newer typing")
         let row = try XCTUnwrap(session.items.last { $0.kind == .user && $0.text == lastText }?.id)
         try await AsyncTestWait.waitUntil("manual steer on wire while scheduled Start held", timeout: 8) { steerReply != nil }
         XCTAssertNotNil(startReply)
@@ -1792,6 +1821,7 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         XCTAssertEqual(window.owner, owner)
         XCTAssertNil(session.codexAuthoritativeActiveTurn)
         let b2 = try queue(secondText)
+        if promote { vm.storeDraftText(for: fixture.tabID, "newer typing") }
         let preceding = [b1, b2]
         XCTAssertEqual(session.codexFallbackQueue.map(\.id), preceding)
         XCTAssertEqual(session.codexFallbackQueue.last?.hookAdmission, .completion(token))
@@ -1831,10 +1861,23 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         try await AsyncTestWait.waitUntil("producer event serial and pump joined", timeout: 8) { joined }
         await join.value
         guard exactCut, let observed, let b3 = observed.last, ticketDrained else { return XCTFail("Inconclusive ordering or serial drain") }
-        guard case .manual = b3.origin, b3.deferredComposerTurn == nil, b3.optimisticUserItemID == row else { return XCTFail("Not materialized manual Send") }
-        let audit = try XCTUnwrap(session.automationTurnAudit.first { $0.turnID == row })
-        XCTAssertEqual(audit.codexDelivery, .queuedFallback)
-        XCTAssertFalse(audit.providerTurnAccepted)
+        XCTAssertEqual(b3.origin, .manual)
+        if let promotedID {
+            XCTAssertEqual(b3.id, promotedID)
+            XCTAssertEqual(b3.deferredComposerTurn, try XCTUnwrap(original))
+            XCTAssertNil(b3.optimisticUserItemID)
+            XCTAssertFalse(session.isQueuedComposerWriteAttempted(id: promotedID))
+            XCTAssertTrue(session.continuationOwnedQueuedTurns.isEmpty)
+            XCTAssertFalse(session.liveItemIDs.contains(row))
+            XCTAssertFalse(session.automationTurnAudit.contains { $0.turnID == row })
+        } else {
+            guard case let .materialized(id, publication?) = b3.payload else { return XCTFail("Missing manual publication") }
+            XCTAssertEqual(id, row)
+            XCTAssertEqual(publication.anchor.id, row)
+            let audit = try XCTUnwrap(session.automationTurnAudit.first { $0.turnID == row })
+            XCTAssertEqual(audit.codexDelivery, .queuedFallback)
+            XCTAssertFalse(audit.providerTurnAccepted)
+        }
         let expectedIDs = preceding + [b3.id]
         let expectedTexts = [firstText, secondText, lastText]
         let expectedDraft = "newer typing"
@@ -1843,8 +1886,6 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         XCTAssertTrue(window.bindingClosed)
         XCTAssertEqual(b3.hookAdmission, .completion(token))
         XCTAssertEqual(b3.draftText, lastText)
-        guard case let .materialized(_, publication?) = b3.payload else { return XCTFail("Missing manual publication") }
-        XCTAssertEqual(publication.anchor.id, row)
         XCTAssertNil(b3.blockingTurn)
         XCTAssertFalse(b3.writeAttempted)
         XCTAssertEqual(publications.map(\.ownership), [owner])
@@ -1876,8 +1917,18 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         XCTAssertNil(session.codexFallbackPumpTask)
         XCTAssertNil(session.codexFallbackSuccessorRetryTask)
         XCTAssertTrue(publications.allSatisfy { $0.terminalState == .completed })
-        XCTAssertEqual(session.items.count(where: { $0.id == row }), 1)
-        XCTAssertEqual(session.automationTurnAudit.filter { $0.turnID == row }.map(\.providerTurnAccepted), [true])
+        XCTAssertEqual(steerCalls, 1)
+        XCTAssertEqual(fixture.startedTurns.count(where: { $0.contains(lastText) }), 1)
+        let rows = session.items.filter { $0.kind == .user && $0.text == lastText }
+        XCTAssertEqual(rows.count, 1)
+        let delivered = try XCTUnwrap(rows.first?.id)
+        if let promotedID {
+            XCTAssertNotEqual(delivered, row)
+            XCTAssertFalse(session.unattemptedPersistedComposerQueueRecovery.contains { $0.id == promotedID })
+        } else {
+            XCTAssertEqual(delivered, row)
+        }
+        XCTAssertEqual(session.automationTurnAudit.filter { $0.turnID == delivered }.map(\.providerTurnAccepted), [true])
     }
 
     func testManualMissingRouteRestoresExactOptimisticSubmission() async throws {

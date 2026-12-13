@@ -3292,6 +3292,19 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         {
             return .queuedFallback(queueID: submission.queueID, reason: reason)
         }
+        // Check while Send Now still owns its original row and deferred turn. Settlement
+        // rolls the row back and consumes the one-shot destination, including draft recovery.
+        let window = releasedCompletionWindow(
+            session: session, controller: controller, runID: runID, attemptID: runAttemptID,
+            threadID: threadID, stopFence: submission.stopFence ?? stopFence, submission: submission,
+            reason: reason, issuedSteer: issuedSteer, promotedQueueID: dispatchObservation?.promotedQueueID
+        )
+        if dispatchObservation?.ownsPromotedTurn == true, session.codexTurnState.completionGate?.ownerReleased == true,
+           window == nil
+        {
+            // Leave the proven unwritten input to the composer's normal non-queued settlement.
+            return .cancelled
+        }
         if var attempt = session.oversight.pendingAutoWake, attempt.isPeriodic,
            attempt.phase == .dispatching
         {
@@ -3301,17 +3314,6 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             session.oversight.pendingAutoWake = attempt
         }
         @MainActor func appendFallback(deferredPromotion: AgentQueuedComposerTurn?) {
-            let window: CodexTurnRuntimeState.CompletionGate? = if deferredPromotion == nil, dispatchObservation?.promotedQueueID == nil {
-                releasedCompletionWindow(
-                    session: session,
-                    controller: controller,
-                    runID: runID,
-                    attemptID: runAttemptID,
-                    threadID: threadID,
-                    stopFence: submission.stopFence ?? stopFence,
-                    submission: submission, reason: reason, issuedSteer: issuedSteer
-                )
-            } else { nil }
             // Before selection, the listener still has to validate the gate and
             // bind its arrivals together. Only an eligible head supplies T1 now.
             let admission = window.map { gate -> CodexTurnRuntimeState.HookAdmission in
@@ -4762,7 +4764,8 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     private func releasedCompletionWindow(
         session: AgentTabSession, controller: any CodexSessionControlling, runID: UUID, attemptID: UUID,
         threadID: String, stopFence: AgentRunStartStopFence,
-        submission: AgentTabSession.CodexFallbackSubmissionContext, reason: CodexTurnFallbackDecision, issuedSteer: IssuedSteer?
+        submission: AgentTabSession.CodexFallbackSubmissionContext, reason: CodexTurnFallbackDecision,
+        issuedSteer: IssuedSteer?, promotedQueueID: UUID?
     ) -> CodexTurnRuntimeState.CompletionGate? {
         guard let window = session.codexTurnState.completionGate, window.intact, window.ownerReleased,
               !Task.isCancelled, stopFence.permitsStart(of: session),
@@ -4775,13 +4778,22 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
               window.blocker.runAttemptID == attemptID, window.blocker.runID == runID,
               window.blocker.threadID == threadID, ownsCompletionWindow(window, session: session)
         else { return nil }
-        // A manual Send must still own its own serial ticket and the original
-        // materialized publication. A manual origin alone can also be a fallback default.
-        if case .manual = submission.origin {
-            guard submission.isLocalUserInput, let publication = submission.manualPublication,
-                  submission.optimisticUserItemID == publication.anchor.id, session.liveItemIDs.contains(publication.anchor.id),
+        // Manual origin alone can also be a fallback default. Send Now owns a deferred
+        // turn, not a manual publication, and must prove a definitive steer rejection.
+        if submission.origin == .manual || promotedQueueID != nil {
+            guard submission.origin == .manual, submission.isLocalUserInput,
+                  let row = submission.optimisticUserItemID, session.liveItemIDs.contains(row),
                   let ticket = submission.dispatchTicket, session.codexDispatchSerialGate.isServing(ticket),
                   !window.cancelled.withLock({ $0 }) else { return nil }
+            if let promotedQueueID {
+                guard issuedSteer != nil, submission.manualPublication == nil,
+                      session.queuedComposerDisposition(for: promotedQueueID) == .queued,
+                      session.pendingPreDispatchMaterializedUserItemIDs[promotedQueueID] == row,
+                      let owned = session.continuationOwnedQueuedTurns.first(where: { $0.id == promotedQueueID }),
+                      !owned.writeAttempted, owned.promotedAcceptance?.userItem.id == row else { return nil }
+            } else if submission.manualPublication?.anchor.id != row {
+                return nil
+            }
             // A direct fallback has no prior write. A returning steer must prove
             // it was issued against this exact owner and turn, not a retry target.
             if case .activeWithoutAuthoritativeIdentity = reason {
