@@ -9388,6 +9388,9 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                 clearCodexPendingAuthRetryTurn(session)
             }
             if steerRetry == .validating || !ownsPhysicalSendAfterProof(allowSelfNote: isSelfNote) {
+                // Every write was rejected and no fallback will own this input. Let the
+                // originating managed submission withdraw its optimistic row and anchor.
+                if steerError.definitivelyRejectsInput { attemptedPhysicalSend = false }
                 attachmentRuntime?.finalizeAttachmentsForTurn(
                     for: session, reservationID: attachmentReservationID, disposition: .restoreToPending
                 )

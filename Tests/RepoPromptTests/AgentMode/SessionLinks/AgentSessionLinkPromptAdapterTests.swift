@@ -1536,7 +1536,67 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         case unreconciled, withdrawSupplement, manual
     }
 
-    private func assertMismatchRetry(_ scenario: MismatchScenario) async throws {
+    func testManagedMismatchWithdrawsRejectedInputOnRouteLoss() async throws {
+        try await assertMismatchRetry(.withdrawRoute, managed: true)
+    }
+
+    func testManagedMismatchKeepsAcceptedInput() async throws {
+        try await assertMismatchRetry(.unchanged, managed: true)
+    }
+
+    func testManagedMismatchKeepsUncertainInput() async throws {
+        try await assertMismatchRetry(.uncertain, managed: true)
+    }
+
+    func testManagedMismatchKeepsQueuedInput() async throws {
+        try await assertMismatchRetry(.rejected, managed: true)
+    }
+
+    func testManagedMismatchLeavesSuccessorInputAlone() async throws {
+        try await assertMismatchRetry(.replaceOwner, managed: true)
+    }
+
+    private func assertManagedMismatchSettlement(_ scenario: MismatchScenario, fixture: Fixture) async throws {
+        let session = fixture.session
+        let vm = fixture.viewModel
+        let candidate = try XCTUnwrap(vm.agentSessionLinkCandidate(
+            tabID: session.tabID, sessionID: fixture.sessionID, tabName: "Managed Codex", isWindowClosing: false
+        ))
+        let request = AgentSessionLinkSendRequest(
+            linkID: UUID(), linkGeneration: 1,
+            observerEndpoint: AgentSessionLinkIdentityTestSupport.endpoint(sessionID: UUID()),
+            observerDisplayName: "Manager", message: "managed mismatch", workflow: nil
+        )
+        let confirmed = AgentChatItem.user("confirmed", sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(confirmed)
+        let anchors = session.pendingTurnRuntimeAnchors.map(\.userItemID)
+        let outcome = await vm.linkExecutionRuntime.agentSessionLinkPerformSteer(
+            to: candidate, request: request,
+            liveness: { .init(observerEndpointIsLive: true, targetEndpointIsLive: true, targetWindowIsClosing: false) },
+            commitAuthorization: { .committed }
+        )
+        await vm.linkExecutionRuntime.drainPendingManagedInputEffects(for: session)
+        let rows = session.items.filter { $0.kind == .user }
+        XCTAssertEqual(rows.first?.id, confirmed.id)
+        XCTAssertEqual(session.codexFallbackQueue.count, scenario == .rejected ? 1 : 0)
+        XCTAssertNil(session.codexFallbackDispatchInFlight)
+        if scenario == .withdrawRoute {
+            XCTAssertEqual(outcome, .blocked(.steerNotAccepted))
+            XCTAssertEqual(rows.map(\.id), [confirmed.id])
+            XCTAssertEqual(session.pendingTurnRuntimeAnchors.map(\.userItemID), anchors)
+            return
+        }
+        XCTAssertEqual(rows.map(\.text), ["confirmed", request.message])
+        if scenario == .uncertain || scenario == .replaceOwner {
+            XCTAssertEqual(outcome, .blocked(.steerUnconfirmed))
+        } else {
+            guard case let .delivered(delivery) = outcome else { return XCTFail("Expected managed delivery, got \(outcome)") }
+            XCTAssertEqual(delivery.targetItemID, rows.last?.id)
+            XCTAssertEqual(delivery.deliveryState, scenario == .rejected ? .queuedFollowUp : .steered)
+        }
+    }
+
+    private func assertMismatchRetry(_ scenario: MismatchScenario, managed: Bool = false) async throws {
         let fixture = try makeFixture()
         let session = fixture.session
         let runtime = fixture.viewModel.linkExecutionRuntime
@@ -1600,6 +1660,13 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
             }
         }
         defer { fixture.controller.steerHandler = nil }
+        if managed {
+            try await assertManagedMismatchSettlement(scenario, fixture: fixture)
+            XCTAssertEqual(turns, scenario == .withdrawRoute || scenario == .replaceOwner ? ["turn-1"] : ["turn-1", "turn-2"])
+            XCTAssertTrue(try XCTUnwrap(payloads.first).contains(AgentSessionLinkMessageEnvelope.managementDelegation))
+            XCTAssertEqual(fixture.startedTurns.count, 1)
+            return
+        }
         if scenario == .manual || scenario == .unreconciled {
             let vm = fixture.viewModel
             vm.test_setCurrentTabIDOverride(fixture.tabID)
