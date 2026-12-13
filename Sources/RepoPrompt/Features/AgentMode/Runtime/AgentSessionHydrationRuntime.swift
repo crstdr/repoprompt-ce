@@ -160,14 +160,14 @@ enum AgentSessionHydrationRuntime {
         let epoch = AppDomainRuntimeComposition.computerUseHelper.policyEpoch
         let revision = settings.computerUsePreferenceRevision
         switch intent {
-        case .codexPromptingOnly:
+        case .codexPromptingOnly, .codexFullAccess:
             guard CodexComputerUseWorkflow.isEnabled else { return nil }
         case .helperPromptingOnly:
             guard settings.computerUseHelperPolicy.enabled, let consent = persisted.computerUseHelperConsentID,
                   consent == settings.computerUseHelperConsentID else { return nil }
         }
         var passed: Bool = switch intent {
-        case .codexPromptingOnly:
+        case .codexPromptingOnly, .codexFullAccess:
             await codex.computerUseRuntimeRequirementMessage() == nil
         case .helperPromptingOnly:
             await codex.computerUseHelperRuntimeRequirementMessage() == nil
@@ -198,7 +198,7 @@ enum AgentSessionHydrationRuntime {
             writer.scope.presentation.requestUIRefresh(for: session, urgent: true)
         }
         let parent = session.computerUseParentIdentity
-        let isDirect = intent == .codexPromptingOnly
+        let isDirect = intent != .helperPromptingOnly
         func eligible() -> Bool {
             guard let preflight, preflight.intent == intent, preflight.passed,
                   case .success = writer.admitCommand(),
@@ -210,7 +210,7 @@ enum AgentSessionHydrationRuntime {
                   session.pendingCodexComputerUseActivation == nil, session.computerUseParentGrant == nil,
                   !session.runState.isActive, session.operationAdmissionFailureMessage == nil
             else { return false }
-            if isDirect { return session.canRememberDirectComputerUse }
+            if isDirect { return session.rememberableDirectComputerUseIntent == intent }
             return GlobalSettingsStore.shared.computerUseHelperPolicy.enabled && parent != nil
                 && persisted.computerUseHelperConsentID != nil
                 && persisted.computerUseHelperConsentID == GlobalSettingsStore.shared.computerUseHelperConsentID
@@ -218,7 +218,7 @@ enum AgentSessionHydrationRuntime {
         }
         guard eligible() else { return }
         if isDirect {
-            _ = codex.restorePromptingComputerUse(for: writer)
+            _ = codex.restoreDirectComputerUseIntent(intent, for: writer)
         } else if let parent {
             let identity = writer.identity
             session.computerUseParentGrant = helper.issueGrant(for: parent) { [weak scope = writer.scope, weak session] in

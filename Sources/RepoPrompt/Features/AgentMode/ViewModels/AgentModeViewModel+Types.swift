@@ -527,17 +527,17 @@ extension AgentModeViewModel {
     struct CodexComputerUseActivation: Equatable {
         let id: UUID
         let createdAt: Date
-        let rememberable: Bool
+        let rememberableIntent: AgentSession.ComputerUseIntent?
         let restoredWriter: AgentSessionRuntimeStore.WriterIdentity?
         let restoredPreferenceRevision: UInt64?
 
         init(
-            id: UUID, createdAt: Date, rememberable: Bool = false,
+            id: UUID, createdAt: Date, rememberableIntent: AgentSession.ComputerUseIntent? = nil,
             restoredWriter: AgentSessionRuntimeStore.WriterIdentity? = nil, restoredPreferenceRevision: UInt64? = nil
         ) {
             self.id = id
             self.createdAt = createdAt
-            self.rememberable = rememberable
+            self.rememberableIntent = rememberableIntent
             self.restoredWriter = restoredWriter
             self.restoredPreferenceRevision = restoredPreferenceRevision
         }

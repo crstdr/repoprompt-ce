@@ -2354,6 +2354,28 @@ final class AgentTabSession: ObservableObject {
     var computerUseParentRequestID: UUID?
     var computerUseRestoreDecision: AgentSessionRuntimeStore.WriterIdentity?
     weak var restoredComputerUseScope: AgentSessionRuntimeStore.Scope?
+    private struct InertFullAccessComputerUseIntent {
+        let writer: AgentSessionRuntimeStore.WriterIdentity
+        let preferenceRevision: UInt64
+    }
+
+    /// Full Access is not eligible for restored desktop authority. Keep only the save intent.
+    private var inertFullAccessComputerUseIntent: InertFullAccessComputerUseIntent?
+
+    func rememberInertFullAccessComputerUseIntent(for writer: AgentSessionRuntimeStore.Writer) {
+        restoredComputerUseScope = writer.scope
+        inertFullAccessComputerUseIntent = .init(
+            writer: writer.identity, preferenceRevision: GlobalSettingsStore.shared.computerUsePreferenceRevision
+        )
+    }
+
+    @discardableResult
+    func forgetInertFullAccessComputerUseIntent() -> Bool {
+        guard inertFullAccessComputerUseIntent != nil else { return false }
+        inertFullAccessComputerUseIntent = nil
+        return true
+    }
+
     private struct RetiringComputerUseIntent {
         let binding: AgentSessionRestorationBindingToken
         let provider: AgentProviderKind
@@ -2388,19 +2410,34 @@ final class AgentTabSession: ObservableObject {
         allowsRememberingComputerUse && !bindingTransitionInProgress && !isAwaitingWorkspaceAdoption
     }
 
+    private var directComputerUseIntentClass: AgentSession.ComputerUseIntent? {
+        guard selectedAgent == .codexExec && CodexComputerUseWorkflow.isEnabled else { return nil }
+        return permissionProfile.codexSandboxMode == .dangerFullAccess ? .codexFullAccess : .codexPromptingOnly
+    }
+
     private var directComputerUseStillPrompts: Bool {
-        selectedAgent == .codexExec && CodexComputerUseWorkflow.isEnabled
-            && permissionProfile.codexSandboxMode != .dangerFullAccess
+        directComputerUseIntentClass == .codexPromptingOnly
     }
 
     var canRememberDirectComputerUse: Bool {
         canRememberComputerUse && directComputerUseStillPrompts
     }
 
+    var rememberableDirectComputerUseIntent: AgentSession.ComputerUseIntent? {
+        canRememberComputerUse ? directComputerUseIntentClass : nil
+    }
+
     var restoredDirectComputerUseIsCurrent: Bool {
         guard let activation = pendingCodexComputerUseActivation, let identity = activation.restoredWriter else { return true }
-        guard canRememberDirectComputerUse,
-              activation.restoredPreferenceRevision == GlobalSettingsStore.shared.computerUsePreferenceRevision,
+        return canRememberDirectComputerUse && restoredComputerUseWriterIsCurrent(
+            identity, preferenceRevision: activation.restoredPreferenceRevision
+        )
+    }
+
+    private func restoredComputerUseWriterIsCurrent(
+        _ identity: AgentSessionRuntimeStore.WriterIdentity, preferenceRevision: UInt64?
+    ) -> Bool {
+        guard preferenceRevision == GlobalSettingsStore.shared.computerUsePreferenceRevision,
               case let .unique(writer)? = restoredComputerUseScope?.resolveWriter(
                   sessionID: identity.sessionID, expectedWorkspaceID: identity.workspaceID
               )
@@ -2416,16 +2453,26 @@ final class AgentTabSession: ObservableObject {
            retiringComputerUseIntent.provider == selectedAgent,
            retiringComputerUseIntent.preferenceRevision == GlobalSettingsStore.shared.computerUsePreferenceRevision
         {
-            if retiringComputerUseIntent.intent == .codexPromptingOnly {
-                return directComputerUseStillPrompts ? .codexPromptingOnly : nil
+            switch retiringComputerUseIntent.intent {
+            case .codexPromptingOnly, .codexFullAccess:
+                return directComputerUseIntentClass == retiringComputerUseIntent.intent ? retiringComputerUseIntent.intent : nil
+            case .helperPromptingOnly:
+                return GlobalSettingsStore.shared.computerUseHelperPolicy.enabled
+                    && retiringComputerUseIntent.helperEpoch == AppDomainRuntimeComposition.computerUseHelper.policyEpoch ? .helperPromptingOnly : nil
             }
-            return GlobalSettingsStore.shared.computerUseHelperPolicy.enabled
-                && retiringComputerUseIntent.helperEpoch == AppDomainRuntimeComposition.computerUseHelper.policyEpoch ? .helperPromptingOnly : nil
         }
         guard canRememberComputerUse else { return nil }
         if selectedAgent == .codexExec {
-            return canRememberDirectComputerUse && restoredDirectComputerUseIsCurrent
-                && pendingCodexComputerUseActivation?.rememberable == true ? .codexPromptingOnly : nil
+            if rememberableDirectComputerUseIntent == .codexFullAccess,
+               let inert = inertFullAccessComputerUseIntent,
+               restoredComputerUseWriterIsCurrent(inert.writer, preferenceRevision: inert.preferenceRevision)
+            {
+                return .codexFullAccess
+            }
+            guard restoredDirectComputerUseIsCurrent,
+                  let intent = pendingCodexComputerUseActivation?.rememberableIntent,
+                  intent == rememberableDirectComputerUseIntent else { return nil }
+            return intent
         }
         guard GlobalSettingsStore.shared.computerUseHelperPolicy.enabled,
               let parent = computerUseParentIdentity, let grant = computerUseParentGrant,
@@ -2454,6 +2501,11 @@ final class AgentTabSession: ObservableObject {
 
     /// Main-actor eligibility can disappear after a reply enters the transport queue.
     private func fenceComputerUseIfIneligible() {
+        if inertFullAccessComputerUseIntent != nil,
+           !allowsRememberingComputerUse || directComputerUseIntentClass != .codexFullAccess
+        {
+            forgetInertFullAccessComputerUseIntent()
+        }
         if computerUseParentGrant != nil || computerUseParentRequestID != nil, !canRememberComputerUse {
             invalidateComputerUseParent()
         }

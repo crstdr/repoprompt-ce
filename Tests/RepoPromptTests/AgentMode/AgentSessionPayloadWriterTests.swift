@@ -8,23 +8,44 @@ import XCTest
 @MainActor
 final class AgentSessionPayloadWriterTests: XCTestCase {
     func testComputerUseIntentRoundTripsAndUnknownValuesAreDropped() throws {
+        struct LegacyReader: Decodable {
+            enum LegacyIntent: String, Decodable {
+                case codexPromptingOnly
+                case helperPromptingOnly
+            }
+
+            let computerUseIntent: LegacyIntent?
+
+            enum CodingKeys: String, CodingKey { case computerUseIntent }
+
+            init(from decoder: Decoder) throws {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                computerUseIntent = try? container.decodeIfPresent(LegacyIntent.self, forKey: .computerUseIntent)
+            }
+        }
+
         let payload = AgentSession(id: UUID(), workspaceID: UUID(), composeTabID: UUID(), name: "Computer Use")
         let legacy = try JSONEncoder().encode(payload)
         let legacyObject = try XCTUnwrap(JSONSerialization.jsonObject(with: legacy) as? [String: Any])
         XCTAssertNil(legacyObject["computerUseIntent"])
-        for value in ["codexPromptingOnly", "helperPromptingOnly", "futureValue", NSNull(), true] as [Any] {
+        let known = ["codexPromptingOnly", "codexFullAccess", "helperPromptingOnly"]
+        for value in ["codexPromptingOnly", "codexFullAccess", "helperPromptingOnly", "futureValue", NSNull(), true] as [Any] {
             var object = legacyObject
             object["computerUseIntent"] = value
             let input = try JSONSerialization.data(withJSONObject: object)
             let decoded = try JSONDecoder().decode(AgentSession.self, from: input)
             let encoded = try JSONEncoder().encode(decoded)
             let output = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
-            let expected = (value as? String).flatMap { ["codexPromptingOnly", "helperPromptingOnly"].contains($0) ? $0 : nil }
+            let expected = (value as? String).flatMap { known.contains($0) ? $0 : nil }
             XCTAssertEqual(output["computerUseIntent"] as? String, expected)
+            if (value as? String) == "codexFullAccess" {
+                let olderBuild = try JSONDecoder().decode(LegacyReader.self, from: encoded)
+                XCTAssertNil(olderBuild.computerUseIntent)
+            }
         }
     }
 
-    func testCanonicalPayloadOmitsDirectIntentAfterSwitchToFullAccess() throws {
+    func testCanonicalDirectIntentRequiresOriginalSandboxClass() throws {
         let fixture = try Fixture()
         let settings = GlobalSettingsStore.shared
         let originalSettings = settings.scalarPreferences
@@ -38,7 +59,7 @@ final class AgentSessionPayloadWriterTests: XCTestCase {
         let session = fixture.session
         session.selectedAgent = .codexExec
         session.permissionProfile = .providerOverride(.codex(.autoReview))
-        session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date(), rememberable: true)
+        session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date(), rememberableIntent: .codexPromptingOnly)
         func intent() -> AgentSession.ComputerUseIntent? {
             var payload = fixture.payload
             AgentSessionPayloadBuilder.refreshCreationConfiguration(from: session, name: payload.name, payload: &payload)
@@ -46,21 +67,44 @@ final class AgentSessionPayloadWriterTests: XCTestCase {
         }
         XCTAssertEqual(intent(), .codexPromptingOnly)
         session.permissionProfile = .providerOverride(.codex(.fullAccess))
-        XCTAssertNil(intent())
+        XCTAssertNil(intent(), "A sandbox change cannot turn prompting arming into Full Access intent")
         session.permissionProfile = .providerOverride(.codex(.autoReview))
-        session.purpose = "restricted-child"
+        XCTAssertEqual(intent(), .codexPromptingOnly)
+
+        session.restoredComputerUseScope = fixture.scope
+        session.pendingCodexComputerUseActivation = .init(
+            id: UUID(), createdAt: Date(), rememberableIntent: .codexPromptingOnly, restoredWriter: fixture.writer.identity,
+            restoredPreferenceRevision: settings.computerUsePreferenceRevision
+        )
+        XCTAssertEqual(intent(), .codexPromptingOnly)
+        session.permissionProfile = .providerOverride(.codex(.fullAccess))
         XCTAssertNil(intent())
-        session.purpose = nil
-        session.isMCPOriginated = true
-        XCTAssertNil(intent())
-        session.isMCPOriginated = false
-        settings.setComputerUseMasterEnabled(false, commit: false)
-        XCTAssertNil(intent())
+
+        session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date(), rememberableIntent: .codexFullAccess)
+        XCTAssertEqual(intent(), .codexFullAccess)
+        session.permissionProfile = .providerOverride(.codex(.autoReview))
+        XCTAssertNil(intent(), "Full Access arming cannot persist as a live-restorable prompting intent")
+        for intentClass in [AgentSession.ComputerUseIntent.codexPromptingOnly, .codexFullAccess] {
+            session.permissionProfile = .providerOverride(.codex(intentClass == .codexFullAccess ? .fullAccess : .autoReview))
+            session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date(), rememberableIntent: intentClass)
+            XCTAssertEqual(intent(), intentClass)
+            session.purpose = "restricted-child"
+            XCTAssertNil(intent())
+            session.purpose = nil
+            session.isMCPOriginated = true
+            XCTAssertNil(intent())
+            session.isMCPOriginated = false
+            settings.setComputerUseMasterEnabled(false, commit: false)
+            XCTAssertNil(intent())
+            settings.setComputerUseMasterEnabled(true, commit: false)
+        }
     }
 
     func testRememberedComputerUseRestorationQualifiesTheNewWriterAndCurrentPolicy() async throws {
         enum Scenario: CaseIterable {
-            case promptingCodex, fullAccessCodex, helper, helperDisabled, masterDisabled, restrictedChild, providerChanged
+            case promptingCodex, fullAccessCodex, fullAccessIntentFullAccess, fullAccessIntentPrompting
+            case fullAccessIntentRevisionDrift, fullAccessIntentWriterLost, fullAccessIntentCompetingWriter
+            case helper, helperDisabled, masterDisabled, restrictedChild, providerChanged
             case helperDisabledThenReenabled, masterDisabledThenReenabled
         }
         let settings = GlobalSettingsStore.shared
@@ -87,14 +131,24 @@ final class AgentSessionPayloadWriterTests: XCTestCase {
             }
             let session = fixture.session
             let usesHelper = [.helper, .helperDisabled, .helperDisabledThenReenabled, .masterDisabledThenReenabled].contains(scenario)
+            let fullAccessIntent = [
+                .fullAccessIntentFullAccess, .fullAccessIntentRevisionDrift, .fullAccessIntentWriterLost, .fullAccessIntentCompetingWriter
+            ].contains(scenario)
+            let isFullAccessSandbox = scenario == .fullAccessCodex || fullAccessIntent
             session.selectedAgent = usesHelper ? .claudeCode : .codexExec
             session.runState = .idle
-            session.permissionProfile = .providerOverride(.codex(scenario == .fullAccessCodex ? .fullAccess : .autoReview))
+            session.permissionProfile = .providerOverride(.codex(isFullAccessSandbox ? .fullAccess : .autoReview))
             if scenario == .restrictedChild { session.purpose = "restricted-child" }
             var saved = fixture.payload
             saved.agentKind = scenario == .providerChanged ? AgentProviderKind.claudeCode.rawValue : session.selectedAgent.rawValue
             saved.agentModel = session.selectedModelRaw
-            saved.computerUseIntent = usesHelper || scenario == .providerChanged ? .helperPromptingOnly : .codexPromptingOnly
+            if usesHelper || scenario == .providerChanged {
+                saved.computerUseIntent = .helperPromptingOnly
+            } else if fullAccessIntent || scenario == .fullAccessIntentPrompting {
+                saved.computerUseIntent = .codexFullAccess
+            } else {
+                saved.computerUseIntent = .codexPromptingOnly
+            }
             if usesHelper, scenario != .helperDisabled {
                 let parent = try XCTUnwrap(session.computerUseParentIdentity)
                 session.computerUseParentGrant = AppDomainRuntimeComposition.computerUseHelper.issueGrant(for: parent)
@@ -129,6 +183,9 @@ final class AgentSessionPayloadWriterTests: XCTestCase {
             XCTAssertEqual(session.isCodexComputerUseArmed, scenario == .promptingCodex, "\(scenario)")
             XCTAssertEqual(session.computerUseParentGrant != nil, scenario == .helper, "\(scenario)")
             XCTAssertNil(session.codexController)
+            if scenario == .fullAccessCodex || scenario == .fullAccessIntentPrompting {
+                XCTAssertNil(session.rememberedComputerUseIntent, "A persisted intent must not cross sandbox classes")
+            }
             if scenario == .promptingCodex {
                 XCTAssertEqual(session.pendingCodexComputerUseActivation?.restoredWriter, fixture.writer.identity)
                 XCTAssertTrue(session.restoredDirectComputerUseIsCurrent)
@@ -138,6 +195,39 @@ final class AgentSessionPayloadWriterTests: XCTestCase {
                 session.permissionProfile = .providerOverride(.codex(.fullAccess))
                 XCTAssertNil(session.rememberedComputerUseIntent)
                 XCTAssertFalse(session.restoredDirectComputerUseIsCurrent)
+            }
+            if fullAccessIntent {
+                XCTAssertNil(session.pendingCodexComputerUseActivation, "Saved Full Access intent cannot confer live authority")
+                XCTAssertNotEqual(session.codexControllerFeatureState?.computerUseEnabled, true)
+                XCTAssertEqual(session.rememberedComputerUseIntent, .codexFullAccess)
+                let admitted = await codex.test_computerUseForNextTurn(session: session)
+                XCTAssertFalse(admitted, "Restoration must not enable Computer Use on a subsequent turn")
+                switch scenario {
+                case .fullAccessIntentRevisionDrift:
+                    settings.setComputerUseMasterEnabled(false, commit: false)
+                    settings.setComputerUseMasterEnabled(true, commit: false)
+                    XCTAssertNil(session.rememberedComputerUseIntent)
+                case .fullAccessIntentWriterLost:
+                    fixture.scope.replaceSessions([:])
+                    fixture.scope.replaceSessions([session.tabID: session])
+                    XCTAssertFalse(fixture.writer.isCurrent)
+                    XCTAssertNil(session.rememberedComputerUseIntent)
+                case .fullAccessIntentCompetingWriter:
+                    let otherScope = fixture.store.makeScope()
+                    let otherSession = AgentTabSession(tabID: UUID())
+                    otherSession.installPersistentSessionBinding(.init(tabID: otherSession.tabID, sessionID: saved.id, workspaceID: fixture.workspace.id))
+                    otherScope.replaceSessions([otherSession.tabID: otherSession])
+                    XCTAssertNil(session.rememberedComputerUseIntent, "Conflicting windows cannot persist the inert intent")
+                    XCTAssertNil(otherSession.pendingCodexComputerUseActivation)
+                    otherScope.replaceSessions([:])
+                    XCTAssertEqual(session.rememberedComputerUseIntent, .codexFullAccess)
+                default:
+                    fixture.scope.beginRetirement()
+                    XCTAssertEqual(session.rememberedComputerUseIntent, .codexFullAccess, "Fallback close must keep eligible Full Access intent for its final save")
+                    session.permissionProfile = .providerOverride(.codex(.autoReview))
+                    XCTAssertNil(session.rememberedComputerUseIntent)
+                }
+                XCTAssertNil(session.pendingCodexComputerUseActivation)
             }
             if scenario == .helper {
                 let grant = try XCTUnwrap(session.computerUseParentGrant)
@@ -169,7 +259,7 @@ final class AgentSessionPayloadWriterTests: XCTestCase {
         let directMessages: [String?] = [nil, "direct runtime unavailable"]
         let helperMessages: [String?] = [nil, "helper runtime unavailable"]
 
-        for intent in [AgentSession.ComputerUseIntent.codexPromptingOnly, .helperPromptingOnly] {
+        for intent in [AgentSession.ComputerUseIntent.codexPromptingOnly, .codexFullAccess, .helperPromptingOnly] {
             for directMessage in directMessages {
                 for helperMessage in helperMessages {
                     var persisted = fixture.payload
@@ -205,9 +295,10 @@ final class AgentSessionPayloadWriterTests: XCTestCase {
                         codex: codex
                     )
 
-                    let expectedDirectCalls = intent == .codexPromptingOnly ? 1 : 0
+                    let isDirect = intent != .helperPromptingOnly
+                    let expectedDirectCalls = isDirect ? 1 : 0
                     let expectedHelperCalls = intent == .helperPromptingOnly ? 1 : 0
-                    let expectedPassed = intent == .codexPromptingOnly ? directMessage == nil : helperMessage == nil
+                    let expectedPassed = isDirect ? directMessage == nil : helperMessage == nil
                     XCTAssertEqual(preflight?.passed, expectedPassed, "intent=\(intent), direct=\(String(describing: directMessage)), helper=\(String(describing: helperMessage))")
                     XCTAssertEqual(directCalls, expectedDirectCalls, "intent=\(intent) must use only its owning runtime preflight")
                     XCTAssertEqual(helperCalls, expectedHelperCalls, "intent=\(intent) must use only its owning runtime preflight")
