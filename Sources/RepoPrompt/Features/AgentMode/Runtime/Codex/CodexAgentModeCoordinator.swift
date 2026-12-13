@@ -9440,6 +9440,10 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             func settleRefusal(_ refusal: NativeSendOutcome) -> NativeSendOutcome {
                 guard steerError.definitivelyRejectsInput else { return refusal }
                 if case .stale = refusal { return refusal }
+                // An owned suspension or terminal return bypasses the active-send cleanup below.
+                if !helper, let authSubmissionID, session.codexPendingAuthRetryTurn?.submissionID == authSubmissionID {
+                    clearCodexPendingAuthRetryTurn(session)
+                }
                 attemptedPhysicalSend = false
                 if refusal == .cancelled, fallbackContext?.isLocalUserInput == true {
                     return .preDispatchRejected(message: "Codex send was cancelled before provider dispatch.")
